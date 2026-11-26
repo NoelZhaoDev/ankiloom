@@ -115,3 +115,81 @@ def test_cli_index_and_dump_raw(
     assert dump_res.exit_code == 0, dump_res.output
     assert dump_file.exists()
     assert "/ˈrek.ɔːd/" in dump_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_multi_target_links_and_direct_entry_overlap(tmp_path: Path) -> None:
+    """One-to-many @@@LINK= targets and direct+link overlap (common in Japanese dicts like DJS)."""
+    mdx_path = tmp_path / "ja_homophones.mdx"
+    write_synthetic_mdx(
+        mdx_path,
+        [
+            # Pure one-to-many links (にほん -> 3 homophones)
+            ("にほん", "@@@LINK=にほん【二品】"),
+            ("にほん", "@@@LINK=にほん【二本】"),
+            ("にほん", "@@@LINK=にほん【日本】"),
+            ("にほん【二品】", "<div>位階の二品</div>"),
+            ("にほん【二本】", "<div>二本立て</div>"),
+            ("にほん【日本】", "<div>わが国の呼び名</div>"),
+            # Direct entry + overlapping links (あい -> direct entry + 2 linked entries + 1 duplicate link)
+            ("あい", "<div>大辞泉プラス：ポピュラー音楽</div>"),
+            ("あい", "@@@LINK=あい【愛】"),
+            ("あい", "@@@LINK=あい【藍】"),
+            ("あい", "@@@LINK=あい【愛】"),
+            ("あい【愛】", "<div>いつくしみ合う気持ち</div>"),
+            ("あい【藍】", "<div>タデ科の一年草</div>"),
+            # Partial dead link mixed with valid link
+            ("はし", "@@@LINK=missing_hashi"),
+            ("はし", "@@@LINK=はし【橋】"),
+            ("はし【橋】", "<div>川に架ける橋</div>"),
+            # Fanout cap test (5 targets, query with max_link_targets=2)
+            ("こう", "@@@LINK=こう1"),
+            ("こう", "@@@LINK=こう2"),
+            ("こう", "@@@LINK=こう3"),
+            ("こう", "@@@LINK=こう4"),
+            ("こう", "@@@LINK=こう5"),
+            ("こう1", "<div>義項1</div>"),
+            ("こう2", "<div>義項2</div>"),
+            ("こう3", "<div>義項3</div>"),
+            ("こう4", "<div>義項4</div>"),
+            ("こう5", "<div>義項5</div>"),
+        ],
+        title="Synthetic JA Homophones",
+    )
+    out_sqlite = tmp_path / "ja_homophones.sqlite"
+    build_raw_sqlite(mdx_path, out_sqlite)
+    store = RawDictStore(out_sqlite, dict_id="ja_test")
+
+    for res_nihon in (store.lookup_sync("にほん"), await store.lookup("にほん")):
+        assert res_nihon.error_code is None
+        assert res_nihon.resolved_key == "にほん"
+        assert res_nihon.html is not None
+        assert "位階の二品" in res_nihon.html
+        assert "二本立て" in res_nihon.html
+        assert "わが国の呼び名" in res_nihon.html
+
+    for res_ai in (store.lookup_sync("あい"), await store.lookup("あい")):
+        assert res_ai.error_code is None
+        assert res_ai.resolved_key == "あい"
+        assert res_ai.html is not None
+        # Direct entry appears first, linked entries follow, duplicates deduplicated
+        pos_direct = res_ai.html.index("大辞泉プラス：ポピュラー音楽")
+        pos_love = res_ai.html.index("いつくしみ合う気持ち")
+        pos_indigo = res_ai.html.index("タデ科の一年草")
+        assert pos_direct < pos_love
+        assert pos_direct < pos_indigo
+        assert res_ai.html.count("いつくしみ合う気持ち") == 1
+
+    for res_hashi in (store.lookup_sync("はし"), await store.lookup("はし")):
+        assert res_hashi.error_code is None
+        assert res_hashi.resolved_key == "はし【橋】"
+        assert res_hashi.html is not None
+        assert "川に架ける橋" in res_hashi.html
+
+    for res_kou in (
+        store.lookup_sync("こう", max_link_targets=2),
+        await store.lookup("こう", max_link_targets=2),
+    ):
+        assert res_kou.error_code is None
+        assert res_kou.html is not None
+        assert res_kou.html.count("ankiloom-entry-sep") == 1  # exactly 2 entries joined

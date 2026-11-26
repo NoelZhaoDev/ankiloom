@@ -32,7 +32,11 @@ def detect_audio_format(data: bytes) -> tuple[str, str]:
         return "ogg", "audio/ogg"
     if len(data) >= 3 and data[:3] == b"ID3":
         return "mp3", "audio/mpeg"
-    if len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0:
+    # Raw ADTS AAC frame sync: 12-bit 0xFFF syncword + layer bits == 00 (e.g. 0xFFF0/0xFFF1/0xFFF8/0xFFF9)
+    if len(data) >= 7 and data[0] == 0xFF and (data[1] & 0xF6) == 0xF0:
+        return "aac", "audio/aac"
+    # Raw MPEG Layer I/II/III frame sync: 11-bit syncword + non-zero layer bits (01/10/11)
+    if len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0 and (data[1] & 0x06) != 0x00:
         return "mp3", "audio/mpeg"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return "wav", "audio/wav"
@@ -190,7 +194,25 @@ class MediaResolver:
 
         ext, content_type = detect_audio_format(blob)
         if ext == "spx":
-            return await self._transcode_spx(uri, blob, fallback_text=fallback_text, lang=lang)
+            return await self._transcode_to_mp3(
+                uri,
+                blob,
+                source_ext="spx",
+                source_content_type=content_type,
+                fallback_on_failure="tts",
+                fallback_text=fallback_text,
+                lang=lang,
+            )
+        if ext == "aac":
+            return await self._transcode_to_mp3(
+                uri,
+                blob,
+                source_ext="aac",
+                source_content_type=content_type,
+                fallback_on_failure="passthrough",
+                fallback_text=fallback_text,
+                lang=lang,
+            )
 
         return MediaResolutionResult(
             data=blob,
@@ -199,16 +221,19 @@ class MediaResolver:
             resolved_uri=uri,
         )
 
-    async def _transcode_spx(
+    async def _transcode_to_mp3(
         self,
         uri: str,
-        spx_bytes: bytes,
+        raw_bytes: bytes,
         *,
+        source_ext: str,
+        source_content_type: str,
+        fallback_on_failure: str,
         fallback_text: str | None,
         lang: str,
     ) -> MediaResolutionResult:
-        spx_hash = hashlib.md5(spx_bytes).hexdigest()[:16]
-        cached_mp3 = self.transcode_cache_dir / f"{spx_hash}.mp3"
+        raw_hash = hashlib.md5(raw_bytes).hexdigest()[:16]
+        cached_mp3 = self.transcode_cache_dir / f"{raw_hash}.mp3"
         if cached_mp3.exists():
             mp3_bytes = cached_mp3.read_bytes()
             return MediaResolutionResult(
@@ -221,24 +246,54 @@ class MediaResolver:
 
         ffmpeg_bin = self._detect_ffmpeg()
         if not ffmpeg_bin:
+            if fallback_on_failure == "passthrough":
+                logger.warning(
+                    "Raw %s audio detected for %s but ffmpeg is not installed in PATH; returning native %s",
+                    source_ext,
+                    uri,
+                    source_content_type,
+                )
+                return MediaResolutionResult(
+                    data=raw_bytes,
+                    content_type=source_content_type,
+                    anki_filename=anki_media_filename(uri, raw_bytes, ext=source_ext),
+                    resolved_uri=uri,
+                    transcoded=False,
+                )
             logger.warning(
-                "%s: Speex (.spx) audio detected for %s but ffmpeg is not installed in PATH",
+                "%s: %s audio detected for %s but ffmpeg is not installed in PATH",
                 ErrorCode.E_MDD_MISS,
+                source_ext,
                 uri,
             )
             return await self._fallback_to_tts(
-                f"Speex (.spx) requires ffmpeg (not found in PATH) for {uri}",
+                f"{source_ext} audio requires ffmpeg (not found in PATH) for {uri}",
                 fallback_text=fallback_text,
                 lang=lang,
             )
 
         try:
-            mp3_bytes = await self._transcoder(spx_bytes, ffmpeg_bin)
+            mp3_bytes = await self._transcoder(raw_bytes, ffmpeg_bin)
             self.transcode_cache_dir.mkdir(parents=True, exist_ok=True)
             tmp_path = cached_mp3.with_suffix(".mp3.tmp")
             tmp_path.write_bytes(mp3_bytes)
             tmp_path.replace(cached_mp3)
         except Exception as exc:
+            if fallback_on_failure == "passthrough":
+                logger.warning(
+                    "ffmpeg transcode failed for %s (%s): %s; returning native %s",
+                    uri,
+                    source_ext,
+                    exc,
+                    source_content_type,
+                )
+                return MediaResolutionResult(
+                    data=raw_bytes,
+                    content_type=source_content_type,
+                    anki_filename=anki_media_filename(uri, raw_bytes, ext=source_ext),
+                    resolved_uri=uri,
+                    transcoded=False,
+                )
             logger.warning("%s: ffmpeg transcode failed for %s: %s", ErrorCode.E_MDD_MISS, uri, exc)
             return await self._fallback_to_tts(
                 f"ffmpeg transcoding failed for {uri}: {exc}",

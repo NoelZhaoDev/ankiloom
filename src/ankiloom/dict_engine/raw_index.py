@@ -45,6 +45,19 @@ RAW_INDEX_SCHEMA = RAW_INDEX_TABLES_SQL + "\n" + RAW_INDEX_INDEXES_SQL
 
 _LINK_PREFIX = "@@@LINK="
 _ENTRY_SEP = '\n<hr class="ankiloom-entry-sep" />\n'
+DEFAULT_MAX_LINK_TARGETS = 20
+
+
+def _dedupe_link_targets(raw_targets: list[str], *, exclude_lower: set[str] | None = None) -> list[str]:
+    seen: set[str] = set(exclude_lower) if exclude_lower else set()
+    out: list[str] = []
+    for raw in raw_targets:
+        cleaned = raw.strip()
+        low = cleaned.lower()
+        if cleaned and low not in seen:
+            seen.add(low)
+            out.append(cleaned)
+    return out
 
 
 def normalize_media_path(resource_path: str) -> str:
@@ -253,64 +266,155 @@ class RawDictStore:
         self.sqlite_path = Path(sqlite_path)
         self.dict_id = dict_id
 
-    def lookup_sync(self, query: str, *, max_hops: int = 3) -> DictLookupResult:
+    def lookup_sync(
+        self,
+        query: str,
+        *,
+        max_hops: int = 3,
+        max_link_targets: int = DEFAULT_MAX_LINK_TARGETS,
+    ) -> DictLookupResult:
         cleaned = query.strip()
         if not cleaned:
             return DictLookupResult(dict_id=self.dict_id, query=query)
 
+        cleaned_lower = cleaned.lower()
+        target_cap = max(1, max_link_targets)
+
         with open_sqlite_sync(self.sqlite_path, read_only=True) as conn:
-            current = cleaned
-            current_lower = current.lower()
-            visited: set[str] = {current_lower}
-            hops: list[str] = [current]
+            direct_rows = conn.execute(
+                "SELECT id, key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                (cleaned_lower, cleaned),
+            ).fetchall()
 
-            while True:
-                rows = conn.execute(
-                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
-                    (current_lower, current),
-                ).fetchall()
-                if rows:
-                    combined_html = _ENTRY_SEP.join(str(r["html"]) for r in rows)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        resolved_key=str(rows[0]["key"]),
-                        html=combined_html,
-                        hops=hops,
-                    )
+            collected_rows: list[tuple[int, str, str]] = []
+            seen_entry_ids: set[int] = set()
+            for r in direct_rows:
+                eid = int(r["id"])
+                if eid not in seen_entry_ids:
+                    seen_entry_ids.add(eid)
+                    collected_rows.append((eid, str(r["key"]), str(r["html"])))
 
-                link_row = conn.execute(
-                    "SELECT target_key FROM links WHERE source_lower = ? LIMIT 1",
-                    (current_lower,),
-                ).fetchone()
-                if link_row is None:
-                    error_code = ErrorCode.E_MDX_LINK if len(hops) > 1 else None
-                    suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        hops=hops,
-                        error_code=error_code,
-                        suggestions=suggestions,
-                    )
+            initial_link_rows = conn.execute(
+                "SELECT target_key FROM links WHERE source_lower = ? ORDER BY (source_key = ?) DESC, rowid ASC",
+                (cleaned_lower, cleaned),
+            ).fetchall()
+            initial_targets = _dedupe_link_targets(
+                [str(r["target_key"]) for r in initial_link_rows]
+            )
 
-                target_key = str(link_row["target_key"]).strip()
-                target_lower = target_key.lower()
+            resolved_paths: list[list[str]] = []
+            linked_entry_keys: list[str] = []
+            first_failure_hops: list[str] | None = None
+            resolved_targets_count = 0
 
-                if target_lower in visited or len(hops) > max_hops:
-                    suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        hops=hops + [target_key],
-                        error_code=ErrorCode.E_MDX_LINK,
-                        suggestions=suggestions,
-                    )
+            for init_target in initial_targets:
+                if resolved_targets_count >= target_cap:
+                    break
+                init_lower = init_target.lower()
+                if init_lower == cleaned_lower:
+                    if first_failure_hops is None:
+                        first_failure_hops = [cleaned, init_target]
+                    continue
 
-                visited.add(target_lower)
-                hops.append(target_key)
-                current = target_key
-                current_lower = target_lower
+                branch_rows, branch_hops = self._resolve_link_branch_sync(
+                    conn,
+                    start_key=cleaned,
+                    start_lower=cleaned_lower,
+                    first_target=init_target,
+                    max_hops=max_hops,
+                )
+                if branch_rows:
+                    added_any = False
+                    for eid, ekey, ehtml in branch_rows:
+                        if eid not in seen_entry_ids:
+                            seen_entry_ids.add(eid)
+                            collected_rows.append((eid, ekey, ehtml))
+                            added_any = True
+                    if added_any:
+                        resolved_targets_count += 1
+                        resolved_paths.append(branch_hops)
+                        first_key = branch_rows[0][1]
+                        if first_key not in linked_entry_keys:
+                            linked_entry_keys.append(first_key)
+                elif first_failure_hops is None:
+                    first_failure_hops = branch_hops
+
+            if collected_rows:
+                combined_html = _ENTRY_SEP.join(html for _, _, html in collected_rows)
+                if direct_rows:
+                    resolved_key = str(direct_rows[0]["key"])
+                    hops = [cleaned] + linked_entry_keys
+                elif len(resolved_paths) == 1:
+                    resolved_key = collected_rows[0][1]
+                    hops = resolved_paths[0]
+                else:
+                    resolved_key = cleaned
+                    hops = [cleaned] + linked_entry_keys
+                return DictLookupResult(
+                    dict_id=self.dict_id,
+                    query=query,
+                    resolved_key=resolved_key,
+                    html=combined_html,
+                    hops=hops,
+                )
+
+            if initial_targets:
+                suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
+                return DictLookupResult(
+                    dict_id=self.dict_id,
+                    query=query,
+                    hops=first_failure_hops or [cleaned],
+                    error_code=ErrorCode.E_MDX_LINK,
+                    suggestions=suggestions,
+                )
+
+            suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
+            return DictLookupResult(
+                dict_id=self.dict_id,
+                query=query,
+                hops=[cleaned],
+                error_code=None,
+                suggestions=suggestions,
+            )
+
+    def _resolve_link_branch_sync(
+        self,
+        conn,
+        *,
+        start_key: str,
+        start_lower: str,
+        first_target: str,
+        max_hops: int,
+    ) -> tuple[list[tuple[int, str, str]], list[str]]:
+        current = first_target
+        current_lower = current.lower()
+        visited: set[str] = {start_lower, current_lower}
+        hops: list[str] = [start_key, current]
+
+        while True:
+            rows = conn.execute(
+                "SELECT id, key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                (current_lower, current),
+            ).fetchall()
+            if rows:
+                return [(int(r["id"]), str(r["key"]), str(r["html"])) for r in rows], hops
+
+            link_row = conn.execute(
+                "SELECT target_key FROM links WHERE source_lower = ? ORDER BY (source_key = ?) DESC, rowid ASC LIMIT 1",
+                (current_lower, current),
+            ).fetchone()
+            if link_row is None:
+                return [], hops
+
+            target_key = str(link_row["target_key"]).strip()
+            target_lower = target_key.lower()
+            if not target_key or target_lower in visited or len(hops) > max_hops:
+                return [], hops + ([target_key] if target_key else [])
+
+            visited.add(target_lower)
+            hops.append(target_key)
+            current = target_key
+            current_lower = target_lower
 
     def _fuzzy_suggestions_sync(self, conn, query: str, limit: int = 5) -> list[str]:
         suggestions: list[str] = []
@@ -348,67 +452,160 @@ class RawDictStore:
             ).fetchone()
             return bytes(row["data"]) if row is not None else None
 
-    async def lookup(self, query: str, *, max_hops: int = 3) -> DictLookupResult:
+    async def lookup(
+        self,
+        query: str,
+        *,
+        max_hops: int = 3,
+        max_link_targets: int = DEFAULT_MAX_LINK_TARGETS,
+    ) -> DictLookupResult:
         cleaned = query.strip()
         if not cleaned:
             return DictLookupResult(dict_id=self.dict_id, query=query)
 
+        cleaned_lower = cleaned.lower()
+        target_cap = max(1, max_link_targets)
+
         async with open_sqlite_async(self.sqlite_path, read_only=True) as conn:
-            current = cleaned
-            current_lower = current.lower()
-            visited: set[str] = {current_lower}
-            hops: list[str] = [current]
+            async with conn.execute(
+                "SELECT id, key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                (cleaned_lower, cleaned),
+            ) as cur:
+                direct_rows = await cur.fetchall()
 
-            while True:
-                async with conn.execute(
-                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
-                    (current_lower, current),
-                ) as cur:
-                    rows = await cur.fetchall()
-                if rows:
-                    combined_html = _ENTRY_SEP.join(str(r["html"]) for r in rows)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        resolved_key=str(rows[0]["key"]),
-                        html=combined_html,
-                        hops=hops,
-                    )
+            collected_rows: list[tuple[int, str, str]] = []
+            seen_entry_ids: set[int] = set()
+            for r in direct_rows:
+                eid = int(r["id"])
+                if eid not in seen_entry_ids:
+                    seen_entry_ids.add(eid)
+                    collected_rows.append((eid, str(r["key"]), str(r["html"])))
 
-                async with conn.execute(
-                    "SELECT target_key FROM links WHERE source_lower = ? LIMIT 1",
-                    (current_lower,),
-                ) as cur:
-                    link_row = await cur.fetchone()
+            async with conn.execute(
+                "SELECT target_key FROM links WHERE source_lower = ? ORDER BY (source_key = ?) DESC, rowid ASC",
+                (cleaned_lower, cleaned),
+            ) as cur:
+                initial_link_rows = await cur.fetchall()
 
-                if link_row is None:
-                    error_code = ErrorCode.E_MDX_LINK if len(hops) > 1 else None
-                    suggestions = await self._fuzzy_suggestions_async(conn, cleaned)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        hops=hops,
-                        error_code=error_code,
-                        suggestions=suggestions,
-                    )
+            initial_targets = _dedupe_link_targets(
+                [str(r["target_key"]) for r in initial_link_rows]
+            )
 
-                target_key = str(link_row["target_key"]).strip()
-                target_lower = target_key.lower()
+            resolved_paths: list[list[str]] = []
+            linked_entry_keys: list[str] = []
+            first_failure_hops: list[str] | None = None
+            resolved_targets_count = 0
 
-                if target_lower in visited or len(hops) > max_hops:
-                    suggestions = await self._fuzzy_suggestions_async(conn, cleaned)
-                    return DictLookupResult(
-                        dict_id=self.dict_id,
-                        query=query,
-                        hops=hops + [target_key],
-                        error_code=ErrorCode.E_MDX_LINK,
-                        suggestions=suggestions,
-                    )
+            for init_target in initial_targets:
+                if resolved_targets_count >= target_cap:
+                    break
+                init_lower = init_target.lower()
+                if init_lower == cleaned_lower:
+                    if first_failure_hops is None:
+                        first_failure_hops = [cleaned, init_target]
+                    continue
 
-                visited.add(target_lower)
-                hops.append(target_key)
-                current = target_key
-                current_lower = target_lower
+                branch_rows, branch_hops = await self._resolve_link_branch_async(
+                    conn,
+                    start_key=cleaned,
+                    start_lower=cleaned_lower,
+                    first_target=init_target,
+                    max_hops=max_hops,
+                )
+                if branch_rows:
+                    added_any = False
+                    for eid, ekey, ehtml in branch_rows:
+                        if eid not in seen_entry_ids:
+                            seen_entry_ids.add(eid)
+                            collected_rows.append((eid, ekey, ehtml))
+                            added_any = True
+                    if added_any:
+                        resolved_targets_count += 1
+                        resolved_paths.append(branch_hops)
+                        first_key = branch_rows[0][1]
+                        if first_key not in linked_entry_keys:
+                            linked_entry_keys.append(first_key)
+                elif first_failure_hops is None:
+                    first_failure_hops = branch_hops
+
+            if collected_rows:
+                combined_html = _ENTRY_SEP.join(html for _, _, html in collected_rows)
+                if direct_rows:
+                    resolved_key = str(direct_rows[0]["key"])
+                    hops = [cleaned] + linked_entry_keys
+                elif len(resolved_paths) == 1:
+                    resolved_key = collected_rows[0][1]
+                    hops = resolved_paths[0]
+                else:
+                    resolved_key = cleaned
+                    hops = [cleaned] + linked_entry_keys
+                return DictLookupResult(
+                    dict_id=self.dict_id,
+                    query=query,
+                    resolved_key=resolved_key,
+                    html=combined_html,
+                    hops=hops,
+                )
+
+            if initial_targets:
+                suggestions = await self._fuzzy_suggestions_async(conn, cleaned)
+                return DictLookupResult(
+                    dict_id=self.dict_id,
+                    query=query,
+                    hops=first_failure_hops or [cleaned],
+                    error_code=ErrorCode.E_MDX_LINK,
+                    suggestions=suggestions,
+                )
+
+            suggestions = await self._fuzzy_suggestions_async(conn, cleaned)
+            return DictLookupResult(
+                dict_id=self.dict_id,
+                query=query,
+                hops=[cleaned],
+                error_code=None,
+                suggestions=suggestions,
+            )
+
+    async def _resolve_link_branch_async(
+        self,
+        conn,
+        *,
+        start_key: str,
+        start_lower: str,
+        first_target: str,
+        max_hops: int,
+    ) -> tuple[list[tuple[int, str, str]], list[str]]:
+        current = first_target
+        current_lower = current.lower()
+        visited: set[str] = {start_lower, current_lower}
+        hops: list[str] = [start_key, current]
+
+        while True:
+            async with conn.execute(
+                "SELECT id, key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                (current_lower, current),
+            ) as cur:
+                rows = await cur.fetchall()
+            if rows:
+                return [(int(r["id"]), str(r["key"]), str(r["html"])) for r in rows], hops
+
+            async with conn.execute(
+                "SELECT target_key FROM links WHERE source_lower = ? ORDER BY (source_key = ?) DESC, rowid ASC LIMIT 1",
+                (current_lower, current),
+            ) as cur:
+                link_row = await cur.fetchone()
+            if link_row is None:
+                return [], hops
+
+            target_key = str(link_row["target_key"]).strip()
+            target_lower = target_key.lower()
+            if not target_key or target_lower in visited or len(hops) > max_hops:
+                return [], hops + ([target_key] if target_key else [])
+
+            visited.add(target_lower)
+            hops.append(target_key)
+            current = target_key
+            current_lower = target_lower
 
     async def _fuzzy_suggestions_async(self, conn, query: str, limit: int = 5) -> list[str]:
         suggestions: list[str] = []
