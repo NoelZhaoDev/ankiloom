@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,7 +10,7 @@ from ankiloom.db.connection import open_sqlite_async, open_sqlite_sync
 from ankiloom.dict_engine.mdict_reader import MDDReader, MDXReader
 from ankiloom.models import DictLookupResult, ErrorCode, utc_now_iso
 
-RAW_INDEX_SCHEMA = """
+RAW_INDEX_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -21,15 +23,11 @@ CREATE TABLE IF NOT EXISTS entries (
     html TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_entries_key_lower ON entries (key_lower);
-
 CREATE TABLE IF NOT EXISTS links (
     source_key TEXT NOT NULL,
     source_lower TEXT NOT NULL,
     target_key TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_links_source_lower ON links (source_lower);
 
 CREATE TABLE IF NOT EXISTS media (
     path_lower TEXT PRIMARY KEY,
@@ -37,6 +35,13 @@ CREATE TABLE IF NOT EXISTS media (
     data BLOB NOT NULL
 );
 """
+
+RAW_INDEX_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_entries_key_lower ON entries (key_lower);
+CREATE INDEX IF NOT EXISTS idx_links_source_lower ON links (source_lower);
+"""
+
+RAW_INDEX_SCHEMA = RAW_INDEX_TABLES_SQL + "\n" + RAW_INDEX_INDEXES_SQL
 
 _LINK_PREFIX = "@@@LINK="
 _ENTRY_SEP = '\n<hr class="ankiloom-entry-sep" />\n'
@@ -79,6 +84,7 @@ class IndexStats:
     link_count: int
     media_count: int
     dict_title: str
+    elapsed_sec: float = 0.0
 
 
 def discover_sibling_mdds(mdx_path: Path) -> list[Path]:
@@ -103,9 +109,12 @@ def build_raw_sqlite(
     out_sqlite: str | Path,
     *,
     mdd_paths: list[str | Path] | None = None,
+    include_mdd: bool = True,
     overwrite: bool = True,
+    on_progress: Callable[[str], None] | None = None,
 ) -> IndexStats:
     """Build a lossless read-only Raw Layer SQLite KV index from .mdx and optional .mdd files."""
+    t0 = time.perf_counter()
     mdx_file = Path(mdx_path)
     out_path = Path(out_sqlite)
     if overwrite and out_path.exists():
@@ -116,16 +125,24 @@ def build_raw_sqlite(
                 sidecar.unlink()
 
     mdx_reader = MDXReader(mdx_file)
-    resolved_mdds = (
-        [Path(p) for p in mdd_paths] if mdd_paths is not None else discover_sibling_mdds(mdx_file)
-    )
+    if not include_mdd:
+        resolved_mdds: list[Path] = []
+    elif mdd_paths is not None:
+        resolved_mdds = [Path(p) for p in mdd_paths]
+    else:
+        resolved_mdds = discover_sibling_mdds(mdx_file)
 
     entry_count = 0
     link_count = 0
     media_count = 0
 
     with open_sqlite_sync(out_path, read_only=False) as conn:
-        conn.executescript(RAW_INDEX_SCHEMA)
+        # Fast bulk-load settings during one-time offline index creation, restored to WAL before close
+        conn.execute("PRAGMA synchronous = OFF;")
+        conn.execute("PRAGMA journal_mode = MEMORY;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -64000;")
+        conn.executescript(RAW_INDEX_TABLES_SQL)
 
         entry_batch: list[tuple[str, str, str]] = []
         link_batch: list[tuple[str, str, str]] = []
@@ -140,13 +157,17 @@ def build_raw_sqlite(
                 entry_batch.append((key, key.strip().lower(), html))
                 entry_count += 1
 
-            if len(entry_batch) >= 2000:
+            if len(entry_batch) >= 5000:
                 conn.executemany(
                     "INSERT INTO entries (key, key_lower, html) VALUES (?, ?, ?)",
                     entry_batch,
                 )
                 entry_batch.clear()
-            if len(link_batch) >= 2000:
+                if on_progress and (entry_count % 20000 == 0):
+                    on_progress(
+                        f"MDX progress: entries={entry_count}, links={link_count} ({time.perf_counter() - t0:.1f}s)"
+                    )
+            if len(link_batch) >= 5000:
                 conn.executemany(
                     "INSERT INTO links (source_key, source_lower, target_key) VALUES (?, ?, ?)",
                     link_batch,
@@ -163,6 +184,11 @@ def build_raw_sqlite(
                 "INSERT INTO links (source_key, source_lower, target_key) VALUES (?, ?, ?)",
                 link_batch,
             )
+        conn.commit()
+        if on_progress:
+            on_progress(
+                f"MDX done: entries={entry_count}, links={link_count} ({time.perf_counter() - t0:.1f}s)"
+            )
 
         for mdd_file in resolved_mdds:
             mdd_reader = MDDReader(mdd_file)
@@ -170,17 +196,29 @@ def build_raw_sqlite(
             for raw_path, blob in mdd_reader.iter_resources():
                 media_batch.append((normalize_media_path(raw_path), raw_path, blob))
                 media_count += 1
-                if len(media_batch) >= 500:
+                if len(media_batch) >= 2000:
                     conn.executemany(
                         "INSERT OR REPLACE INTO media (path_lower, raw_path, data) VALUES (?, ?, ?)",
                         media_batch,
                     )
                     media_batch.clear()
+                    if on_progress and (media_count % 20000 == 0):
+                        on_progress(
+                            f"MDD progress ({mdd_file.name}): media={media_count} ({time.perf_counter() - t0:.1f}s)"
+                        )
             if media_batch:
                 conn.executemany(
                     "INSERT OR REPLACE INTO media (path_lower, raw_path, data) VALUES (?, ?, ?)",
                     media_batch,
                 )
+            conn.commit()
+            if on_progress:
+                on_progress(
+                    f"MDD done ({mdd_file.name}): media={media_count} ({time.perf_counter() - t0:.1f}s)"
+                )
+
+        # Build secondary indexes once after bulk insert
+        conn.executescript(RAW_INDEX_INDEXES_SQL)
 
         meta_rows = [
             ("dict_title", mdx_reader.header.title),
@@ -193,13 +231,18 @@ def build_raw_sqlite(
         ]
         conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta_rows)
         conn.commit()
+        # Restore standard WAL + NORMAL durability mode
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
 
+    elapsed = time.perf_counter() - t0
     return IndexStats(
         sqlite_path=out_path,
         entry_count=entry_count,
         link_count=link_count,
         media_count=media_count,
         dict_title=mdx_reader.header.title,
+        elapsed_sec=elapsed,
     )
 
 
@@ -223,8 +266,8 @@ class RawDictStore:
 
             while True:
                 rows = conn.execute(
-                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY id ASC",
-                    (current_lower,),
+                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                    (current_lower, current),
                 ).fetchall()
                 if rows:
                     combined_html = _ENTRY_SEP.join(str(r["html"]) for r in rows)
@@ -241,7 +284,6 @@ class RawDictStore:
                     (current_lower,),
                 ).fetchone()
                 if link_row is None:
-                    # Dead link if we already followed at least one @@@LINK= hop
                     error_code = ErrorCode.E_MDX_LINK if len(hops) > 1 else None
                     suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
                     return DictLookupResult(
@@ -255,7 +297,6 @@ class RawDictStore:
                 target_key = str(link_row["target_key"]).strip()
                 target_lower = target_key.lower()
 
-                # Guard: cycle detected OR hop depth exceeded (> max_hops redirects)
                 if target_lower in visited or len(hops) > max_hops:
                     suggestions = self._fuzzy_suggestions_sync(conn, cleaned)
                     return DictLookupResult(
@@ -275,7 +316,6 @@ class RawDictStore:
         suggestions: list[str] = []
         seen: set[str] = set()
 
-        # 1. Exact stem matches
         for stem in _candidate_stems(query):
             row = conn.execute(
                 "SELECT key FROM entries WHERE key_lower = ? LIMIT 1", (stem,)
@@ -284,7 +324,6 @@ class RawDictStore:
                 seen.add(row["key"])
                 suggestions.append(str(row["key"]))
 
-        # 2. Prefix fallback
         if len(suggestions) < limit:
             prefix = query.strip().lower()[:4]
             if prefix:
@@ -322,8 +361,8 @@ class RawDictStore:
 
             while True:
                 async with conn.execute(
-                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY id ASC",
-                    (current_lower,),
+                    "SELECT key, html FROM entries WHERE key_lower = ? ORDER BY (key = ?) DESC, id ASC",
+                    (current_lower, current),
                 ) as cur:
                     rows = await cur.fetchall()
                 if rows:

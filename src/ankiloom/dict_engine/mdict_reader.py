@@ -1,8 +1,9 @@
-"""Pure-Python MDict v1.2 / v2.0 (.mdx / .mdd) binary reader.
+"""Pure-Python streaming MDict v1.2 / v2.0 (.mdx / .mdd) binary reader.
 
-Supports uncompressed (type 0) and zlib-compressed (type 2) blocks, plus
-Ripemd128 fast-decryption of v2.0 encrypted key-block headers (common in real
-commercial MDict files), with zero C-extension build dependencies on Python 3.13+.
+Streams blocks sequentially from disk (low peak RAM even on multi-GB .mdd files),
+supports uncompressed (type 0) and zlib-compressed (type 2) blocks plus Ripemd128
+fast-decryption of v2.0 encrypted key-block headers, with zero C-extension build
+dependencies on Python 3.13+.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 _ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 
@@ -144,6 +146,13 @@ def _decompress_block(block: bytes) -> bytes:
     return raw
 
 
+def _read_exact(fh: BinaryIO, n: int, path: Path) -> bytes:
+    chunk = fh.read(n)
+    if len(chunk) != n:
+        raise ValueError(f"Unexpected EOF in MDict file {path}")
+    return chunk
+
+
 @dataclass(frozen=True)
 class MDictHeader:
     version: float
@@ -161,9 +170,10 @@ class _BaseMDictReader:
         if not self.path.exists():
             raise FileNotFoundError(f"MDict file not found: {self.path}")
 
-        self._raw = self.path.read_bytes()
-        self._pos = 0
-        self.header = self._read_header()
+        with self.path.open("rb") as fh:
+            self.header = self._read_header(fh)
+            self._key_section_offset = fh.tell()
+
         self._version = self.header.version
         self._number_format = ">Q" if self._version >= 2.0 else ">I"
         self._number_width = 8 if self._version >= 2.0 else 4
@@ -181,17 +191,10 @@ class _BaseMDictReader:
             return "gb18030"
         return low
 
-    def _read_bytes(self, n: int) -> bytes:
-        chunk = self._raw[self._pos : self._pos + n]
-        if len(chunk) != n:
-            raise ValueError(f"Unexpected EOF in MDict file {self.path}")
-        self._pos += n
-        return chunk
-
-    def _read_header(self) -> MDictHeader:
-        header_size = struct.unpack(">I", self._read_bytes(4))[0]
-        header_bytes = self._read_bytes(header_size)
-        checksum = struct.unpack("<I", self._read_bytes(4))[0]
+    def _read_header(self, fh: BinaryIO) -> MDictHeader:
+        header_size = struct.unpack(">I", _read_exact(fh, 4, self.path))[0]
+        header_bytes = _read_exact(fh, header_size, self.path)
+        checksum = struct.unpack("<I", _read_exact(fh, 4, self.path))[0]
         if (zlib.adler32(header_bytes) & 0xFFFFFFFF) != checksum:
             raise ValueError(f"MDict header checksum mismatch in {self.path}")
 
@@ -215,22 +218,22 @@ class _BaseMDictReader:
             raw_attrs=attrs,
         )
 
-    def _read_key_list(self) -> list[tuple[int, str]]:
+    def _read_key_list(self, fh: BinaryIO) -> list[tuple[int, str]]:
         if self._version >= 2.0:
-            header_bytes = self._read_bytes(40)
-            checksum = struct.unpack(">I", self._read_bytes(4))[0]
+            header_bytes = _read_exact(fh, 40, self.path)
+            checksum = struct.unpack(">I", _read_exact(fh, 4, self.path))[0]
             if (zlib.adler32(header_bytes) & 0xFFFFFFFF) != checksum:
                 raise ValueError("MDict key header checksum mismatch")
             num_blocks, num_entries, _decomp_len, key_info_len, key_blocks_len = struct.unpack(
                 ">5Q", header_bytes
             )
         else:
-            header_bytes = self._read_bytes(16)
+            header_bytes = _read_exact(fh, 16, self.path)
             num_blocks, num_entries, key_info_len, key_blocks_len = struct.unpack(
                 ">4I", header_bytes
             )
 
-        key_info_raw = self._read_bytes(key_info_len)
+        key_info_raw = _read_exact(fh, key_info_len, self.path)
         if self._version >= 2.0:
             if self.header.encrypted & 2:
                 key_info_raw = _mdx_decrypt(key_info_raw)
@@ -245,15 +248,11 @@ class _BaseMDictReader:
         size_w = 2 if self._version >= 2.0 else 1
 
         for _ in range(num_blocks):
-            # entries_in_block
             i += self._number_width
-            # first_key
             first_size = struct.unpack(size_fmt, key_info[i : i + size_w])[0]
             i += size_w + (first_size + text_term) * self._char_width
-            # last_key
             last_size = struct.unpack(size_fmt, key_info[i : i + size_w])[0]
             i += size_w + (last_size + text_term) * self._char_width
-            # comp_size, decomp_size
             comp_size = struct.unpack(self._number_format, key_info[i : i + self._number_width])[0]
             i += self._number_width
             decomp_size = struct.unpack(
@@ -262,14 +261,18 @@ class _BaseMDictReader:
             i += self._number_width
             block_infos.append((comp_size, decomp_size))
 
-        key_blocks_raw = self._read_bytes(key_blocks_len)
         key_list: list[tuple[int, str]] = []
-        offset = 0
+        read_total = 0
         for comp_size, _decomp_size in block_infos:
-            block = _decompress_block(key_blocks_raw[offset : offset + comp_size])
-            offset += comp_size
+            comp_chunk = _read_exact(fh, comp_size, self.path)
+            read_total += comp_size
+            block = _decompress_block(comp_chunk)
             key_list.extend(self._split_key_block(block))
 
+        if read_total != key_blocks_len:
+            raise ValueError(
+                f"MDict key blocks length mismatch: expected {key_blocks_len}, read {read_total}"
+            )
         if len(key_list) != num_entries:
             raise ValueError(
                 f"MDict key count mismatch: expected {num_entries}, got {len(key_list)}"
@@ -303,62 +306,71 @@ class _BaseMDictReader:
         return result
 
     def iter_raw_records(self) -> Iterator[tuple[str, bytes]]:
-        self._pos = 0
-        self._read_header()
-        key_list = self._read_key_list()
+        with self.path.open("rb") as fh:
+            fh.seek(self._key_section_offset)
+            key_list = self._read_key_list(fh)
 
-        num_record_blocks = struct.unpack(
-            self._number_format, self._read_bytes(self._number_width)
-        )[0]
-        num_entries = struct.unpack(
-            self._number_format, self._read_bytes(self._number_width)
-        )[0]
-        _record_info_size = struct.unpack(
-            self._number_format, self._read_bytes(self._number_width)
-        )[0]
-        _record_blocks_size = struct.unpack(
-            self._number_format, self._read_bytes(self._number_width)
-        )[0]
-
-        if num_entries != len(key_list):
-            raise ValueError("MDict record entry count does not match key list")
-
-        record_block_sizes: list[tuple[int, int]] = []
-        for _ in range(num_record_blocks):
-            comp_size = struct.unpack(
-                self._number_format, self._read_bytes(self._number_width)
+            num_record_blocks = struct.unpack(
+                self._number_format, _read_exact(fh, self._number_width, self.path)
             )[0]
-            decomp_size = struct.unpack(
-                self._number_format, self._read_bytes(self._number_width)
+            num_entries = struct.unpack(
+                self._number_format, _read_exact(fh, self._number_width, self.path)
             )[0]
-            record_block_sizes.append((comp_size, decomp_size))
+            _record_info_size = struct.unpack(
+                self._number_format, _read_exact(fh, self._number_width, self.path)
+            )[0]
+            _record_blocks_size = struct.unpack(
+                self._number_format, _read_exact(fh, self._number_width, self.path)
+            )[0]
 
-        key_idx = 0
-        total_keys = len(key_list)
-        uncompressed_offset = 0
+            if num_entries != len(key_list):
+                raise ValueError("MDict record entry count does not match key list")
 
-        for comp_size, decomp_size in record_block_sizes:
-            block_bytes = _decompress_block(self._read_bytes(comp_size))
-            block_end = uncompressed_offset + len(block_bytes)
+            record_block_sizes: list[tuple[int, int]] = []
+            for _ in range(num_record_blocks):
+                comp_size = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+                decomp_size = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+                record_block_sizes.append((comp_size, decomp_size))
 
-            while key_idx < total_keys:
-                rec_start, key_text = key_list[key_idx]
-                if rec_start >= block_end:
-                    break
-                if key_idx + 1 < total_keys:
-                    rec_end = key_list[key_idx + 1][0]
-                else:
-                    rec_end = block_end
-                local_start = rec_start - uncompressed_offset
-                local_end = min(rec_end, block_end) - uncompressed_offset
-                yield key_text, block_bytes[local_start:local_end]
-                key_idx += 1
+            key_idx = 0
+            total_keys = len(key_list)
+            total_uncomp_size = sum(d for _, d in record_block_sizes)
+            buf = bytearray()
+            buf_start_offset = 0
 
-            uncompressed_offset += decomp_size
+            for comp_size, _decomp_size in record_block_sizes:
+                block_bytes = _decompress_block(_read_exact(fh, comp_size, self.path))
+                buf.extend(block_bytes)
+                buf_end_offset = buf_start_offset + len(buf)
+
+                consumed_until = buf_start_offset
+                while key_idx < total_keys:
+                    rec_start, key_text = key_list[key_idx]
+                    rec_end = (
+                        key_list[key_idx + 1][0]
+                        if key_idx + 1 < total_keys
+                        else total_uncomp_size
+                    )
+                    if rec_end > buf_end_offset:
+                        break
+                    local_start = rec_start - buf_start_offset
+                    local_end = rec_end - buf_start_offset
+                    yield key_text, bytes(buf[local_start:local_end])
+                    consumed_until = rec_end
+                    key_idx += 1
+
+                if consumed_until > buf_start_offset:
+                    trim = consumed_until - buf_start_offset
+                    del buf[:trim]
+                    buf_start_offset = consumed_until
 
 
 class MDXReader(_BaseMDictReader):
-    """Reader for .mdx dictionary files yielding (headword, raw_html)."""
+    """Streaming reader for .mdx dictionary files yielding (headword, raw_html)."""
 
     def __init__(self, path: str | Path) -> None:
         super().__init__(path, is_mdd=False)
@@ -370,7 +382,7 @@ class MDXReader(_BaseMDictReader):
 
 
 class MDDReader(_BaseMDictReader):
-    """Reader for .mdd resource files yielding (resource_path, raw_bytes)."""
+    """Streaming reader for .mdd resource files yielding (resource_path, raw_bytes)."""
 
     def __init__(self, path: str | Path) -> None:
         super().__init__(path, is_mdd=True)

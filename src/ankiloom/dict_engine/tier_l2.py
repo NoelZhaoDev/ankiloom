@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from bs4 import BeautifulSoup, Tag
 
 from ankiloom.config import DictionarySourceConfig
@@ -11,6 +13,9 @@ from ankiloom.models import (
     PronunciationCandidate,
     RawHtmlRef,
 )
+
+_VARIANT_UK_RE = re.compile(r"(?:^|[/_.-])(bre|gb|uk)(?:[/_.-]|$)", re.IGNORECASE)
+_VARIANT_US_RE = re.compile(r"(?:^|[/_.-])(ame|us)(?:[/_.-]|$)", re.IGNORECASE)
 
 
 def sound_href_to_mdd_uri(dict_id: str, href: str | None) -> str | None:
@@ -26,6 +31,16 @@ def sound_href_to_mdd_uri(dict_id: str, href: str | None) -> str | None:
     return None
 
 
+def _infer_variant(uri: str | None) -> str | None:
+    if not uri:
+        return None
+    if _VARIANT_UK_RE.search(uri):
+        return "uk"
+    if _VARIANT_US_RE.search(uri):
+        return "us"
+    return None
+
+
 def _extract_audio_from_node(dict_id: str, node: Tag, selector: str | None) -> str | None:
     if not selector:
         return None
@@ -36,6 +51,78 @@ def _extract_audio_from_node(dict_id: str, node: Tag, selector: str | None) -> s
     if isinstance(href, list):
         href = href[0] if href else None
     return sound_href_to_mdd_uri(dict_id, str(href) if href else None)
+
+
+def _clean_text(node: Tag, *, exclude_selectors: list[str] | None = None) -> str:
+    """Extract clean text without inserting artificial spaces inside inline tags (e.g. <i>ə</i>)."""
+    if exclude_selectors:
+        clone = BeautifulSoup(str(node), "lxml")
+        for sel in exclude_selectors:
+            if sel:
+                for rem in clone.select(sel):
+                    rem.decompose()
+        raw = clone.get_text("", strip=False)
+    else:
+        raw = node.get_text("", strip=False)
+    return " ".join(raw.replace("\xa0", " ").split())
+
+
+def _extract_pronunciations_from_scope(
+    dict_id: str,
+    scope: Tag,
+    ipa_sel: str | None,
+    word_audio_sel: str | None,
+) -> list[PronunciationCandidate]:
+    ipa_values: list[str] = []
+    if ipa_sel:
+        for node in scope.select(ipa_sel):
+            val = _clean_text(node)
+            if val and val not in ipa_values:
+                ipa_values.append(val)
+
+    word_audio_uris: list[str] = []
+    if word_audio_sel:
+        for a_node in scope.select(word_audio_sel):
+            href = a_node.get("href") or a_node.get("src")
+            uri = sound_href_to_mdd_uri(dict_id, str(href) if href else None)
+            if uri and uri not in word_audio_uris:
+                word_audio_uris.append(uri)
+
+    out: list[PronunciationCandidate] = []
+    if word_audio_uris:
+        default_ipa = ipa_values[0] if ipa_values else ""
+        for uri in word_audio_uris:
+            out.append(
+                PronunciationCandidate(
+                    system="ipa",
+                    variant=_infer_variant(uri),
+                    value=default_ipa,
+                    audio_uri=uri,
+                    source=dict_id,
+                )
+            )
+        for extra_ipa in ipa_values[1:]:
+            out.append(
+                PronunciationCandidate(
+                    system="ipa",
+                    variant=None,
+                    value=extra_ipa,
+                    audio_uri=None,
+                    source=dict_id,
+                )
+            )
+    else:
+        for ipa_val in ipa_values:
+            out.append(
+                PronunciationCandidate(
+                    system="ipa",
+                    variant=None,
+                    value=ipa_val,
+                    audio_uri=None,
+                    source=dict_id,
+                )
+            )
+    return out
 
 
 class L2CssParser:
@@ -51,50 +138,22 @@ class L2CssParser:
         definitions: list[str] = []
         examples: list[ExampleCandidate] = []
 
-        # 1. Pronunciations (IPA + word audio)
-        ipa_nodes = soup.select(sel["ipa"]) if sel.get("ipa") else []
-        word_audio_nodes = soup.select(sel["word_audio"]) if sel.get("word_audio") else []
-        word_audio_uris: list[str] = []
-        for a_node in word_audio_nodes:
-            href = a_node.get("href") or a_node.get("src")
-            uri = sound_href_to_mdd_uri(source.id, str(href) if href else None)
-            if uri and uri not in word_audio_uris:
-                word_audio_uris.append(uri)
+        # 1. Pronunciations (scoped per entry_head when configured so homographs pair cleanly)
+        head_scopes = soup.select(sel["entry_head"]) if sel.get("entry_head") else [soup]
+        seen_pron_keys: set[tuple[str, str | None]] = set()
+        for scope in head_scopes:
+            for cand in _extract_pronunciations_from_scope(
+                source.id, scope, sel.get("ipa"), sel.get("word_audio")
+            ):
+                key = (cand.value, cand.audio_uri)
+                if key not in seen_pron_keys:
+                    seen_pron_keys.add(key)
+                    pronunciations.append(cand)
 
-        if ipa_nodes:
-            for idx, node in enumerate(ipa_nodes):
-                val = " ".join(node.get_text(" ", strip=True).split())
-                if not val:
-                    continue
-                audio_uri = (
-                    word_audio_uris[idx]
-                    if idx < len(word_audio_uris)
-                    else (word_audio_uris[0] if word_audio_uris else None)
-                )
-                pronunciations.append(
-                    PronunciationCandidate(
-                        system="ipa",
-                        variant=None,
-                        value=val,
-                        audio_uri=audio_uri,
-                        source=source.id,
-                    )
-                )
-        elif word_audio_uris:
-            for uri in word_audio_uris:
-                pronunciations.append(
-                    PronunciationCandidate(
-                        system="ipa",
-                        variant=None,
-                        value="",
-                        audio_uri=uri,
-                        source=source.id,
-                    )
-                )
-
-        # 2. Senses -> definitions & examples
+        # 2. Senses -> definitions (with optional bilingual translation) & examples
         sense_blocks = soup.select(sel["sense_block"]) if sel.get("sense_block") else [soup]
         def_sel = sel.get("definition")
+        def_trans_sel = sel.get("definition_translation")
         ex_block_sel = sel.get("example_block")
         ex_text_sel = sel.get("example_text")
         ex_trans_sel = sel.get("example_translation")
@@ -105,10 +164,22 @@ class L2CssParser:
 
         for block in sense_blocks:
             if def_sel:
-                for d_node in block.select(def_sel):
-                    d_text = " ".join(d_node.get_text(" ", strip=True).split())
-                    if d_text and d_text not in definitions:
-                        definitions.append(d_text)
+                def_nodes = block.select(def_sel)
+                trans_nodes = block.select(def_trans_sel) if def_trans_sel else []
+                for idx, d_node in enumerate(def_nodes):
+                    d_text = _clean_text(d_node)
+                    t_text = _clean_text(trans_nodes[idx]) if idx < len(trans_nodes) else ""
+                    if d_text and t_text:
+                        combined_def = f"{t_text} — {d_text}"
+                    else:
+                        combined_def = t_text or d_text
+                    if combined_def and combined_def not in definitions:
+                        definitions.append(combined_def)
+            elif def_trans_sel:
+                for t_node in block.select(def_trans_sel):
+                    t_text = _clean_text(t_node)
+                    if t_text and t_text not in definitions:
+                        definitions.append(t_text)
 
             if ex_block_sel:
                 for ex_node in block.select(ex_block_sel):
@@ -118,25 +189,21 @@ class L2CssParser:
                     if ex_trans_sel:
                         t_node = ex_node.select_one(ex_trans_sel)
                         if t_node is not None:
-                            trans_text = " ".join(t_node.get_text(" ", strip=True).split()) or None
+                            trans_text = _clean_text(t_node) or None
 
                     if ex_text_sel:
                         txt_node = ex_node.select_one(ex_text_sel)
                         ex_text = (
-                            " ".join(txt_node.get_text(" ", strip=True).split())
+                            _clean_text(
+                                txt_node,
+                                exclude_selectors=[ex_audio_sel] if ex_audio_sel else None,
+                            )
                             if txt_node is not None
                             else ""
                         )
                     else:
-                        # Clone via BeautifulSoup to exclude speaker/translation children cleanly
-                        clone = BeautifulSoup(str(ex_node), "lxml")
-                        if ex_audio_sel:
-                            for rem in clone.select(ex_audio_sel):
-                                rem.decompose()
-                        if ex_trans_sel:
-                            for rem in clone.select(ex_trans_sel):
-                                rem.decompose()
-                        ex_text = " ".join(clone.get_text(" ", strip=True).split())
+                        excludes = [s for s in (ex_audio_sel, ex_trans_sel) if s]
+                        ex_text = _clean_text(ex_node, exclude_selectors=excludes)
 
                     if ex_text and ex_text not in seen_example_texts:
                         seen_example_texts.add(ex_text)

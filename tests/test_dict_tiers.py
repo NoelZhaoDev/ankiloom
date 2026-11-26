@@ -119,3 +119,59 @@ async def test_l1_l2_waterfall_priority_and_cache_versioning(
     enriched_miss = await aggregator.enrich_proposal(p_miss)
     assert enriched_miss.status == ProposalStatus.ENRICHED
     assert enriched_miss.candidates.examples == []
+
+
+def test_l2_css_multi_accent_entry_head_and_inline_ipa() -> None:
+    from ankiloom.dict_engine.tier_l2 import L2CssParser
+
+    html = """
+    <div class="entry">
+      <div class="head">
+        <span class="ipa">/ˈrek<i>ə</i>rd/</span>
+        <a href="sound://hwd/bre/rec_uk.mp3">UK</a>
+        <a href="sound://hwd/ame/rec_us.mp3">US</a>
+      </div>
+      <div class="head">
+        <span class="ipa">/rɪˈkɔːd/</span>
+        <a href="sound://hwd/bre/rec_v_uk.mp3">UK</a>
+        <a href="sound://hwd/ame/rec_v_us.mp3">US</a>
+      </div>
+      <div class="sense">
+        <span class="def">a written account</span>
+        <span class="defcn">记录</span>
+        <div class="ex">
+          <span class="en"><a href="sound://exa/ex1.mp3">Play</a> Keep a record.</span>
+          <span class="cn">做记录。</span>
+        </div>
+      </div>
+    </div>
+    """
+    src = DictionarySourceConfig(
+        id="bilingual",
+        lang="en",
+        tier="L2_CSS",
+        raw_sqlite_path="unused.sqlite",
+        selectors={
+            "entry_head": "div.head",
+            "ipa": "span.ipa",
+            "word_audio": "a[href^='sound://hwd/']",
+            "sense_block": "div.sense",
+            "definition": "span.def",
+            "definition_translation": "span.defcn",
+            "example_block": "div.ex",
+            "example_text": "span.en",
+            "example_translation": "span.cn",
+            "example_audio": "a[href^='sound://exa/']",
+        },
+    )
+    entry = L2CssParser().parse(src, "record", html)
+    assert [(p.variant, p.value, p.audio_uri) for p in entry.pronunciations] == [
+        ("uk", "/ˈrekərd/", "mdd://bilingual/hwd/bre/rec_uk.mp3"),
+        ("us", "/ˈrekərd/", "mdd://bilingual/hwd/ame/rec_us.mp3"),
+        ("uk", "/rɪˈkɔːd/", "mdd://bilingual/hwd/bre/rec_v_uk.mp3"),
+        ("us", "/rɪˈkɔːd/", "mdd://bilingual/hwd/ame/rec_v_us.mp3"),
+    ]
+    assert entry.definitions == ["记录 — a written account"]
+    assert entry.examples[0].text == "Keep a record."
+    assert entry.examples[0].translation == "做记录。"
+    assert entry.examples[0].audio_uri == "mdd://bilingual/exa/ex1.mp3"

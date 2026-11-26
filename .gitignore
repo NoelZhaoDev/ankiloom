@@ -9,6 +9,8 @@ config.local.yaml
 
 # 本地运行时数据、词典索引、缓存与快照
 data/
+RealDict/
+Real Dict/
 *.mdx
 *.mdd
 *.db

@@ -22,12 +22,23 @@ def index_dict(
         list[Path] | None,
         typer.Option("--mdd", help="Optional explicit .mdd files (auto-discovered if omitted)"),
     ] = None,
+    no_mdd: Annotated[
+        bool,
+        typer.Option("--no-mdd", help="Skip indexing sibling .mdd media files (fast text-only index)"),
+    ] = False,
 ) -> None:
     """Build a lossless Raw Layer SQLite index from .mdx / .mdd files."""
-    stats = build_raw_sqlite(mdx_path, out, mdd_paths=mdd)
+    stats = build_raw_sqlite(
+        mdx_path,
+        out,
+        mdd_paths=mdd,
+        include_mdd=not no_mdd,
+        on_progress=typer.echo,
+    )
     typer.echo(
         f"Indexed '{stats.dict_title}' -> {stats.sqlite_path} "
-        f"(entries={stats.entry_count}, links={stats.link_count}, media={stats.media_count})"
+        f"(entries={stats.entry_count}, links={stats.link_count}, "
+        f"media={stats.media_count}, elapsed={stats.elapsed_sec:.2f}s)"
     )
 
 
