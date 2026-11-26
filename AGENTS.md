@@ -40,3 +40,10 @@
 - 每次提交前必须执行 `git status` 检查，严禁盲目使用 `git add .` 导致 `config.local.yaml`、`.env`、`*.mdx`、`*.mdd`、`*.db`、`*.sqlite` 或 `data/` 误入版本库。
 - 按里程碑粒度执行符合 Conventional Commits 规范的本地提交，前提是当前里程碑对应 `uv run pytest` 全量通过。
 - 仅允许本地分支操作与本地提交，**禁止自动执行 `git push` 或任何破坏性历史重写命令**。
+
+## 6. V1 实战避坑与实现细节守则
+- **MDict 纯 Python 流式读取铁律**：Python 3.13 下传统 `readmdict` / `mdict-utils` 存在 `python-lzo` 编译与 `distutils` 移除风险，必须继续维护内置纯 Python 流式解析器（`mdict_reader.py`）；严禁将 `.mdx`/`.mdd` 整文件 `read_bytes()` 载入内存，必须保持文件句柄分块读取以应对 GB 级真实 `.mdd`。
+- **AnkiConnect 摘旗字段名与测试隔离**：调用 `setSpecificValueOfCard` 清除旗标时，`keys` 必须为复数 `["flags"]`（非 `"flag"`）、须带 `warning_check=True`，并按 `current_flags & ~0x7` 仅清除低 3 位；涉及 FastAPI / 进料去重的自动化测试必须显式注入 Mock/Offline `AnkiConnectClient`，避免命中本机已开启的真实桌面 Anki（`:8765`）。
+- **L2_CSS 文本提取与同形词头配对**：解析词典 HTML 文本必须使用 `get_text("", strip=False)` 再替换 `\xa0` 并折叠空白，禁止使用 `get_text(" ")` 以免把行内音标标签（如 `ˈæp<i>ə</i>l`）拆碎；多同形词头词典应使用可选 `entry_head` 选择器分块配对音标与英/美音频，Raw SQLite 查词需保持 `ORDER BY (key = ?) DESC, id ASC` 使大小写精确匹配优先。
+- **`ffmpeg` 运行时动态检测与降级**：严禁假设宿主机已安装 `ffmpeg`；处理 `.mdd` 魔数识别出的 `.spx`（Ogg/Speex）音频时必须通过 `shutil.which("ffmpeg")` 运行时检测，缺失或转码失败统一走 `E-MDD-MISS` 降级 TTS，且单元测试须同时覆盖有/无 `ffmpeg` 双路径。
+- **前端单屏静态构建与只读进料**：读取 `.xlsx` 必须先读入内存 `BytesIO` 再只读打开（保障源文件 `mtime` 与字节零变更）；每次修改 `frontend/src/` 后必须运行 `cd frontend && npm run build` 刷新 `frontend/dist/` 才能在 FastAPI 单端口服务生效，且严禁在前端引入任何路由库。
