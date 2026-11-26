@@ -222,6 +222,23 @@ class WorkbenchRepo:
             ) as cursor:
                 return await cursor.fetchone() is not None
 
+    async def get_active_headwords(self, lang: str) -> set[str]:
+        """Return headwords currently active in local intake queue (PENDING/ENRICHED/APPROVED)."""
+        lang_norm = lang.strip().lower()
+        active: set[str] = set()
+        async with open_sqlite_async(self.db_path) as conn:
+            async with conn.execute(
+                """
+                SELECT headword_norm FROM proposals
+                WHERE lang = ? AND mode = 'create'
+                  AND status IN ('PENDING', 'ENRICHED', 'APPROVED')
+                """,
+                (lang_norm,),
+            ) as cursor:
+                for row in await cursor.fetchall():
+                    active.add(row["headword_norm"])
+        return active
+
     async def get_known_headwords(self, lang: str) -> set[str]:
         lang_norm = lang.strip().lower()
         known: set[str] = set()

@@ -97,11 +97,11 @@ async def test_api_intake_enrich_select_approve_generate_and_media_stream(
 
     from ankiloom.anki.client import AnkiConnectClient
 
-    def offline_anki(_req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("mock offline anki")
+    def empty_online_anki(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": [], "error": None})
 
     mock_anki = AnkiConnectClient(
-        cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_anki))
+        cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(empty_online_anki))
     )
 
     app = create_app(
@@ -248,8 +248,8 @@ async def test_generate_examples_returns_structured_json_errors_instead_of_500(
 
     from ankiloom.anki.client import AnkiConnectClient
 
-    def offline_anki(_req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("mock offline anki")
+    def empty_online_anki(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": [], "error": None})
 
     app = create_app(
         cfg,
@@ -258,7 +258,7 @@ async def test_generate_examples_returns_structured_json_errors_instead_of_500(
         ),
         tts_service=TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_fake_tts),
         anki_client=AnkiConnectClient(
-            cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_anki))
+            cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(empty_online_anki))
         ),
     )
     await app.state.container.workbench_repo.init_db()
@@ -275,3 +275,71 @@ async def test_generate_examples_returns_structured_json_errors_instead_of_500(
         detail = res.json()["detail"]
         assert detail["error_code"] == expected_code
         assert expected_msg_substr in detail["message"]
+
+
+@pytest.mark.asyncio
+async def test_api_intake_offline_anki_requires_explicit_confirmation(
+    tmp_path: Path, synthetic_xlsx_file: Path
+) -> None:
+    from ankiloom.anki.client import AnkiConnectClient
+
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb_offline.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache_offline.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        )
+    )
+
+    def offline_anki(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("mock offline anki")
+
+    app = create_app(
+        cfg,
+        tts_service=TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_fake_tts),
+        anki_client=AnkiConnectClient(
+            cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_anki))
+        ),
+    )
+    await app.state.container.workbench_repo.init_db()
+    await app.state.container.cache_repo.init_db()
+    await app.state.container.workbench_repo.record_synced_headword("en", "record", anki_note_id=1)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # Default paste/file reject when Anki is offline (503 E-ANKI-OFF)
+        paste_blocked = await client.post("/api/intake/paste", json={"text": "record\napple"})
+        assert paste_blocked.status_code == 503
+        assert paste_blocked.json()["detail"]["error_code"] == "E-ANKI-OFF"
+
+        files = {
+            "file": (
+                "inbox.xlsx",
+                synthetic_xlsx_file.read_bytes(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        }
+        file_blocked = await client.post("/api/intake/file", files=files)
+        assert file_blocked.status_code == 503
+        assert file_blocked.json()["detail"]["error_code"] == "E-ANKI-OFF"
+
+        # Explicit allow_offline_fallback=true succeeds & enforces preserved local history
+        paste_ok = await client.post(
+            "/api/intake/paste",
+            json={"text": "record\napple", "allow_offline_fallback": True},
+        )
+        assert paste_ok.status_code == 200
+        body = paste_ok.json()
+        assert body["imported_count"] == 1
+        assert body["skipped_duplicate_count"] == 1
+        assert body["skipped_duplicates"] == ["record"]
+        assert "Anki 离线" in body["message"]
+
+        file_ok = await client.post(
+            "/api/intake/file",
+            files=files,
+            data={"allow_offline_fallback": "true"},
+        )
+        assert file_ok.status_code == 200
+        assert file_ok.json()["imported_count"] == 1  # only "食べる" remains new

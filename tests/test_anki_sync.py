@@ -458,3 +458,80 @@ async def test_three_column_xlsx_context_hint_maps_to_anki_notes_and_reloom_prot
     push_reloom = await sync.push_approved()
     assert push_reloom.pushed_count == 1
     assert server.notes[record_note["noteId"]]["fields"]["Notes"]["value"] == "USER EDITED NOTE"
+
+
+@pytest.mark.asyncio
+async def test_deleted_anki_card_can_be_reimported_online_while_offline_enforces_history(
+    tmp_path: Path,
+) -> None:
+    """End-to-end SSOT test: deleting a card in Anki allows re-import online without erasing local history."""
+    from ankiloom.anki.client import AnkiOfflineError
+    from ankiloom.intake.importer import IntakeService
+
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        )
+    )
+    repo = WorkbenchRepo(cfg.storage.sqlite_state_db)
+    await repo.init_db()
+
+    server = FakeAnkiServer()
+    online_client = _make_anki_client(cfg, server)
+    tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir)
+    media = MediaResolver(cfg, tts)
+    sync = AnkiSyncService(cfg, repo, media, client=online_client)
+    intake = IntakeService(repo, default_lang="en", anki_dedup_checker=sync.find_existing_headwords)
+
+    # 1. Import, approve, and push "record" to Anki
+    res1 = await intake.import_paste("record", default_lang="en")
+    assert res1.imported_count == 1
+    p1 = await repo.get_proposal(res1.proposal_ids[0])
+    assert p1 is not None
+    p1.selected_fields.definition = "n. 纪录"
+    p1.status = ProposalStatus.APPROVED
+    await repo.update_proposal(p1)
+
+    push1 = await sync.push_approved()
+    assert push1.pushed_count == 1
+
+    # 2. While card still exists in Anki, re-import is blocked by live Anki check
+    dup_online = await intake.import_paste("record", default_lang="en")
+    assert dup_online.imported_count == 0
+    assert dup_online.skipped_duplicate_count == 1
+
+    # 3. User deletes the card in Anki -> live online re-import succeeds immediately!
+    server.notes.clear()
+    server.cards.clear()
+    reimport_online = await intake.import_paste("record", default_lang="en")
+    assert reimport_online.imported_count == 1
+    assert reimport_online.skipped_duplicate_count == 0
+
+    # Mark re-imported proposal skipped so active queue doesn't block offline check
+    p2 = await repo.get_proposal(reimport_online.proposal_ids[0])
+    assert p2 is not None
+    p2.status = ProposalStatus.SKIPPED
+    await repo.update_proposal(p2)
+
+    # 4. If Anki goes offline, default refuses to import; explicit fallback enforces preserved local history
+    def offline_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    offline_client = AnkiConnectClient(
+        cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_handler))
+    )
+    offline_sync = AnkiSyncService(cfg, repo, media, client=offline_client)
+    offline_intake = IntakeService(
+        repo, default_lang="en", anki_dedup_checker=offline_sync.find_existing_headwords
+    )
+
+    with pytest.raises(AnkiOfflineError):
+        await offline_intake.import_paste("record", default_lang="en")
+
+    fb = await offline_intake.import_paste("record", default_lang="en", allow_offline_fallback=True)
+    assert fb.imported_count == 0
+    assert fb.skipped_duplicate_count == 1
+    assert "Anki 离线" in fb.message

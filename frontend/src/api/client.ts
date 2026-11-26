@@ -193,17 +193,22 @@ export const api = {
   generateExamples: (id: string) =>
     requestJson<CardProposal>(`/api/proposals/${id}/generate-examples`, { method: 'POST' }),
 
-  intakePaste: (text: string, lang?: string) =>
+  intakePaste: (text: string, lang?: string, allowOfflineFallback = false) =>
     requestJson<IntakeSummary>('/api/intake/paste', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, lang }),
+      body: JSON.stringify({
+        text,
+        lang,
+        allow_offline_fallback: allowOfflineFallback,
+      }),
     }),
 
-  intakeFile: (file: File, lang?: string) => {
+  intakeFile: (file: File, lang?: string, allowOfflineFallback = false) => {
     const form = new FormData()
     form.append('file', file)
     if (lang) form.append('lang', lang)
+    if (allowOfflineFallback) form.append('allow_offline_fallback', 'true')
     return requestJson<IntakeSummary>('/api/intake/file', {
       method: 'POST',
       body: form,

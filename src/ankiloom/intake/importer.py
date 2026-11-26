@@ -9,6 +9,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
+from ankiloom.anki.client import AnkiOfflineError
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.models import (
     CardProposal,
@@ -171,6 +172,7 @@ class IntakeService:
         *,
         sheet_name: str | None = None,
         default_lang: str | None = None,
+        allow_offline_fallback: bool = False,
     ) -> IntakeSummary:
         """Read-only file intake: reads raw bytes into memory without ever modifying source file."""
         path = Path(file_path)
@@ -180,6 +182,7 @@ class IntakeService:
             filename=path.name,
             sheet_name=sheet_name,
             default_lang=default_lang,
+            allow_offline_fallback=allow_offline_fallback,
         )
 
     async def import_file_bytes(
@@ -189,6 +192,7 @@ class IntakeService:
         filename: str,
         sheet_name: str | None = None,
         default_lang: str | None = None,
+        allow_offline_fallback: bool = False,
     ) -> IntakeSummary:
         suffix = Path(filename).suffix.lower()
         if suffix in {".xlsx", ".xlsm"}:
@@ -197,17 +201,33 @@ class IntakeService:
             items = parse_csv_bytes(data)
         else:
             raise ValueError(f"Unsupported intake file format: {suffix} (expected .xlsx or .csv)")
-        return await self.import_items(items, default_lang=default_lang)
+        return await self.import_items(
+            items,
+            default_lang=default_lang,
+            allow_offline_fallback=allow_offline_fallback,
+        )
 
     async def import_paste(
-        self, text: str, *, default_lang: str | None = None
+        self,
+        text: str,
+        *,
+        default_lang: str | None = None,
+        allow_offline_fallback: bool = False,
     ) -> IntakeSummary:
         lang = (default_lang or self.default_lang).strip().lower() or "en"
         items = parse_quick_paste(text, default_lang=lang)
-        return await self.import_items(items, default_lang=lang)
+        return await self.import_items(
+            items,
+            default_lang=lang,
+            allow_offline_fallback=allow_offline_fallback,
+        )
 
     async def import_items(
-        self, items: list[IntakeItem], *, default_lang: str | None = None
+        self,
+        items: list[IntakeItem],
+        *,
+        default_lang: str | None = None,
+        allow_offline_fallback: bool = False,
     ) -> IntakeSummary:
         fallback_lang = (default_lang or self.default_lang).strip().lower() or "en"
         summary = IntakeSummary()
@@ -230,12 +250,26 @@ class IntakeService:
             return summary
 
         known_by_lang: dict[str, set[str]] = {}
+        used_offline_fallback = False
         for lang, hw_list in by_lang_headwords.items():
-            known = await self.repo.get_known_headwords(lang)
-            if self.anki_dedup_checker is not None:
+            if self.anki_dedup_checker is None:
+                known_by_lang[lang] = await self.repo.get_known_headwords(lang)
+                continue
+
+            try:
                 remote_known = await self.anki_dedup_checker(lang, hw_list)
-                known |= {normalize_headword(w) for w in remote_known}
-            known_by_lang[lang] = known
+            except AnkiOfflineError:
+                if not allow_offline_fallback:
+                    raise
+                used_offline_fallback = True
+                # Offline fallback: preserve and enforce full local history (active + synced)
+                known_by_lang[lang] = await self.repo.get_known_headwords(lang)
+            else:
+                # Online SSOT: active local queue + live Anki deck state (allows re-importing deleted cards)
+                active_known = await self.repo.get_active_headwords(lang)
+                known_by_lang[lang] = active_known | {
+                    normalize_headword(w) for w in remote_known
+                }
 
         to_create: list[CardProposal] = []
         seen_in_batch: set[tuple[str, str]] = set()
@@ -270,5 +304,8 @@ class IntakeService:
             )
         else:
             summary.message = f"成功导入 {summary.imported_count} 词"
+
+        if used_offline_fallback:
+            summary.message += "（Anki 离线，已按本地历史记录去重）"
 
         return summary

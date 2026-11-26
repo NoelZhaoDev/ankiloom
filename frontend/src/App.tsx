@@ -497,6 +497,8 @@ export default function App() {
       <IntakeModal
         open={intakeOpen}
         defaultLang={currentProposal?.lang ?? 'en'}
+        ankiOnline={ankiStatus?.online ?? false}
+        onRefreshAnkiStatus={refreshAnkiStatus}
         onClose={() => setIntakeOpen(false)}
         onImported={handleImported}
       />

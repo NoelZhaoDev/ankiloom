@@ -25,6 +25,7 @@ router = APIRouter(prefix="/api")
 class PasteIntakeRequest(BaseModel):
     text: str = Field(min_length=1)
     lang: str | None = None
+    allow_offline_fallback: bool = False
 
 
 class ProposalUpdateRequest(BaseModel):
@@ -67,7 +68,22 @@ async def health(request: Request) -> dict[str, Any]:
 @router.post("/intake/paste", response_model=IntakeSummary)
 async def intake_paste(body: PasteIntakeRequest, request: Request) -> IntakeSummary:
     container = _get_container(request)
-    summary = await container.intake_service.import_paste(body.text, default_lang=body.lang)
+    try:
+        summary = await container.intake_service.import_paste(
+            body.text,
+            default_lang=body.lang,
+            allow_offline_fallback=body.allow_offline_fallback,
+        )
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_code": exc.error_code,
+                "message": "Anki 当前未启动，无法实时核对删卡状态；请先开启 Anki，或确认继续离线导入（将改用本地历史记录强制去重）。",
+            },
+        ) from exc
+    except AnkiRpcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     for pid in summary.proposal_ids:
         container.scheduler.enqueue(
             pid, priority=PrefetchPriority.P2_BACKGROUND, presynthesize_first_tts=False
@@ -81,6 +97,7 @@ async def intake_file(
     file: Annotated[UploadFile, File(...)],
     sheet_name: Annotated[str | None, Form()] = None,
     lang: Annotated[str | None, Form()] = None,
+    allow_offline_fallback: Annotated[bool, Form()] = False,
 ) -> IntakeSummary:
     container = _get_container(request)
     raw_bytes = await file.read()
@@ -91,9 +108,20 @@ async def intake_file(
             filename=filename,
             sheet_name=sheet_name or container.config.storage.intake_sheet_name,
             default_lang=lang,
+            allow_offline_fallback=allow_offline_fallback,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_code": exc.error_code,
+                "message": "Anki 当前未启动，无法实时核对删卡状态；请先开启 Anki，或确认继续离线导入（将改用本地历史记录强制去重）。",
+            },
+        ) from exc
+    except AnkiRpcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     for pid in summary.proposal_ids:
         container.scheduler.enqueue(
             pid, priority=PrefetchPriority.P2_BACKGROUND, presynthesize_first_tts=False

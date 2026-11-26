@@ -90,6 +90,8 @@ def test_intake_modal_tab_support_and_client_non_json_guard() -> None:
     assert "e.key === 'Tab'" in modal_src
     assert "insertAtSelection('\\t')" in modal_src
     assert "extractTsvFromHtmlTable" in modal_src
+    assert "E-ANKI-OFF" in modal_src
+    assert "知晓风险，仍要离线导入" in modal_src
 
     client_src = (FRONTEND_DIR / "src" / "api" / "client.ts").read_text(encoding="utf-8")
     assert "try {\n      payload = JSON.parse(text)" in client_src

@@ -86,36 +86,36 @@ class AnkiSyncService:
         return await self.provisioner.ensure_ready(langs)
 
     async def find_existing_headwords(self, lang: str, headwords: list[str]) -> set[str]:
-        """Layer-2 dedup hook for IntakeService: query Anki target deck via findNotes."""
+        """Layer-2 SSOT dedup hook for IntakeService: query Anki target deck via findNotes.
+
+        Propagates AnkiOfflineError / AnkiRpcError so callers can distinguish between
+        'online with zero matches' (e.g. deleted card) and 'Anki offline'.
+        """
         if not headwords:
             return set()
         mapping = self.config.anki.mapping_for_lang(lang)
         found: set[str] = set()
-        try:
-            # Query in safe batches so very large imports don't exceed query limits
-            for start in range(0, len(headwords), 50):
-                batch = headwords[start : start + 50]
-                terms = " OR ".join(
-                    f'{mapping.dedup_field}:"{_escape_anki_query(hw.strip())}"'
-                    for hw in batch
-                    if hw.strip()
-                )
-                if not terms:
-                    continue
-                query = f'deck:"{_escape_anki_query(mapping.deck)}" ({terms})'
-                note_ids = await self.client.find_notes(query)
-                if not note_ids:
-                    continue
-                infos = await self.client.notes_info(note_ids)
-                for info in infos:
-                    fields = info.get("fields") or {}
-                    f_obj = fields.get(mapping.dedup_field)
-                    val = f_obj.get("value", "") if isinstance(f_obj, dict) else ""
-                    if val and str(val).strip():
-                        found.add(normalize_headword(str(val)))
-        except (AnkiOfflineError, AnkiRpcError) as exc:
-            logger.warning("Anki dedup check skipped (%s): %s", ErrorCode.E_ANKI_OFF, exc)
-            return set()
+        # Query in safe batches so very large imports don't exceed query limits
+        for start in range(0, len(headwords), 50):
+            batch = headwords[start : start + 50]
+            terms = " OR ".join(
+                f'{mapping.dedup_field}:"{_escape_anki_query(hw.strip())}"'
+                for hw in batch
+                if hw.strip()
+            )
+            if not terms:
+                continue
+            query = f'deck:"{_escape_anki_query(mapping.deck)}" ({terms})'
+            note_ids = await self.client.find_notes(query)
+            if not note_ids:
+                continue
+            infos = await self.client.notes_info(note_ids)
+            for info in infos:
+                fields = info.get("fields") or {}
+                f_obj = fields.get(mapping.dedup_field)
+                val = f_obj.get("value", "") if isinstance(f_obj, dict) else ""
+                if val and str(val).strip():
+                    found.add(normalize_headword(str(val)))
         return found
 
     def _infer_lang_from_note(self, note_info: dict[str, Any], deck_name: str | None) -> str:

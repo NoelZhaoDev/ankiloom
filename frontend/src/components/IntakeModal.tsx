@@ -1,6 +1,24 @@
-import { useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
-import { FileSpreadsheet, Upload, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { AlertTriangle, FileSpreadsheet, RefreshCw, Upload, X } from 'lucide-react'
 import { api, type IntakeSummary } from '../api/client'
+
+type ApiErrorWithDetail = Error & {
+  status?: number
+  detail?: { error_code?: string; message?: string } | string
+}
+
+function isAnkiOfflineError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  const typed = err as ApiErrorWithDetail
+  if (
+    typeof typed.detail === 'object' &&
+    typed.detail !== null &&
+    typed.detail.error_code === 'E-ANKI-OFF'
+  ) {
+    return true
+  }
+  return typed.status === 503
+}
 
 function extractTsvFromHtmlTable(html: string): string | null {
   if (!html || !/<tr[\s>]/i.test(html)) return null
@@ -21,13 +39,19 @@ function extractTsvFromHtmlTable(html: string): string | null {
 interface IntakeModalProps {
   open: boolean
   defaultLang: string
+  ankiOnline: boolean
+  onRefreshAnkiStatus: () => Promise<void> | void
   onClose: () => void
   onImported: (summary: IntakeSummary) => void
 }
 
+type OfflinePendingAction = { kind: 'paste' } | { kind: 'file'; file: File }
+
 export function IntakeModal({
   open,
   defaultLang,
+  ankiOnline,
+  onRefreshAnkiStatus,
   onClose,
   onImported,
 }: IntakeModalProps) {
@@ -36,8 +60,17 @@ export function IntakeModal({
   const [pasteText, setPasteText] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [offlinePending, setOfflinePending] = useState<OfflinePendingAction | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
+  useEffect(() => {
+    if (open) {
+      setError(null)
+      setOfflinePending(null)
+      void onRefreshAnkiStatus()
+    }
+  }, [open, onRefreshAnkiStatus])
 
   if (!open) return null
 
@@ -80,35 +113,56 @@ export function IntakeModal({
     }
   }
 
-  const handlePasteSubmit = async () => {
+  const handlePasteSubmit = async (allowOfflineFallback = false) => {
     if (!pasteText.trim()) return
     setSubmitting(true)
     setError(null)
     try {
-      const summary = await api.intakePaste(pasteText, lang)
+      const summary = await api.intakePaste(pasteText, lang, allowOfflineFallback)
       setPasteText('')
+      setOfflinePending(null)
       onImported(summary)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导入失败')
+      if (!allowOfflineFallback && isAnkiOfflineError(err)) {
+        setOfflinePending({ kind: 'paste' })
+        void onRefreshAnkiStatus()
+      } else {
+        setError(err instanceof Error ? err.message : '导入失败')
+      }
     } finally {
       setSubmitting(false)
     }
   }
 
-  const handleFileChange = async (file: File | null) => {
+  const handleFileChange = async (file: File | null, allowOfflineFallback = false) => {
     if (!file) return
     setSubmitting(true)
     setError(null)
     try {
-      const summary = await api.intakeFile(file, lang)
+      const summary = await api.intakeFile(file, lang, allowOfflineFallback)
+      setOfflinePending(null)
       onImported(summary)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '表格解析失败')
+      if (!allowOfflineFallback && isAnkiOfflineError(err)) {
+        setOfflinePending({ kind: 'file', file })
+        void onRefreshAnkiStatus()
+      } else {
+        setError(err instanceof Error ? err.message : '表格解析失败')
+      }
     } finally {
       setSubmitting(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  const handleOfflineRetryOrProceed = async (allowOfflineFallback: boolean) => {
+    if (!offlinePending) return
+    if (offlinePending.kind === 'paste') {
+      await handlePasteSubmit(allowOfflineFallback)
+    } else {
+      await handleFileChange(offlinePending.file, allowOfflineFallback)
     }
   }
 
@@ -155,6 +209,25 @@ export function IntakeModal({
         </div>
 
         <div className="p-5 space-y-4">
+          {!ankiOnline && !offlinePending && (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>
+                  Anki 当前未启动，建议先开启 Anki 以实时核对删卡状态；继续导入需确认改用本地历史记录强制去重。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void onRefreshAnkiStatus()}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                重检
+              </button>
+            </div>
+          )}
+
           <div className="flex items-center justify-between text-xs text-stone-500">
             <span>默认语种（表格未填 lang 列时生效）</span>
             <select
@@ -193,7 +266,7 @@ export function IntakeModal({
                 <button
                   type="button"
                   disabled={submitting || !pasteText.trim()}
-                  onClick={handlePasteSubmit}
+                  onClick={() => void handlePasteSubmit(false)}
                   className="rounded-md bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:bg-stone-300 cursor-pointer"
                 >
                   {submitting ? '导入中...' : '导入待审队列'}
@@ -224,6 +297,43 @@ export function IntakeModal({
                   onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
                 />
               </label>
+            </div>
+          )}
+
+          {offlinePending && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 space-y-2.5 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="space-y-1">
+                  <p className="font-medium">Anki 未启动，无法实时核对卡片是否已删除</p>
+                  <p className="text-amber-800 leading-relaxed">
+                    请先打开桌面版 Anki 后点击重试；若您明知风险仍决定离线导入，系统将使用本地历史记录强制拦截曾推送过的重复词（已在 Anki 删除的旧词可能会被误拦）。
+                  </p>
+                  {offlinePending.kind === 'file' && (
+                    <p className="font-mono text-[11px] text-amber-700">
+                      待导入文件：{offlinePending.file.name}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleOfflineRetryOrProceed(false)}
+                  className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {submitting ? '检测中...' : '重试（已开启 Anki）'}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleOfflineRetryOrProceed(true)}
+                  className="rounded-md bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {submitting ? '导入中...' : '知晓风险，仍要离线导入'}
+                </button>
+              </div>
             </div>
           )}
 
