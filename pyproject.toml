@@ -1,0 +1,17 @@
+[project]
+name = "ankiloom"
+version = "0.1.0"
+description = "Local Anki card-making workbench and minimalist keyboard-first review studio"
+readme = "README.md"
+authors = [
+    { name = "NoelZhaoDev", email = "contact@noelzhao.dev" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+ankiloom = "ankiloom:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
