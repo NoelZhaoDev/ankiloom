@@ -6,6 +6,8 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
+from ankiloom.anki.sync_service import PushSummary
 from ankiloom.media.resolver import MediaNotFoundError
 from ankiloom.models import (
     CardProposal,
@@ -13,6 +15,8 @@ from ankiloom.models import (
     ProposalMode,
     ProposalStatus,
 )
+from ankiloom.scheduler.queue import PrefetchPriority
+from ankiloom.snapshot.exporter import SnapshotResult
 
 router = APIRouter(prefix="/api")
 
@@ -38,6 +42,12 @@ class ProposalListResponse(BaseModel):
     counts: dict[str, int]
 
 
+class ResolveConflictRequest(BaseModel):
+    proposal_id: str
+    action: str
+    existing_note_id: int | None = None
+
+
 def _get_container(request: Request):
     return request.app.state.container
 
@@ -56,7 +66,12 @@ async def health(request: Request) -> dict[str, Any]:
 @router.post("/intake/paste", response_model=IntakeSummary)
 async def intake_paste(body: PasteIntakeRequest, request: Request) -> IntakeSummary:
     container = _get_container(request)
-    return await container.intake_service.import_paste(body.text, default_lang=body.lang)
+    summary = await container.intake_service.import_paste(body.text, default_lang=body.lang)
+    for pid in summary.proposal_ids:
+        container.scheduler.enqueue(
+            pid, priority=PrefetchPriority.P2_BACKGROUND, presynthesize_first_tts=False
+        )
+    return summary
 
 
 @router.post("/intake/file", response_model=IntakeSummary)
@@ -70,7 +85,7 @@ async def intake_file(
     raw_bytes = await file.read()
     filename = file.filename or "upload.xlsx"
     try:
-        return await container.intake_service.import_file_bytes(
+        summary = await container.intake_service.import_file_bytes(
             raw_bytes,
             filename=filename,
             sheet_name=sheet_name or container.config.storage.intake_sheet_name,
@@ -78,6 +93,11 @@ async def intake_file(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for pid in summary.proposal_ids:
+        container.scheduler.enqueue(
+            pid, priority=PrefetchPriority.P2_BACKGROUND, presynthesize_first_tts=False
+        )
+    return summary
 
 
 @router.get("/proposals", response_model=ProposalListResponse)
@@ -103,7 +123,7 @@ async def list_proposals(
 
 @router.get("/proposals/{proposal_id}", response_model=CardProposal)
 async def get_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
-    """Fast path: read deterministic L1/L2 + cached data immediately without blocking on slow LLM."""
+    """Fast path (P0): read deterministic L1/L2 + cache immediately, schedule P1 N+3 prefetch."""
     container = _get_container(request)
     proposal = await container.workbench_repo.get_proposal(proposal_id)
     if proposal is None:
@@ -112,6 +132,21 @@ async def get_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
     if proposal.status == ProposalStatus.PENDING:
         proposal = await container.aggregator.enrich_proposal(proposal, allow_slow_l3=False)
         proposal = await container.workbench_repo.update_proposal(proposal)
+
+    # If an L3 slow source exists for this lang and wasn't run yet, queue P0 async slow-path
+    has_l3 = any(
+        s.tier == "L3_LLM"
+        for s in container.config.dictionaries.sources_for_lang(proposal.lang)
+    )
+    if has_l3 and proposal.parser_trace.tier_used != "L3_LLM":
+        container.scheduler.enqueue(
+            proposal_id,
+            priority=PrefetchPriority.P0_CURRENT,
+            allow_slow_l3=True,
+            presynthesize_first_tts=True,
+        )
+
+    await container.scheduler.schedule_window_around(proposal_id)
     return proposal
 
 
@@ -124,7 +159,9 @@ async def enrich_proposal_full(proposal_id: str, request: Request) -> CardPropos
         raise HTTPException(status_code=404, detail="Proposal not found")
 
     proposal = await container.aggregator.enrich_proposal(proposal, allow_slow_l3=True)
-    return await container.workbench_repo.update_proposal(proposal)
+    updated = await container.workbench_repo.update_proposal(proposal)
+    container.event_bus.publish(updated)
+    return updated
 
 
 @router.get("/proposals/{proposal_id}/raw-html")
@@ -210,7 +247,6 @@ async def approve_proposal(proposal_id: str, request: Request) -> CardProposal:
             },
         )
 
-    # Ensure TTS audio is ready if an example without native audio is selected
     if (
         proposal.selected_fields.example_text.strip()
         and not proposal.selected_fields.example_audio_uri
@@ -240,7 +276,7 @@ async def skip_proposal(proposal_id: str, request: Request) -> CardProposal:
 
 @router.post("/proposals/{proposal_id}/generate-examples", response_model=CardProposal)
 async def generate_examples_for_proposal(proposal_id: str, request: Request) -> CardProposal:
-    """Slow-path LLM example generation (G hotkey)."""
+    """Slow-path LLM example generation (G hotkey) + SSE broadcast."""
     container = _get_container(request)
     proposal = await container.workbench_repo.get_proposal(proposal_id)
     if proposal is None:
@@ -256,7 +292,37 @@ async def generate_examples_for_proposal(proposal_id: str, request: Request) -> 
         id_prefix=f"ai_{existing_count + 1}",
     )
     proposal.candidates.examples.extend(generated)
-    return await container.workbench_repo.update_proposal(proposal)
+    updated = await container.workbench_repo.update_proposal(proposal)
+    container.event_bus.publish(updated)
+    return updated
+
+
+@router.get("/proposals/{proposal_id}/stream")
+async def stream_proposal_events(
+    proposal_id: str,
+    request: Request,
+    once: Annotated[bool, Query()] = False,
+) -> StreamingResponse:
+    """Slow-path SSE stream pushing L3 extraction, AI examples, and TTS readiness updates."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    async def event_gen():
+        yield f"event: proposal_updated\ndata: {proposal.model_dump_json()}\n\n"
+        if once:
+            return
+        async for chunk in container.event_bus.subscribe(proposal_id):
+            if await request.is_disconnected():
+                break
+            yield chunk
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/media/stream")
@@ -293,27 +359,79 @@ async def stream_media(
     return Response(content=resolved.data, media_type=resolved.content_type, headers=headers)
 
 
-@router.get("/proposals/{proposal_id}/stream")
-async def stream_proposal_events(proposal_id: str, request: Request) -> StreamingResponse:
-    """SSE endpoint for progressive slow-path updates (expanded with scheduler bus in M4)."""
-    container = _get_container(request)
-    proposal = await container.workbench_repo.get_proposal(proposal_id)
-    if proposal is None:
-        raise HTTPException(status_code=404, detail="Proposal not found")
-
-    async def event_gen():
-        yield f"event: proposal_updated\ndata: {proposal.model_dump_json()}\n\n"
-
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+# ---------------------------------------------------------------------------
+# AnkiConnect Sync & Snapshot Endpoints
+# ---------------------------------------------------------------------------
 
 
 @router.get("/anki/status")
-async def anki_status_stub(request: Request) -> dict[str, Any]:
-    """Status probe placeholder (live AnkiConnect RPC wired in M4)."""
+async def anki_status(request: Request) -> dict[str, Any]:
     container = _get_container(request)
+    return await container.anki_sync.check_status()
+
+
+@router.post("/anki/init")
+async def anki_init(request: Request) -> dict[str, Any]:
+    container = _get_container(request)
+    try:
+        res = await container.anki_sync.ensure_anki_ready()
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503, detail={"error_code": exc.error_code, "message": str(exc)}
+        ) from exc
     return {
-        "online": False,
-        "connect_url": container.config.anki.connect_url,
-        "error_code": "E-ANKI-OFF",
-        "message": "AnkiConnect 集成将在 M4 接入",
+        "created_decks": res.created_decks,
+        "skipped_decks": res.skipped_decks,
+        "created_models": res.created_models,
+        "skipped_models": res.skipped_models,
     }
+
+
+@router.post("/anki/pull-flagged", response_model=IntakeSummary)
+async def anki_pull_flagged(request: Request) -> IntakeSummary:
+    container = _get_container(request)
+    try:
+        summary = await container.anki_sync.pull_flagged_for_reloom()
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503, detail={"error_code": exc.error_code, "message": str(exc)}
+        ) from exc
+    except AnkiRpcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    for pid in summary.proposal_ids:
+        container.scheduler.enqueue(
+            pid, priority=PrefetchPriority.P2_BACKGROUND, presynthesize_first_tts=False
+        )
+    return summary
+
+
+@router.post("/anki/push", response_model=PushSummary)
+async def anki_push(request: Request) -> PushSummary:
+    container = _get_container(request)
+    return await container.anki_sync.push_approved()
+
+
+@router.post("/anki/resolve-conflict", response_model=CardProposal)
+async def anki_resolve_conflict(body: ResolveConflictRequest, request: Request) -> CardProposal:
+    container = _get_container(request)
+    try:
+        return await container.anki_sync.resolve_conflict(
+            body.proposal_id, body.action, existing_note_id=body.existing_note_id
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/snapshot/export", response_model=SnapshotResult)
+async def snapshot_export(request: Request) -> SnapshotResult:
+    container = _get_container(request)
+    try:
+        return await container.snapshot_exporter.export_xlsx()
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503, detail={"error_code": exc.error_code, "message": str(exc)}
+        ) from exc
+    except AnkiRpcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

@@ -95,8 +95,21 @@ async def test_api_intake_enrich_select_approve_generate_and_media_stream(
     tts_svc = TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_fake_tts)
     media_resolver = MediaResolver(cfg, tts_svc, ffmpeg_detector=lambda: None)
 
+    from ankiloom.anki.client import AnkiConnectClient
+
+    def offline_anki(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("mock offline anki")
+
+    mock_anki = AnkiConnectClient(
+        cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_anki))
+    )
+
     app = create_app(
-        cfg, llm_client=mock_llm, tts_service=tts_svc, media_resolver=media_resolver
+        cfg,
+        llm_client=mock_llm,
+        tts_service=tts_svc,
+        media_resolver=media_resolver,
+        anki_client=mock_anki,
     )
     await app.state.container.workbench_repo.init_db()
     await app.state.container.cache_repo.init_db()

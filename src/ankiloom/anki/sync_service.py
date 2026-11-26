@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from ankiloom.anki.client import AnkiConnectClient, AnkiOfflineError, AnkiRpcError
+from ankiloom.anki.mapper import AnkiFieldMapper
+from ankiloom.anki.provisioner import AnkiProvisioner, ProvisionResult
+from ankiloom.config import AppConfig
+from ankiloom.db.workbench_repo import WorkbenchRepo
+from ankiloom.media.resolver import MediaNotFoundError, MediaResolver
+from ankiloom.models import (
+    CardProposal,
+    ErrorCode,
+    IntakeSummary,
+    ProposalMode,
+    ProposalStatus,
+    SelectedFields,
+    normalize_headword,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class PushConflictItem(BaseModel):
+    proposal_id: str
+    headword: str
+    error_code: str
+    message: str
+    existing_note_id: int | None = None
+
+
+class PushSummary(BaseModel):
+    pushed_count: int = 0
+    failed_count: int = 0
+    conflicts: list[PushConflictItem] = Field(default_factory=list)
+    error_code: str | None = None
+    message: str = ""
+
+
+def _escape_anki_query(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+class AnkiSyncService:
+    """Orchestrates Intake push, Re-loom flag pull/safe update/unflag, and dual-layer dedup."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        repo: WorkbenchRepo,
+        media_resolver: MediaResolver,
+        *,
+        client: AnkiConnectClient | None = None,
+        mapper: AnkiFieldMapper | None = None,
+    ) -> None:
+        self.config = config
+        self.repo = repo
+        self.media_resolver = media_resolver
+        self.client = client or AnkiConnectClient(config.anki)
+        self.provisioner = AnkiProvisioner(config.anki, self.client)
+        self.mapper = mapper or AnkiFieldMapper()
+
+    async def check_status(self) -> dict[str, Any]:
+        try:
+            ver = await self.client.version()
+            return {
+                "online": True,
+                "api_version": ver,
+                "connect_url": self.config.anki.connect_url,
+                "error_code": None,
+                "message": f"AnkiConnect v{ver} 已连接",
+            }
+        except (AnkiOfflineError, AnkiRpcError) as exc:
+            return {
+                "online": False,
+                "api_version": None,
+                "connect_url": self.config.anki.connect_url,
+                "error_code": ErrorCode.E_ANKI_OFF,
+                "message": str(exc),
+            }
+
+    async def ensure_anki_ready(self, langs: list[str] | None = None) -> ProvisionResult:
+        return await self.provisioner.ensure_ready(langs)
+
+    async def find_existing_headwords(self, lang: str, headwords: list[str]) -> set[str]:
+        """Layer-2 dedup hook for IntakeService: query Anki target deck via findNotes."""
+        if not headwords:
+            return set()
+        mapping = self.config.anki.mapping_for_lang(lang)
+        found: set[str] = set()
+        try:
+            # Query in safe batches so very large imports don't exceed query limits
+            for start in range(0, len(headwords), 50):
+                batch = headwords[start : start + 50]
+                terms = " OR ".join(
+                    f'{mapping.dedup_field}:"{_escape_anki_query(hw.strip())}"'
+                    for hw in batch
+                    if hw.strip()
+                )
+                if not terms:
+                    continue
+                query = f'deck:"{_escape_anki_query(mapping.deck)}" ({terms})'
+                note_ids = await self.client.find_notes(query)
+                if not note_ids:
+                    continue
+                infos = await self.client.notes_info(note_ids)
+                for info in infos:
+                    fields = info.get("fields") or {}
+                    f_obj = fields.get(mapping.dedup_field)
+                    val = f_obj.get("value", "") if isinstance(f_obj, dict) else ""
+                    if val and str(val).strip():
+                        found.add(normalize_headword(str(val)))
+        except (AnkiOfflineError, AnkiRpcError) as exc:
+            logger.warning("Anki dedup check skipped (%s): %s", ErrorCode.E_ANKI_OFF, exc)
+            return set()
+        return found
+
+    def _infer_lang_from_note(self, note_info: dict[str, Any], deck_name: str | None) -> str:
+        tags = [str(t).lower() for t in (note_info.get("tags") or [])]
+        for lang_key in self.config.anki.mappings:
+            if f"lang::{lang_key.lower()}" in tags:
+                return lang_key.lower()
+        if deck_name:
+            for lang_key, mapping in self.config.anki.mappings.items():
+                if mapping.deck == deck_name:
+                    return lang_key.lower()
+        return self.config.runtime.default_lang.lower()
+
+    async def pull_flagged_for_reloom(self) -> IntakeSummary:
+        """Spec §1.1 & §4: Pull cards with configured reloom_flag (default flag:2) into queue."""
+        flag_num = self.config.anki.reloom_flag
+        note_ids = await self.client.find_notes(f"flag:{flag_num}")
+        if not note_ids:
+            return IntakeSummary(
+                imported_count=0,
+                message=f"未在 Anki 中找到带旗标 flag:{flag_num} 的待返工卡片",
+            )
+
+        existing_reloom_ids = await self.repo.get_active_reloom_note_ids()
+        infos = await self.client.notes_info(note_ids)
+
+        # Fetch card deck info once for accurate language inference
+        all_card_ids: list[int] = []
+        for info in infos:
+            all_card_ids.extend(int(c) for c in (info.get("cards") or []))
+        card_deck_map: dict[int, str] = {}
+        if all_card_ids:
+            for cinfo in await self.client.cards_info(all_card_ids):
+                if "cardId" in cinfo and "deckName" in cinfo:
+                    card_deck_map[int(cinfo["cardId"])] = str(cinfo["deckName"])
+
+        summary = IntakeSummary()
+        to_create: list[CardProposal] = []
+
+        for info in infos:
+            note_id = int(info.get("noteId", 0))
+            if not note_id:
+                continue
+            if note_id in existing_reloom_ids:
+                summary.skipped_duplicate_count += 1
+                continue
+
+            card_ids = [int(c) for c in (info.get("cards") or [])]
+            deck_name = card_deck_map.get(card_ids[0]) if card_ids else None
+            lang = self._infer_lang_from_note(info, deck_name)
+            mapping = self.config.anki.mapping_for_lang(lang)
+
+            fields = info.get("fields") or {}
+
+            def _field_val(fname: str, note_fields: dict[str, Any] = fields) -> str:
+                obj = note_fields.get(fname)
+                return str(obj.get("value", "")).strip() if isinstance(obj, dict) else ""
+
+            headword = _field_val(mapping.dedup_field)
+            if not headword and fields:
+                first_obj = next(iter(fields.values()))
+                headword = (
+                    str(first_obj.get("value", "")).strip() if isinstance(first_obj, dict) else ""
+                )
+            if not headword:
+                summary.skipped_empty_count += 1
+                continue
+
+            proposal = CardProposal(
+                mode=ProposalMode.RELOOM,
+                lang=lang,
+                status=ProposalStatus.PENDING,
+                anki_note_id=note_id,
+                anki_card_ids=card_ids,
+                selected_fields=SelectedFields(
+                    headword=headword,
+                    ipa=_field_val("IPA"),
+                    definition=_field_val("Meaning"),
+                    example_text=_field_val("Sentence"),
+                    example_translation=_field_val("SentenceTrans"),
+                ),
+            )
+            to_create.append(proposal)
+
+        if to_create:
+            await self.repo.bulk_create_proposals(to_create)
+            summary.imported_count = len(to_create)
+            summary.proposal_ids = [p.proposal_id for p in to_create]
+
+        summary.message = f"已从 Anki 拉取 {summary.imported_count} 张返工旧卡"
+        if summary.skipped_duplicate_count > 0:
+            summary.message += f"（跳过 {summary.skipped_duplicate_count} 张已在队列中）"
+        return summary
+
+    async def _upload_proposal_media(self, proposal: CardProposal) -> dict[str, str]:
+        """Resolve virtual URIs and idempotently upload via storeMediaFile."""
+        filename_map: dict[str, str] = {}
+        media_pairs = [
+            (proposal.selected_fields.word_audio_uri, proposal.selected_fields.headword),
+            (proposal.selected_fields.example_audio_uri, proposal.selected_fields.example_text),
+        ]
+        for uri, fallback_text in media_pairs:
+            if not uri or uri in filename_map:
+                continue
+            try:
+                resolved = await self.media_resolver.resolve(
+                    uri, fallback_text=fallback_text, lang=proposal.lang
+                )
+            except MediaNotFoundError as exc:
+                logger.warning("Skipping unavailable media %s during push: %s", uri, exc)
+                continue
+            await self.client.store_media_file(resolved.anki_filename, resolved.data)
+            filename_map[uri] = resolved.anki_filename
+        return filename_map
+
+    async def push_approved(self) -> PushSummary:
+        """Push all APPROVED proposals to Anki (Intake addNote + Re-loom safe updateNoteFields)."""
+        approved = await self.repo.list_proposals(statuses=[ProposalStatus.APPROVED])
+        if not approved:
+            return PushSummary(message="当前没有已确认待推送的卡片")
+
+        # Pre-flight AnkiConnect check (3s timeout -> E-ANKI-OFF keeps local APPROVED queue intact)
+        try:
+            await self.client.version()
+        except (AnkiOfflineError, AnkiRpcError) as exc:
+            return PushSummary(
+                failed_count=len(approved),
+                error_code=ErrorCode.E_ANKI_OFF,
+                message=f"AnkiConnect 未启动（{ErrorCode.E_ANKI_OFF}），已审卡片安全保留在本地队列: {exc}",
+            )
+
+        if self.config.anki.auto_provision:
+            langs = sorted({p.lang for p in approved})
+            await self.provisioner.ensure_ready(langs)
+
+        summary = PushSummary()
+
+        for proposal in approved:
+            mapping = self.config.anki.mapping_for_lang(proposal.lang)
+            try:
+                media_map = await self._upload_proposal_media(proposal)
+                rendered = self.mapper.render_fields(
+                    proposal, mapping, media_filename_map=media_map
+                )
+
+                if proposal.mode == ProposalMode.CREATE:
+                    await self._push_create_one(proposal, mapping, rendered, summary)
+                else:
+                    await self._push_reloom_one(proposal, mapping, rendered, summary)
+            except AnkiOfflineError as exc:
+                # Anki dropped mid-batch: keep remaining proposals in APPROVED state
+                summary.failed_count += 1
+                summary.error_code = ErrorCode.E_ANKI_OFF
+                summary.message = f"推送中断（{ErrorCode.E_ANKI_OFF}）：{exc}"
+                return summary
+            except Exception as exc:
+                summary.failed_count += 1
+                proposal.error_message = str(exc)
+                await self.repo.update_proposal(proposal)
+
+        if summary.conflicts:
+            summary.error_code = summary.conflicts[0].error_code
+            summary.message = (
+                f"成功推送 {summary.pushed_count} 张，{len(summary.conflicts)} 张存在冲突待处理"
+            )
+        elif summary.failed_count > 0:
+            summary.message = f"成功推送 {summary.pushed_count} 张，失败 {summary.failed_count} 张"
+        else:
+            summary.message = f"成功推送 {summary.pushed_count} 张卡片至 Anki"
+
+        return summary
+
+    async def _push_create_one(
+        self,
+        proposal: CardProposal,
+        mapping,
+        rendered_fields: dict[str, str],
+        summary: PushSummary,
+    ) -> None:
+        headword = proposal.selected_fields.headword
+        try:
+            note_id = await self.client.add_note(
+                deck_name=mapping.deck,
+                model_name=mapping.note_type,
+                fields=rendered_fields,
+                tags=mapping.tags,
+            )
+        except AnkiRpcError as exc:
+            if "duplicate" in exc.error_text.lower():
+                # Spec §8 E-ANKI-DUP: look up existing Note ID and hand choice to user
+                existing_ids = await self.client.find_notes(
+                    f'{mapping.dedup_field}:"{_escape_anki_query(headword)}"'
+                )
+                existing_nid = existing_ids[0] if existing_ids else None
+                proposal.status = ProposalStatus.ERROR
+                proposal.error_code = ErrorCode.E_ANKI_DUP
+                proposal.anki_note_id = existing_nid
+                proposal.error_message = (
+                    f"Anki 已存在首字段 '{headword}'（Note ID: {existing_nid}），可选择跳过或仅更新白名单字段"
+                )
+                await self.repo.update_proposal(proposal)
+                summary.failed_count += 1
+                summary.conflicts.append(
+                    PushConflictItem(
+                        proposal_id=proposal.proposal_id,
+                        headword=headword,
+                        error_code=ErrorCode.E_ANKI_DUP,
+                        message=proposal.error_message,
+                        existing_note_id=existing_nid,
+                    )
+                )
+                return
+            raise
+
+        proposal.status = ProposalStatus.SYNCED
+        proposal.anki_note_id = note_id
+        proposal.error_code = None
+        proposal.error_message = None
+        await self.repo.update_proposal(proposal)
+        await self.repo.record_synced_headword(proposal.lang, headword, anki_note_id=note_id)
+        summary.pushed_count += 1
+
+    async def _push_reloom_one(
+        self,
+        proposal: CardProposal,
+        mapping,
+        rendered_fields: dict[str, str],
+        summary: PushSummary,
+    ) -> None:
+        headword = proposal.selected_fields.headword
+        note_id = proposal.anki_note_id
+        if note_id is None:
+            raise ValueError("Re-loom proposal missing anki_note_id")
+
+        # Spec §8 E-ANKI-404: verify note still exists before updating
+        existing = await self.client.notes_info([note_id])
+        valid_note = next((n for n in existing if n.get("noteId") == note_id), None)
+        if valid_note is None:
+            proposal.status = ProposalStatus.ERROR
+            proposal.error_code = ErrorCode.E_ANKI_404
+            proposal.error_message = (
+                f"旧卡 Note ID {note_id} 在 Anki 中已被删除，可选择转为新卡重建或跳过"
+            )
+            await self.repo.update_proposal(proposal)
+            summary.failed_count += 1
+            summary.conflicts.append(
+                PushConflictItem(
+                    proposal_id=proposal.proposal_id,
+                    headword=headword,
+                    error_code=ErrorCode.E_ANKI_404,
+                    message=proposal.error_message,
+                )
+            )
+            return
+
+        # AGENTS.md §1 Anti-Overwrite Iron Rule: strict whitelist filtering!
+        safe_fields = self.mapper.filter_reloom_fields(rendered_fields, mapping)
+        await self.client.update_note_fields(note_id, safe_fields)
+
+        card_ids = [int(c) for c in (valid_note.get("cards") or proposal.anki_card_ids)]
+        if card_ids:
+            await self.client.clear_card_flags(card_ids)
+
+        proposal.status = ProposalStatus.SYNCED
+        proposal.error_code = None
+        proposal.error_message = None
+        await self.repo.update_proposal(proposal)
+        await self.repo.record_synced_headword(proposal.lang, headword, anki_note_id=note_id)
+        summary.pushed_count += 1
+
+    async def resolve_conflict(
+        self,
+        proposal_id: str,
+        action: str,
+        *,
+        existing_note_id: int | None = None,
+    ) -> CardProposal:
+        proposal = await self.repo.get_proposal(proposal_id)
+        if proposal is None:
+            raise KeyError(f"Proposal not found: {proposal_id}")
+
+        if action == "skip":
+            proposal.status = ProposalStatus.SKIPPED
+            proposal.error_code = None
+            proposal.error_message = None
+            return await self.repo.update_proposal(proposal)
+
+        if action == "recreate":
+            proposal.mode = ProposalMode.CREATE
+            proposal.anki_note_id = None
+            proposal.anki_card_ids = []
+            proposal.status = ProposalStatus.APPROVED
+            proposal.error_code = None
+            proposal.error_message = None
+            return await self.repo.update_proposal(proposal)
+
+        if action == "update_whitelist":
+            target_nid = existing_note_id or proposal.anki_note_id
+            if target_nid is None:
+                raise ValueError("Missing existing_note_id for update_whitelist resolution")
+            proposal.mode = ProposalMode.RELOOM
+            proposal.anki_note_id = target_nid
+            proposal.status = ProposalStatus.APPROVED
+            proposal.error_code = None
+            proposal.error_message = None
+            return await self.repo.update_proposal(proposal)
+
+        raise ValueError(f"Unsupported conflict resolution action: {action}")

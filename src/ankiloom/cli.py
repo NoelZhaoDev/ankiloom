@@ -93,5 +93,34 @@ def serve(
     uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
 
 
+@app.command("init-anki")
+def init_anki(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+) -> None:
+    """Idempotently initialize default Anki decks and AnkiLoom_Basic note type via AnkiConnect."""
+    import asyncio
+
+    from ankiloom.anki.client import AnkiConnectClient, AnkiOfflineError
+    from ankiloom.anki.provisioner import AnkiProvisioner
+    from ankiloom.config import load_config
+
+    cfg = load_config(config)
+    client = AnkiConnectClient(cfg.anki)
+    provisioner = AnkiProvisioner(cfg.anki, client)
+    try:
+        res = asyncio.run(provisioner.ensure_ready())
+    except AnkiOfflineError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Anki ready: created_decks={res.created_decks}, skipped_decks={res.skipped_decks}, "
+        f"created_models={res.created_models}, skipped_models={res.skipped_models}"
+    )
+
+
 def main() -> None:
     app()

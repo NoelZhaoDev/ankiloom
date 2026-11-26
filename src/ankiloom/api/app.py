@@ -10,6 +10,8 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from ankiloom.anki.client import AnkiConnectClient
+from ankiloom.anki.sync_service import AnkiSyncService
 from ankiloom.api.routes import router as api_router
 from ankiloom.config import AppConfig, load_config
 from ankiloom.db.cache_repo import DictCacheRepo
@@ -19,6 +21,9 @@ from ankiloom.intake.importer import IntakeService
 from ankiloom.llm.client import LLMClient
 from ankiloom.media.resolver import MediaResolver
 from ankiloom.media.tts import TTSService
+from ankiloom.scheduler.queue import PrefetchScheduler
+from ankiloom.scheduler.sse import ProposalEventBus
+from ankiloom.snapshot.exporter import SnapshotExporter
 
 
 @dataclass
@@ -30,6 +35,11 @@ class AppContainer:
     aggregator: DictionaryAggregator
     tts_service: TTSService
     media_resolver: MediaResolver
+    anki_client: AnkiConnectClient
+    anki_sync: AnkiSyncService
+    snapshot_exporter: SnapshotExporter
+    event_bus: ProposalEventBus
+    scheduler: PrefetchScheduler
     intake_service: IntakeService
 
 
@@ -39,6 +49,7 @@ def build_container(
     llm_client: LLMClient | None = None,
     tts_service: TTSService | None = None,
     media_resolver: MediaResolver | None = None,
+    anki_client: AnkiConnectClient | None = None,
 ) -> AppContainer:
     workbench_repo = WorkbenchRepo(config.storage.sqlite_state_db)
     cache_repo = DictCacheRepo(config.storage.sqlite_dict_cache_db)
@@ -46,8 +57,26 @@ def build_container(
     aggregator = DictionaryAggregator(config, cache_repo, llm_client=resolved_llm)
     resolved_tts = tts_service or TTSService(config.tts, config.storage.tts_cache_dir)
     resolved_media = media_resolver or MediaResolver(config, resolved_tts)
+    resolved_anki_client = anki_client or AnkiConnectClient(config.anki)
+    anki_sync = AnkiSyncService(
+        config,
+        workbench_repo,
+        resolved_media,
+        client=resolved_anki_client,
+    )
+    snapshot_exporter = SnapshotExporter(config, resolved_anki_client)
+    event_bus = ProposalEventBus()
+    scheduler = PrefetchScheduler(
+        config,
+        workbench_repo,
+        aggregator,
+        resolved_tts,
+        event_bus,
+    )
     intake_service = IntakeService(
-        workbench_repo, default_lang=config.runtime.default_lang
+        workbench_repo,
+        default_lang=config.runtime.default_lang,
+        anki_dedup_checker=anki_sync.find_existing_headwords,
     )
     return AppContainer(
         config=config,
@@ -57,6 +86,11 @@ def build_container(
         aggregator=aggregator,
         tts_service=resolved_tts,
         media_resolver=resolved_media,
+        anki_client=resolved_anki_client,
+        anki_sync=anki_sync,
+        snapshot_exporter=snapshot_exporter,
+        event_bus=event_bus,
+        scheduler=scheduler,
         intake_service=intake_service,
     )
 
@@ -64,7 +98,6 @@ def build_container(
 def resolve_frontend_dist_dir(explicit_dir: str | Path | None = None) -> Path:
     if explicit_dir is not None:
         return Path(explicit_dir)
-    # Repository root: src/ankiloom/api/app.py -> parents[3]
     repo_candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
     if repo_candidate.exists():
         return repo_candidate
@@ -77,6 +110,7 @@ def create_app(
     llm_client: LLMClient | None = None,
     tts_service: TTSService | None = None,
     media_resolver: MediaResolver | None = None,
+    anki_client: AnkiConnectClient | None = None,
     frontend_dist_dir: str | Path | None = None,
 ) -> FastAPI:
     resolved_config = config or load_config()
@@ -85,17 +119,20 @@ def create_app(
         llm_client=llm_client,
         tts_service=tts_service,
         media_resolver=media_resolver,
+        anki_client=anki_client,
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await container.workbench_repo.init_db()
         await container.cache_repo.init_db()
+        container.scheduler.start()
         warmup_task = asyncio.create_task(container.llm_client.warmup_startup_providers())
         app.state.warmup_task = warmup_task
         try:
             yield
         finally:
+            await container.scheduler.stop()
             if not warmup_task.done():
                 warmup_task.cancel()
 
