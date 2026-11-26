@@ -1,6 +1,22 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
 import { FileSpreadsheet, Upload, X } from 'lucide-react'
 import { api, type IntakeSummary } from '../api/client'
+
+function extractTsvFromHtmlTable(html: string): string | null {
+  if (!html || !/<tr[\s>]/i.test(html)) return null
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const rows = Array.from(doc.querySelectorAll('tr'))
+  if (rows.length === 0) return null
+  const lines = rows
+    .map((tr) =>
+      Array.from(tr.querySelectorAll('th, td'))
+        .map((cell) => (cell.textContent ?? '').replace(/\s+/g, ' ').trim())
+        .join('\t')
+        .trimEnd(),
+    )
+    .filter((line) => line.trim().length > 0)
+  return lines.some((line) => line.includes('\t')) ? lines.join('\n') : null
+}
 
 interface IntakeModalProps {
   open: boolean
@@ -21,8 +37,48 @@ export function IntakeModal({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   if (!open) return null
+
+  const insertAtSelection = (inserted: string) => {
+    const el = textareaRef.current
+    if (!el) {
+      setPasteText((prev) => prev + inserted)
+      return
+    }
+    const start = el.selectionStart ?? pasteText.length
+    const end = el.selectionEnd ?? pasteText.length
+    const next = pasteText.slice(0, start) + inserted + pasteText.slice(end)
+    setPasteText(next)
+    const caret = start + inserted.length
+    window.requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.selectionStart = caret
+        textareaRef.current.selectionEnd = caret
+      }
+    })
+  }
+
+  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      insertAtSelection('\t')
+    }
+  }
+
+  const handleTextareaPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const plain = e.clipboardData.getData('text/plain')
+    if (plain.includes('\t')) {
+      return
+    }
+    const html = e.clipboardData.getData('text/html')
+    const tableTsv = extractTsvFromHtmlTable(html)
+    if (tableTsv) {
+      e.preventDefault()
+      insertAtSelection(tableTsv)
+    }
+  }
 
   const handlePasteSubmit = async () => {
     if (!pasteText.trim()) return
@@ -114,12 +170,17 @@ export function IntakeModal({
           {tab === 'paste' ? (
             <div className="space-y-3">
               <textarea
+                ref={textareaRef}
                 rows={7}
                 autoFocus
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder={'每行一个词头，可选 TAB 分隔语境提示：\nrecord\tnoun: achievement\napple\nserendipity'}
-                className="w-full rounded-lg border border-stone-200 bg-stone-50/50 p-3 font-mono text-sm text-stone-800 placeholder:text-stone-400 focus:border-stone-400 focus:bg-white focus:outline-none"
+                onKeyDown={handleTextareaKeyDown}
+                onPaste={handleTextareaPaste}
+                placeholder={
+                  '每行一个词头，按 Tab 或输入 2+ 空格分隔语境提示：\nrecord\tnoun: achievement\napple\nserendipity'
+                }
+                className="w-full rounded-lg border border-stone-200 bg-stone-50/50 p-3 font-mono text-sm text-stone-800 [tab-size:4] placeholder:text-stone-400 focus:border-stone-400 focus:bg-white focus:outline-none"
               />
               <div className="flex justify-end gap-2">
                 <button
