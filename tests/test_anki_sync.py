@@ -10,7 +10,13 @@ import pytest
 from ankiloom.anki.client import AnkiConnectClient
 from ankiloom.anki.provisioner import ANKILOOM_BASIC_MODEL, AnkiProvisioner
 from ankiloom.anki.sync_service import AnkiSyncService
-from ankiloom.config import AppConfig, DictionariesConfig, DictionarySourceConfig, StorageConfig
+from ankiloom.config import (
+    AppConfig,
+    DictionariesConfig,
+    DictionarySourceConfig,
+    LanguageDictionariesConfig,
+    StorageConfig,
+)
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.dict_engine.raw_index import build_raw_sqlite
 from ankiloom.media.resolver import MediaResolver
@@ -195,11 +201,15 @@ async def test_intake_push_raw_row_passthrough_and_reloom_whitelist_protects_not
             local_media_dir=str(tmp_path / "media"),
         ),
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini", lang="en", tier="L2_CSS", raw_sqlite_path=str(dict_sqlite)
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini", tier="L2_CSS", raw_sqlite_path=str(dict_sqlite)
+                        )
+                    ]
                 )
-            ]
+            }
         ),
     )
     repo = WorkbenchRepo(cfg.storage.sqlite_state_db)

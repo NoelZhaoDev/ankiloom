@@ -7,10 +7,19 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel, model_validator
+from pydantic_core import PydanticUndefined
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+
+TriggerMode = Literal["always", "fallback", "on_demand"]
+FallbackCondition = Literal[
+    "ipa_empty",
+    "word_audio_empty",
+    "definition_empty",
+    "examples_empty",
+]
 
 DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
@@ -85,6 +94,7 @@ def _build_env_lookup(config_file: Path | None) -> dict[str, str]:
 def _interpolate_env(value: Any, env: Mapping[str, str] | None = None) -> Any:
     lookup = os.environ if env is None else env
     if isinstance(value, str):
+
         def _replace(match: re.Match[str]) -> str:
             var_name = match.group(1)
             fallback = match.group(2) if match.group(2) is not None else ""
@@ -164,28 +174,129 @@ class TTSConfig(BaseModel):
 
 
 class DictionarySourceConfig(BaseModel):
-    id: str
-    lang: str
+    id: str = Field(min_length=1)
+    label: str = ""
+    enabled: bool = True
     tier: Literal["L1_JSON", "L2_CSS", "L3_LLM"]
-    raw_sqlite_path: str
+    trigger_mode: TriggerMode = "always"
+    fallback_when: list[FallbackCondition] = Field(default_factory=list)
+    raw_sqlite_path: str = Field(min_length=1)
     parser_version: str = "1.0.0"
     selectors: dict[str, str] = Field(default_factory=dict)
     regex_preserve_audio: str = r"sound://[^\"'\s]+"
 
+    @model_validator(mode="after")
+    def _default_label(self) -> DictionarySourceConfig:
+        self.id = self.id.strip()
+        if not self.label.strip():
+            self.label = self.id
+        else:
+            self.label = self.label.strip()
+        return self
 
-class DictionariesConfig(BaseModel):
+
+class FieldPriorityConfig(BaseModel):
+    ipa: list[str] = Field(default_factory=list)
+    word_audio: list[str] = Field(default_factory=list)
+    definition: list[str] = Field(default_factory=list)
+    examples: list[str] = Field(default_factory=list)
+
+    def for_field(self, field_name: str) -> list[str]:
+        val = getattr(self, field_name, None)
+        return list(val) if isinstance(val, list) else []
+
+
+class LanguageDictionariesConfig(BaseModel):
     sources: list[DictionarySourceConfig] = Field(default_factory=list)
-    priority_by_lang: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    field_priority: FieldPriorityConfig = Field(default_factory=FieldPriorityConfig)
 
-    def get_source(self, dict_id: str) -> DictionarySourceConfig | None:
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> LanguageDictionariesConfig:
+        seen: set[str] = set()
         for src in self.sources:
-            if src.id == dict_id:
-                return src
+            if src.id in seen:
+                raise ValueError(f"Duplicate dictionary source id '{src.id}' in language group")
+            seen.add(src.id)
+        return self
+
+
+class DictionariesConfig(RootModel[dict[str, LanguageDictionariesConfig]]):
+    """V1.1 per-language dictionary configuration: dictionaries.<lang>.{sources, field_priority}."""
+
+    root: dict[str, LanguageDictionariesConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_lang_keys(cls, data: Any) -> Any:
+        if data is None or data is PydanticUndefined:
+            return {}
+        if isinstance(data, DictionariesConfig):
+            return data.root
+        if not isinstance(data, Mapping):
+            raise ValueError("dictionaries must be a mapping keyed by language code (e.g. en, ja)")
+        normalized: dict[str, Any] = {}
+        for raw_lang, group in data.items():
+            lang = str(raw_lang).strip().lower()
+            if not lang:
+                raise ValueError("Language code under dictionaries cannot be empty")
+            if lang in {"sources", "priority_by_lang"}:
+                raise ValueError(
+                    f"Legacy V1 key 'dictionaries.{lang}' is no longer supported; "
+                    "group dictionaries by language code (e.g. dictionaries.en.sources)."
+                )
+            normalized[lang] = {} if group is None else group
+        return normalized
+
+    def languages(self) -> list[str]:
+        return list(self.root.keys())
+
+    def group_for_lang(self, lang: str) -> LanguageDictionariesConfig:
+        norm = lang.strip().lower()
+        return self.root.get(norm, LanguageDictionariesConfig())
+
+    def sources_for_lang(
+        self, lang: str, *, enabled_only: bool = True
+    ) -> list[DictionarySourceConfig]:
+        group = self.group_for_lang(lang)
+        if not enabled_only:
+            return list(group.sources)
+        return [s for s in group.sources if s.enabled]
+
+    def get_source(
+        self, dict_id: str, *, lang: str | None = None
+    ) -> DictionarySourceConfig | None:
+        if lang is not None:
+            for src in self.group_for_lang(lang).sources:
+                if src.id == dict_id:
+                    return src
+            return None
+        for group in self.root.values():
+            for src in group.sources:
+                if src.id == dict_id:
+                    return src
         return None
 
-    def sources_for_lang(self, lang: str) -> list[DictionarySourceConfig]:
-        norm = lang.strip().lower()
-        return [s for s in self.sources if s.lang.strip().lower() == norm]
+    def field_priority_for_lang(self, lang: str, field_name: str) -> list[str]:
+        return self.group_for_lang(lang).field_priority.for_field(field_name)
+
+    def all_enabled_sources_with_lang(self) -> list[tuple[str, DictionarySourceConfig]]:
+        out: list[tuple[str, DictionarySourceConfig]] = []
+        for lang, group in self.root.items():
+            for src in group.sources:
+                if src.enabled:
+                    out.append((lang, src))
+        return out
+
+    def items(self):
+        return self.root.items()
+
+    def __getitem__(self, lang: str) -> LanguageDictionariesConfig:
+        return self.root[lang.strip().lower()]
+
+    def __contains__(self, lang: object) -> bool:
+        if not isinstance(lang, str):
+            return False
+        return lang.strip().lower() in self.root
 
 
 class AnkiMappingConfig(BaseModel):
@@ -237,13 +348,50 @@ class AnkiConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    version: str = "1.0"
+    version: str = "1.1"
     storage: StorageConfig = Field(default_factory=StorageConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     dictionaries: DictionariesConfig = Field(default_factory=DictionariesConfig)
     anki: AnkiConfig = Field(default_factory=AnkiConfig)
+
+
+def resolve_config_paths(config_path: str | Path | None = None) -> tuple[Path | None, Path]:
+    """Return (read_path_or_none, write_target_path).
+
+    Never targets config.template.yaml for writes unless explicitly passed as config_path.
+    """
+    if config_path is not None:
+        explicit = Path(config_path)
+        return (explicit if explicit.exists() else None), explicit
+
+    env_path = os.environ.get("ANKILOOM_CONFIG")
+    if env_path:
+        candidate = Path(env_path)
+        return (candidate if candidate.exists() else None), candidate
+
+    local_path = Path("config.local.yaml")
+    if local_path.exists():
+        return local_path, local_path
+
+    template_path = Path("config.template.yaml")
+    if template_path.exists():
+        return template_path, local_path
+
+    return None, local_path
+
+
+def validate_config_mapping(
+    parsed: Any, *, config_file: Path | None = None
+) -> AppConfig:
+    if parsed is None:
+        parsed = {}
+    if not isinstance(parsed, Mapping):
+        raise ValueError("Invalid YAML root object: expected a mapping")
+    env_lookup = _build_env_lookup(config_file)
+    interpolated = _interpolate_env(dict(parsed), env=env_lookup)
+    return AppConfig.model_validate(interpolated)
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
@@ -282,6 +430,4 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid YAML root object in {resolved}")
 
-    env_lookup = _build_env_lookup(resolved)
-    interpolated = _interpolate_env(parsed, env=env_lookup)
-    return AppConfig.model_validate(interpolated)
+    return validate_config_mapping(parsed, config_file=resolved)

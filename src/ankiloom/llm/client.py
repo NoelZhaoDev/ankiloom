@@ -357,7 +357,81 @@ class LLMClient:
                 translation=item.translation.strip() or None,
                 audio_uri=None,
                 source="llm_generated",
+                source_dict="llm_generated",
+                source_label="AI 造句",
             )
             for idx, item in enumerate(parsed.examples[:count], start=1)
             if item.text.strip()
         ]
+
+    async def probe_provider(
+        self, provider_name: str, *, timeout_sec: float = 3.0
+    ) -> dict[str, Any]:
+        """Lightweight connectivity probe (GET /models) capped at timeout_sec for health check."""
+        import time
+
+        t0 = time.perf_counter()
+        provider = self.config.providers.get(provider_name)
+        if provider is None:
+            return {
+                "id": provider_name,
+                "name": provider_name,
+                "status": "error",
+                "latency_ms": 0,
+                "detail": "未找到该 Provider 配置",
+            }
+
+        url = f"{provider.base_url.rstrip('/')}/models"
+        headers: dict[str, str] = {}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+
+        display_name = f"{provider_name} ({provider.model})"
+        try:
+            if self._injected_client is not None:
+                resp = await self._injected_client.get(url, headers=headers, timeout=timeout_sec)
+            else:
+                async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                    resp = await client.get(url, headers=headers)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code < 300:
+                return {
+                    "id": provider_name,
+                    "name": display_name,
+                    "status": "ok",
+                    "latency_ms": latency_ms,
+                    "detail": f"HTTP {resp.status_code} · 连通正常",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "id": provider_name,
+                    "name": display_name,
+                    "status": "error",
+                    "latency_ms": latency_ms,
+                    "detail": f"鉴权失败 (HTTP {resp.status_code})，请检查 API Key 或 .env",
+                }
+            return {
+                "id": provider_name,
+                "name": display_name,
+                "status": "warn",
+                "latency_ms": latency_ms,
+                "detail": f"HTTP {resp.status_code} · {_extract_http_error_detail(resp)}",
+            }
+        except httpx.TimeoutException:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "id": provider_name,
+                "name": display_name,
+                "status": "error",
+                "latency_ms": latency_ms,
+                "detail": f"连接超时 (>{timeout_sec:.0f}s)",
+            }
+        except httpx.RequestError as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "id": provider_name,
+                "name": display_name,
+                "status": "error",
+                "latency_ms": latency_ms,
+                "detail": f"无法连接 {provider.base_url}: {exc}",
+            }

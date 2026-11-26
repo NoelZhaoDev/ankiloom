@@ -88,7 +88,7 @@ def serve(
     cfg = load_config(config)
     bind_host = host or cfg.runtime.host
     bind_port = port or cfg.runtime.port
-    fastapi_app = create_app(cfg)
+    fastapi_app = create_app(cfg, config_path=config)
     typer.echo(f"Starting AnkiLoom workbench at http://{bind_host}:{bind_port}")
     uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
 

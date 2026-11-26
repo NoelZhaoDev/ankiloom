@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from ankiloom.config import AppConfig, DictionariesConfig, DictionarySourceConfig
+from ankiloom.config import (
+    AppConfig,
+    DictionariesConfig,
+    DictionarySourceConfig,
+    FieldPriorityConfig,
+    LanguageDictionariesConfig,
+)
 from ankiloom.db.cache_repo import DictCacheRepo
 from ankiloom.dict_engine.aggregator import DictionaryAggregator
 from ankiloom.dict_engine.raw_index import build_raw_sqlite
@@ -45,39 +51,42 @@ async def test_l1_l2_waterfall_priority_and_cache_versioning(
 
     cfg = AppConfig(
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini_l2",
-                    lang="en",
-                    tier="L2_CSS",
-                    raw_sqlite_path=str(l2_sqlite),
-                    parser_version="1.0.0",
-                    selectors={
-                        "ipa": ".PronCodes .PRON",
-                        "word_audio": "a.speaker[href^='sound://']",
-                        "sense_block": ".Sense",
-                        "definition": ".DEF",
-                        "example_block": ".EXAMPLE",
-                        "example_text": ".ex-text",
-                        "example_translation": ".ex-trans",
-                        "example_audio": "a.speaker.exafile[href^='sound://']",
-                    },
-                ),
-                DictionarySourceConfig(
-                    id="kaikki_en",
-                    lang="en",
-                    tier="L1_JSON",
-                    raw_sqlite_path=str(l1_sqlite),
-                    parser_version="1.0.0",
-                ),
-            ],
-            priority_by_lang={
-                "en": {
-                    "ipa": ["mini_l2", "kaikki_en"],
-                    "word_audio": ["mini_l2", "kaikki_en"],
-                    "examples": ["mini_l2", "kaikki_en"],
-                }
-            },
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini_l2",
+                            label="Mini L2",
+                            tier="L2_CSS",
+                            raw_sqlite_path=str(l2_sqlite),
+                            parser_version="1.0.0",
+                            selectors={
+                                "ipa": ".PronCodes .PRON",
+                                "word_audio": "a.speaker[href^='sound://']",
+                                "sense_block": ".Sense",
+                                "definition": ".DEF",
+                                "example_block": ".EXAMPLE",
+                                "example_text": ".ex-text",
+                                "example_translation": ".ex-trans",
+                                "example_audio": "a.speaker.exafile[href^='sound://']",
+                            },
+                        ),
+                        DictionarySourceConfig(
+                            id="kaikki_en",
+                            label="Kaikki EN",
+                            tier="L1_JSON",
+                            raw_sqlite_path=str(l1_sqlite),
+                            parser_version="1.0.0",
+                        ),
+                    ],
+                    field_priority=FieldPriorityConfig(
+                        ipa=["mini_l2", "kaikki_en"],
+                        word_audio=["mini_l2", "kaikki_en"],
+                        definition=["mini_l2", "kaikki_en"],
+                        examples=["mini_l2", "kaikki_en"],
+                    ),
+                )
+            }
         )
     )
 
@@ -109,7 +118,7 @@ async def test_l1_l2_waterfall_priority_and_cache_versioning(
     assert enriched2.selected_fields.ipa == "/ˈrek.ɔːd/"
 
     # Bumping parser_version invalidates cache cleanly
-    cfg.dictionaries.sources[0].parser_version = "2.0.0"
+    cfg.dictionaries["en"].sources[0].parser_version = "2.0.0"
     p3 = CardProposal(lang="en", selected_fields=SelectedFields(headword="record"))
     enriched3 = await aggregator.enrich_proposal(p3)
     assert enriched3.parser_trace.cache_hit is False
@@ -148,7 +157,6 @@ def test_l2_css_multi_accent_entry_head_and_inline_ipa() -> None:
     """
     src = DictionarySourceConfig(
         id="bilingual",
-        lang="en",
         tier="L2_CSS",
         raw_sqlite_path="unused.sqlite",
         selectors={

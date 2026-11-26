@@ -11,6 +11,7 @@ from ankiloom.config import (
     AppConfig,
     DictionariesConfig,
     DictionarySourceConfig,
+    LanguageDictionariesConfig,
     LLMConfig,
     LLMProviderConfig,
     StorageConfig,
@@ -55,24 +56,28 @@ async def test_api_intake_enrich_select_approve_generate_and_media_stream(
             task_routing={"example_generation": "mock"},
         ),
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini",
-                    lang="en",
-                    tier="L2_CSS",
-                    raw_sqlite_path=str(dict_sqlite),
-                    selectors={
-                        "ipa": ".PronCodes .PRON",
-                        "word_audio": "a.speaker[href^='sound://']",
-                        "sense_block": ".Sense",
-                        "definition": ".DEF",
-                        "example_block": ".EXAMPLE",
-                        "example_text": ".ex-text",
-                        "example_translation": ".ex-trans",
-                        "example_audio": "a.speaker.exafile[href^='sound://']",
-                    },
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini",
+                            label="Mini Dict",
+                            tier="L2_CSS",
+                            raw_sqlite_path=str(dict_sqlite),
+                            selectors={
+                                "ipa": ".PronCodes .PRON",
+                                "word_audio": "a.speaker[href^='sound://']",
+                                "sense_block": ".Sense",
+                                "definition": ".DEF",
+                                "example_block": ".EXAMPLE",
+                                "example_text": ".ex-text",
+                                "example_translation": ".ex-trans",
+                                "example_audio": "a.speaker.exafile[href^='sound://']",
+                            },
+                        )
+                    ]
                 )
-            ]
+            }
         ),
     )
 

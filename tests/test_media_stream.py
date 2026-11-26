@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from ankiloom.config import AppConfig, DictionariesConfig, DictionarySourceConfig, StorageConfig
+from ankiloom.config import (
+    AppConfig,
+    DictionariesConfig,
+    DictionarySourceConfig,
+    LanguageDictionariesConfig,
+    StorageConfig,
+)
 from ankiloom.dict_engine.raw_index import build_raw_sqlite
 from ankiloom.media.resolver import (
     MediaNotFoundError,
@@ -52,11 +58,15 @@ async def test_mdd_stream_spx_transcode_with_ffmpeg_and_caching(
             local_media_dir=str(tmp_path / "local_media"),
         ),
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini", lang="en", tier="L2_CSS", raw_sqlite_path=str(sqlite_path)
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini", tier="L2_CSS", raw_sqlite_path=str(sqlite_path)
+                        )
+                    ]
                 )
-            ]
+            }
         ),
     )
     tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_mock_tts_synthesizer)
@@ -113,11 +123,15 @@ async def test_spx_and_missing_mdd_graceful_fallback_without_ffmpeg(
             local_media_dir=str(local_dir),
         ),
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini", lang="en", tier="L2_CSS", raw_sqlite_path=str(sqlite_path)
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini", tier="L2_CSS", raw_sqlite_path=str(sqlite_path)
+                        )
+                    ]
                 )
-            ]
+            }
         ),
     )
     tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_mock_tts_synthesizer)

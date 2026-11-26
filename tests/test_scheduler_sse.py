@@ -9,6 +9,7 @@ from ankiloom.config import (
     AppConfig,
     DictionariesConfig,
     DictionarySourceConfig,
+    LanguageDictionariesConfig,
     RuntimeConfig,
     StorageConfig,
 )
@@ -44,24 +45,27 @@ async def test_three_tier_priority_prefetch_window_and_sse_bus(
         ),
         runtime=RuntimeConfig(prefetch_window=3, background_concurrency=2),
         dictionaries=DictionariesConfig(
-            sources=[
-                DictionarySourceConfig(
-                    id="mini",
-                    lang="en",
-                    tier="L2_CSS",
-                    raw_sqlite_path=str(dict_sqlite),
-                    selectors={
-                        "ipa": ".PronCodes .PRON",
-                        "word_audio": "a.speaker[href^='sound://']",
-                        "sense_block": ".Sense",
-                        "definition": ".DEF",
-                        "example_block": ".EXAMPLE",
-                        "example_text": ".ex-text",
-                        "example_translation": ".ex-trans",
-                        "example_audio": "a.speaker.exafile[href^='sound://']",
-                    },
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini",
+                            tier="L2_CSS",
+                            raw_sqlite_path=str(dict_sqlite),
+                            selectors={
+                                "ipa": ".PronCodes .PRON",
+                                "word_audio": "a.speaker[href^='sound://']",
+                                "sense_block": ".Sense",
+                                "definition": ".DEF",
+                                "example_block": ".EXAMPLE",
+                                "example_text": ".ex-text",
+                                "example_translation": ".ex-trans",
+                                "example_audio": "a.speaker.exafile[href^='sound://']",
+                            },
+                        )
+                    ]
                 )
-            ]
+            }
         ),
     )
 

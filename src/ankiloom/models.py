@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -58,7 +58,20 @@ class PronunciationCandidate(BaseModel):
     variant: str | None = None
     value: str
     audio_uri: str | None = None
-    source: str
+    source: str = ""
+    source_dict: str = ""
+    source_label: str = ""
+
+    @model_validator(mode="after")
+    def _sync_source_fields(self) -> PronunciationCandidate:
+        dict_id = (self.source_dict or self.source).strip()
+        self.source_dict = dict_id
+        self.source = dict_id
+        if not self.source_label.strip():
+            self.source_label = dict_id
+        else:
+            self.source_label = self.source_label.strip()
+        return self
 
 
 class ExampleCandidate(BaseModel):
@@ -66,7 +79,20 @@ class ExampleCandidate(BaseModel):
     text: str
     translation: str | None = None
     audio_uri: str | None = None
-    source: str
+    source: str = ""
+    source_dict: str = ""
+    source_label: str = ""
+
+    @model_validator(mode="after")
+    def _sync_source_fields(self) -> ExampleCandidate:
+        dict_id = (self.source_dict or self.source).strip()
+        self.source_dict = dict_id
+        self.source = dict_id
+        if not self.source_label.strip():
+            self.source_label = dict_id
+        else:
+            self.source_label = self.source_label.strip()
+        return self
 
 
 class CandidatePool(BaseModel):
@@ -91,11 +117,20 @@ class RawHtmlRef(BaseModel):
     entry_key: str
 
 
+class OnDemandDictInfo(BaseModel):
+    id: str
+    label: str
+    tier: str
+    triggered: bool = False
+
+
 class ParserTrace(BaseModel):
     tier_used: str | None = None
     cache_hit: bool = False
     warnings: list[str] = Field(default_factory=list)
     open_raw_html: bool = False
+    sources_used: list[str] = Field(default_factory=list)
+    pending_l3_dicts: list[str] = Field(default_factory=list)
 
 
 class CardProposal(BaseModel):
@@ -111,11 +146,22 @@ class CardProposal(BaseModel):
     selected_fields: SelectedFields
     candidates: CandidatePool = Field(default_factory=CandidatePool)
     raw_html_refs: list[RawHtmlRef] = Field(default_factory=list)
+    available_on_demand_dicts: list[OnDemandDictInfo] = Field(default_factory=list)
     parser_trace: ParserTrace = Field(default_factory=ParserTrace)
     error_code: str | None = None
     error_message: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class OnDemandEnrichResult(BaseModel):
+    proposal: CardProposal
+    dict_id: str
+    dict_label: str
+    added_pronunciations: list[PronunciationCandidate] = Field(default_factory=list)
+    added_definitions: list[str] = Field(default_factory=list)
+    added_examples: list[ExampleCandidate] = Field(default_factory=list)
+    added_count: int = 0
 
 
 class IntakeItem(BaseModel):

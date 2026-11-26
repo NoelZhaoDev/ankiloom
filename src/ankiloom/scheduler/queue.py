@@ -143,12 +143,9 @@ class PrefetchScheduler:
                 return
 
             changed = False
-            needs_l3 = any(
-                s.tier == "L3_LLM"
-                for s in self.config.dictionaries.sources_for_lang(proposal.lang)
-            )
+            has_pending_l3 = bool(proposal.parser_trace.pending_l3_dicts)
             if proposal.status == ProposalStatus.PENDING or (
-                job.allow_slow_l3 and needs_l3 and proposal.parser_trace.tier_used != "L3_LLM"
+                job.allow_slow_l3 and has_pending_l3
             ):
                 proposal = await self.aggregator.enrich_proposal(
                     proposal, allow_slow_l3=job.allow_slow_l3

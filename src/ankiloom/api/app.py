@@ -13,7 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from ankiloom.anki.client import AnkiConnectClient
 from ankiloom.anki.sync_service import AnkiSyncService
 from ankiloom.api.routes import router as api_router
-from ankiloom.config import AppConfig, load_config
+from ankiloom.config import AppConfig, load_config, resolve_config_paths
+from ankiloom.config_manager import ConfigManager
 from ankiloom.db.cache_repo import DictCacheRepo
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.dict_engine.aggregator import DictionaryAggregator
@@ -29,6 +30,7 @@ from ankiloom.snapshot.exporter import SnapshotExporter
 @dataclass
 class AppContainer:
     config: AppConfig
+    config_manager: ConfigManager
     workbench_repo: WorkbenchRepo
     cache_repo: DictCacheRepo
     llm_client: LLMClient
@@ -42,15 +44,46 @@ class AppContainer:
     scheduler: PrefetchScheduler
     intake_service: IntakeService
 
+    def reload_config(self, new_config: AppConfig) -> None:
+        """Hot-reload in-memory configuration across all services without clearing dict_cache.db."""
+        self.config = new_config
+        self.llm_client.config = new_config.llm
+        self.aggregator.config = new_config
+        self.tts_service.config = new_config.tts
+        self.tts_service.cache_dir = Path(new_config.storage.tts_cache_dir)
+        self.media_resolver.config = new_config
+        self.media_resolver.transcode_cache_dir = Path(new_config.storage.tts_cache_dir) / "transcoded"
+        self.anki_client.config = new_config.anki
+        self.anki_sync.config = new_config
+        self.anki_sync.provisioner.config = new_config.anki
+        self.snapshot_exporter.config = new_config
+        self.scheduler.config = new_config
+        self.intake_service.default_lang = new_config.runtime.default_lang
+
 
 def build_container(
     config: AppConfig,
     *,
+    config_path: str | Path | None = None,
+    read_config_path: Path | None = None,
     llm_client: LLMClient | None = None,
     tts_service: TTSService | None = None,
     media_resolver: MediaResolver | None = None,
     anki_client: AnkiConnectClient | None = None,
 ) -> AppContainer:
+    if config_path is not None:
+        resolved_read, resolved_write = resolve_config_paths(config_path)
+        config_manager = ConfigManager(
+            resolved_write,
+            read_path=read_config_path or resolved_read,
+        )
+    else:
+        resolved_read, resolved_write = resolve_config_paths(None)
+        config_manager = ConfigManager(
+            resolved_write,
+            read_path=read_config_path or resolved_read,
+        )
+
     workbench_repo = WorkbenchRepo(config.storage.sqlite_state_db)
     cache_repo = DictCacheRepo(config.storage.sqlite_dict_cache_db)
     resolved_llm = llm_client or LLMClient(config.llm)
@@ -80,6 +113,7 @@ def build_container(
     )
     return AppContainer(
         config=config,
+        config_manager=config_manager,
         workbench_repo=workbench_repo,
         cache_repo=cache_repo,
         llm_client=resolved_llm,
@@ -107,15 +141,17 @@ def resolve_frontend_dist_dir(explicit_dir: str | Path | None = None) -> Path:
 def create_app(
     config: AppConfig | None = None,
     *,
+    config_path: str | Path | None = None,
     llm_client: LLMClient | None = None,
     tts_service: TTSService | None = None,
     media_resolver: MediaResolver | None = None,
     anki_client: AnkiConnectClient | None = None,
     frontend_dist_dir: str | Path | None = None,
 ) -> FastAPI:
-    resolved_config = config or load_config()
+    resolved_config = config or load_config(config_path)
     container = build_container(
         resolved_config,
+        config_path=config_path,
         llm_client=llm_client,
         tts_service=tts_service,
         media_resolver=media_resolver,

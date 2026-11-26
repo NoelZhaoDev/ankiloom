@@ -1,6 +1,6 @@
 # AnkiLoom 配置文件模板（复制为 config.local.yaml 后按需修改）
 # 零配置约定：不创建 config.local.yaml 时，系统也自带完整默认值（AnkiLoom::EN / JA 与 AnkiLoom_Basic）
-version: "1.0"
+version: "1.1"
 
 storage:
   # 可选默认进料路径；网页端也支持直接选择 .xlsx/.csv 文件或纯文本批量粘贴
@@ -52,39 +52,52 @@ tts:
     ja: "ja-JP-NanamiNeural"
   auto_generate_on_select: true
 
-# 分层词典引擎配置（所有词典路径仅保存在本地 config.local.yaml）
+# V1.1 分语种多源词典引擎配置（所有真实词典路径仅保存在本地 config.local.yaml）
 # 使用 `uv run ankiloom index <dict.mdx> --out ./data/dicts/<id>.sqlite` 构建只读索引后在此挂载
 dictionaries:
-  sources: []
-  #  - id: "ldoce6"
-  #    lang: "en"
-  #    tier: "L2_CSS"
-  #    raw_sqlite_path: "./data/dicts/ldoce6.sqlite"
-  #    parser_version: "1.0.0"
-  #    selectors:
-  #      ipa: ".PronCodes .PRON"
-  #      word_audio: "a.speaker[href^='sound://']"
-  #      sense_block: ".Sense"
-  #      definition: ".DEF"
-  #      example_block: ".EXAMPLE"
-  #      example_audio: "a.speaker.exafile[href^='sound://']"
-  #  - id: "kaikki_en"
-  #    lang: "en"
-  #    tier: "L1_JSON"
-  #    raw_sqlite_path: "./data/dicts/kaikki_en.sqlite"
-  #  - id: "legacy_jp_dict"
-  #    lang: "ja"
-  #    tier: "L3_LLM"
-  #    raw_sqlite_path: "./data/dicts/shinmeikai.sqlite"
-  #    regex_preserve_audio: "sound://[^\"'\\s]+"
-  priority_by_lang:
-    en:
+  en:
+    sources: []
+    #  - id: "oald9"
+    #    label: "牛津高阶 9"
+    #    enabled: true
+    #    tier: "L2_CSS"                         # L1_JSON | L2_CSS | L3_LLM
+    #    trigger_mode: "always"                 # always | fallback | on_demand
+    #    raw_sqlite_path: "./data/dicts/oald9.sqlite"
+    #    parser_version: "1.0.0"
+    #    selectors:
+    #      ipa: ".PronCodes .PRON"
+    #      word_audio: "a.speaker[href^='sound://']"
+    #      sense_block: ".Sense"
+    #      definition: ".DEF"
+    #      example_block: ".EXAMPLE"
+    #      example_audio: "a.speaker.exafile[href^='sound://']"
+    #  - id: "collins_legacy"
+    #    label: "柯林斯旧版"
+    #    enabled: true
+    #    tier: "L3_LLM"
+    #    trigger_mode: "fallback"
+    #    fallback_when:
+    #      - "examples_empty"
+    #      - "definition_empty"
+    #    raw_sqlite_path: "./data/dicts/collins.sqlite"
+    #    regex_preserve_audio: "sound://[^\"'\\s]+"
+    #  - id: "etymonline"
+    #    label: "词源词典"
+    #    enabled: true
+    #    tier: "L2_CSS"
+    #    trigger_mode: "on_demand"
+    #    raw_sqlite_path: "./data/dicts/etym.sqlite"
+    field_priority:
       ipa: []
       word_audio: []
+      definition: []
       examples: []
-    ja:
+  ja:
+    sources: []
+    field_priority:
       ipa: []
       word_audio: []
+      definition: []
       examples: []
 
 # 下游输出端：AnkiConnect 与声明式模板映射（开箱自动建默认牌组与 AnkiLoom_Basic）

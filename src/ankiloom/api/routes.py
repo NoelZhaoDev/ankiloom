@@ -1,25 +1,36 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import sqlite3
+import time
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
 from ankiloom.anki.sync_service import PushSummary
+from ankiloom.config_manager import ConfigValidationError
+from ankiloom.db.connection import open_sqlite_sync
 from ankiloom.llm.client import LLMFormatError, LLMRequestError
 from ankiloom.media.resolver import MediaNotFoundError
 from ankiloom.models import (
     CardProposal,
     IntakeSummary,
+    OnDemandEnrichResult,
     ProposalMode,
     ProposalStatus,
+    utc_now_iso,
 )
 from ankiloom.scheduler.queue import PrefetchPriority
 from ankiloom.snapshot.exporter import SnapshotResult
 
 router = APIRouter(prefix="/api")
+
+HEALTH_CHECK_ITEM_TIMEOUT_SEC = 3.0
 
 
 class PasteIntakeRequest(BaseModel):
@@ -50,8 +61,34 @@ class ResolveConflictRequest(BaseModel):
     existing_note_id: int | None = None
 
 
+class StructuredConfigUpdateRequest(BaseModel):
+    dictionaries: dict[str, Any] | None = None
+    llm: dict[str, Any] | None = None
+    tts: dict[str, Any] | None = None
+    runtime: dict[str, Any] | None = None
+
+
 def _get_container(request: Request):
     return request.app.state.container
+
+
+def _probe_dict_sqlite_sync(sqlite_path: str) -> tuple[str, str]:
+    path = Path(sqlite_path)
+    if not path.is_file():
+        return "error", f"索引文件不存在：{sqlite_path}"
+    try:
+        with open_sqlite_sync(path, read_only=True) as conn:
+            conn.execute("SELECT 1 FROM entries LIMIT 1").fetchone()
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'entry_count'"
+            ).fetchone()
+            if meta_row and meta_row[0]:
+                return "ok", f"可读 · {meta_row[0]} 词条 ({sqlite_path})"
+            return "ok", f"可读 ({sqlite_path})"
+    except sqlite3.Error as exc:
+        return "error", f"SQLite 读取失败：{exc}"
+    except Exception as exc:
+        return "error", f"检测失败：{exc}"
 
 
 @router.get("/health")
@@ -63,6 +100,266 @@ async def health(request: Request) -> dict[str, Any]:
         "ffmpeg_available": container.media_resolver.is_ffmpeg_available(),
         "tts_enabled": container.config.tts.enabled,
     }
+
+
+@router.post("/health/check")
+async def health_check(request: Request) -> dict[str, Any]:
+    """One-click concurrent connectivity check (max 3s per probe)."""
+    container = _get_container(request)
+    started = time.perf_counter()
+
+    async def _check_anki() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            ver = await asyncio.wait_for(
+                container.anki_client.version(), timeout=HEALTH_CHECK_ITEM_TIMEOUT_SEC
+            )
+            return {
+                "name": "AnkiConnect",
+                "status": "ok",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"v{ver} · {container.config.anki.connect_url}",
+            }
+        except TimeoutError:
+            return {
+                "name": "AnkiConnect",
+                "status": "error",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"连接超时 (>3s) · {container.config.anki.connect_url}",
+            }
+        except (AnkiOfflineError, AnkiRpcError) as exc:
+            return {
+                "name": "AnkiConnect",
+                "status": "error",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": str(exc),
+            }
+
+    async def _check_tts() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        tts_cfg = container.config.tts
+        ffmpeg_ok = container.media_resolver.is_ffmpeg_available()
+        ffmpeg_note = "ffmpeg 可用" if ffmpeg_ok else "ffmpeg 未安装（.spx 将降级 TTS）"
+        if not tts_cfg.enabled:
+            return {
+                "name": f"TTS ({tts_cfg.default_engine})",
+                "status": "warn",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"TTS 已关闭 · {ffmpeg_note}",
+            }
+        try:
+            cache_dir = Path(container.config.storage.tts_cache_dir)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return {
+                "name": f"TTS ({tts_cfg.default_engine})",
+                "status": "ok",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"已启用 · 缓存目录可写 · {ffmpeg_note}",
+            }
+        except Exception as exc:
+            return {
+                "name": f"TTS ({tts_cfg.default_engine})",
+                "status": "error",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"TTS 缓存目录异常：{exc}",
+            }
+
+    async def _check_llm(name: str) -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(
+                container.llm_client.probe_provider(
+                    name, timeout_sec=HEALTH_CHECK_ITEM_TIMEOUT_SEC
+                ),
+                timeout=HEALTH_CHECK_ITEM_TIMEOUT_SEC + 0.2,
+            )
+        except TimeoutError:
+            prov = container.config.llm.providers.get(name)
+            label = f"{name} ({prov.model})" if prov else name
+            return {
+                "id": name,
+                "name": label,
+                "status": "error",
+                "latency_ms": int(HEALTH_CHECK_ITEM_TIMEOUT_SEC * 1000),
+                "detail": "连接超时 (>3s)",
+            }
+
+    async def _check_dict(lang: str, src: Any) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            status, detail = await asyncio.wait_for(
+                asyncio.to_thread(_probe_dict_sqlite_sync, src.raw_sqlite_path),
+                timeout=HEALTH_CHECK_ITEM_TIMEOUT_SEC,
+            )
+        except TimeoutError:
+            status, detail = "error", f"读取超时 (>3s)：{src.raw_sqlite_path}"
+        return {
+            "id": src.id,
+            "lang": lang,
+            "name": src.label,
+            "tier": src.tier,
+            "trigger_mode": src.trigger_mode,
+            "status": status,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "detail": detail,
+        }
+
+    provider_names = list(container.config.llm.providers.keys())
+    enabled_dicts = container.config.dictionaries.all_enabled_sources_with_lang()
+
+    anki_task = _check_anki()
+    tts_task = _check_tts()
+    llm_tasks = [_check_llm(name) for name in provider_names]
+    dict_tasks = [_check_dict(lang, src) for lang, src in enabled_dicts]
+
+    results = await asyncio.gather(anki_task, tts_task, *llm_tasks, *dict_tasks)
+    anki_res = results[0]
+    tts_res = results[1]
+    llm_results = list(results[2 : 2 + len(llm_tasks)])
+    dict_results = list(results[2 + len(llm_tasks) :])
+
+    all_statuses = [
+        anki_res["status"],
+        tts_res["status"],
+        *(item["status"] for item in llm_results),
+        *(item["status"] for item in dict_results),
+    ]
+    if all(s == "ok" for s in all_statuses):
+        overall = "ok"
+    elif all(s == "error" for s in all_statuses):
+        overall = "error"
+    else:
+        overall = "degraded"
+
+    return {
+        "status": overall,
+        "checked_at": utc_now_iso(),
+        "total_latency_ms": int((time.perf_counter() - started) * 1000),
+        "anki": anki_res,
+        "tts": tts_res,
+        "llm_providers": llm_results,
+        "dictionaries": dict_results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Configuration Read / Write / Hot-Reload Endpoints (V1.1)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/config")
+async def get_config(request: Request) -> dict[str, Any]:
+    """Return sanitized structured config JSON for Settings Drawer Tab 1."""
+    container = _get_container(request)
+    return container.config_manager.get_sanitized_config(container.config)
+
+
+@router.put("/config")
+async def update_config(
+    body: StructuredConfigUpdateRequest, request: Request
+) -> dict[str, Any]:
+    """Comment-preserving structured config update + atomic save + hot reload."""
+    container = _get_container(request)
+    payload = body.model_dump(exclude_none=True)
+    try:
+        new_cfg = await container.config_manager.save_structured_update(
+            payload, current_config=container.config
+        )
+    except ConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
+
+    container.reload_config(new_cfg)
+    return container.config_manager.get_sanitized_config(container.config)
+
+
+@router.get("/config/raw", response_class=PlainTextResponse)
+async def get_config_raw(request: Request) -> PlainTextResponse:
+    """Return raw YAML text of config.local.yaml for Settings Drawer Tab 2."""
+    container = _get_container(request)
+    raw_text = container.config_manager.get_raw_yaml(container.config)
+    return PlainTextResponse(content=raw_text, media_type="text/plain; charset=utf-8")
+
+
+@router.put("/config/raw")
+async def update_config_raw(request: Request) -> dict[str, Any]:
+    """Validate raw YAML (syntax + Pydantic schema), atomically write, and hot reload.
+
+    Accepts either raw text/plain YAML body or JSON `{"content": "..."}` / `{"raw_yaml": "..."}`.
+    """
+    container = _get_container(request)
+    raw_bytes = await request.body()
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    raw_text: str
+    if "application/json" in content_type:
+        try:
+            parsed_body = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "E-CFG-YAML",
+                    "message": f"请求 JSON 解析失败：{exc}",
+                    "line": None,
+                    "column": None,
+                    "errors": [{"loc": "body", "msg": str(exc), "type": "json_decode"}],
+                },
+            ) from exc
+        if not isinstance(parsed_body, dict) or (
+            "content" not in parsed_body and "raw_yaml" not in parsed_body
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "E-CFG-SCHEMA",
+                    "message": "请求体必须包含 content 或 raw_yaml 字符串字段",
+                    "line": None,
+                    "column": None,
+                    "errors": [{"loc": "content", "msg": "Field required", "type": "missing"}],
+                },
+            )
+        raw_val = parsed_body.get("content") if "content" in parsed_body else parsed_body.get("raw_yaml")
+        if not isinstance(raw_val, str):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "E-CFG-SCHEMA",
+                    "message": "YAML 内容必须为字符串",
+                    "line": None,
+                    "column": None,
+                    "errors": [{"loc": "content", "msg": "Input should be a string", "type": "string_type"}],
+                },
+            )
+        raw_text = raw_val
+    else:
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_code": "E-CFG-YAML",
+                    "message": f"YAML 文本必须为 UTF-8 编码：{exc}",
+                    "line": None,
+                    "column": None,
+                    "errors": [{"loc": "body", "msg": str(exc), "type": "unicode_decode"}],
+                },
+            ) from exc
+
+    try:
+        new_cfg = await container.config_manager.save_raw_yaml(raw_text)
+    except ConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
+
+    container.reload_config(new_cfg)
+    return {
+        "status": "ok",
+        "config": container.config_manager.get_sanitized_config(container.config),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Intake & Proposal Workflow Endpoints
+# ---------------------------------------------------------------------------
 
 
 @router.post("/intake/paste", response_model=IntakeSummary)
@@ -138,6 +435,8 @@ async def list_proposals(
 ) -> ProposalListResponse:
     container = _get_container(request)
     all_items = await container.workbench_repo.list_proposals(mode=mode, lang=lang)
+    for item in all_items:
+        container.aggregator.sync_on_demand_options(item)
     counts = {
         "total": len(all_items),
         "pending": sum(1 for p in all_items if p.status == ProposalStatus.PENDING),
@@ -161,13 +460,11 @@ async def get_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
     if proposal.status == ProposalStatus.PENDING:
         proposal = await container.aggregator.enrich_proposal(proposal, allow_slow_l3=False)
         proposal = await container.workbench_repo.update_proposal(proposal)
+    else:
+        container.aggregator.sync_on_demand_options(proposal)
 
-    # If an L3 slow source exists for this lang and wasn't run yet, queue P0 async slow-path
-    has_l3 = any(
-        s.tier == "L3_LLM"
-        for s in container.config.dictionaries.sources_for_lang(proposal.lang)
-    )
-    if has_l3 and proposal.parser_trace.tier_used != "L3_LLM":
+    # Enqueue P0 async slow-path only if always/fallback L3 sources are genuinely pending
+    if proposal.parser_trace.pending_l3_dicts:
         container.scheduler.enqueue(
             proposal_id,
             priority=PrefetchPriority.P0_CURRENT,
@@ -191,6 +488,29 @@ async def enrich_proposal_full(proposal_id: str, request: Request) -> CardPropos
     updated = await container.workbench_repo.update_proposal(proposal)
     container.event_bus.publish(updated)
     return updated
+
+
+@router.post("/proposals/{proposal_id}/enrich/{dict_id}", response_model=OnDemandEnrichResult)
+async def enrich_proposal_with_dict(
+    proposal_id: str, dict_id: str, request: Request
+) -> OnDemandEnrichResult:
+    """Trigger a single on_demand dictionary and merge incrementally without touching selected_fields."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    try:
+        result = await container.aggregator.enrich_on_demand(proposal, dict_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    updated = await container.workbench_repo.update_proposal(result.proposal)
+    result.proposal = updated
+    container.event_bus.publish(updated)
+    return result
 
 
 @router.get("/proposals/{proposal_id}/raw-html")
@@ -248,6 +568,7 @@ async def update_proposal_selection(
         if body.example_audio_uri is not None:
             proposal.selected_fields.example_audio_uri = body.example_audio_uri or None
 
+    container.aggregator.sync_on_demand_options(proposal)
     return await container.workbench_repo.update_proposal(proposal)
 
 

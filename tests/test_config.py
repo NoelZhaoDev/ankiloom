@@ -106,7 +106,9 @@ llm:
 def test_repo_config_template_loads_cleanly() -> None:
     template_path = Path(__file__).resolve().parents[1] / "config.template.yaml"
     cfg = load_config(template_path)
-    assert cfg.version == "1.0"
+    assert cfg.version == "1.1"
+    assert "en" in cfg.dictionaries
+    assert "ja" in cfg.dictionaries
     assert cfg.anki.mappings["en"].deck == "AnkiLoom::EN"
     assert cfg.anki.mappings["ja"].deck == "AnkiLoom::JA"
     assert "Notes" not in cfg.anki.mappings["en"].reloom_updatable_fields

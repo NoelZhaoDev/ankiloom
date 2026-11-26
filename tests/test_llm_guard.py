@@ -73,7 +73,6 @@ async def test_l3_drops_hallucinated_mdd_uris_e_llm_uri() -> None:
     parser = L3LlmParser(llm)
     source = DictionarySourceConfig(
         id="legacy_jp",
-        lang="ja",
         tier="L3_LLM",
         raw_sqlite_path="unused.sqlite",
     )
@@ -116,7 +115,7 @@ async def test_l3_retries_on_bad_json_and_recovers() -> None:
     llm = _make_mock_llm_client(handler)
     parser = L3LlmParser(llm)
     source = DictionarySourceConfig(
-        id="legacy_jp", lang="ja", tier="L3_LLM", raw_sqlite_path="unused.sqlite"
+        id="legacy_jp", tier="L3_LLM", raw_sqlite_path="unused.sqlite"
     )
     entry = await parser.parse(source, "食べる", MESSY_LEGACY_HTML)
 
@@ -139,7 +138,7 @@ async def test_l3_exhausted_retries_degrades_and_opens_raw_html() -> None:
     llm = _make_mock_llm_client(handler)
     parser = L3LlmParser(llm)
     source = DictionarySourceConfig(
-        id="legacy_jp", lang="ja", tier="L3_LLM", raw_sqlite_path="unused.sqlite"
+        id="legacy_jp", tier="L3_LLM", raw_sqlite_path="unused.sqlite"
     )
     entry = await parser.parse(source, "食べる", MESSY_LEGACY_HTML)
 
