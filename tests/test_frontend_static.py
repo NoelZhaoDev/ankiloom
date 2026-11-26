@@ -81,3 +81,16 @@ async def test_fastapi_serves_static_frontend_and_api_single_port(tmp_path: Path
         anki_res = await client.get("/api/anki/status")
         assert anki_res.status_code == 200
         assert "online" in anki_res.json()
+
+
+def test_intake_modal_tab_support_and_client_non_json_guard() -> None:
+    modal_src = (FRONTEND_DIR / "src" / "components" / "IntakeModal.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "e.key === 'Tab'" in modal_src
+    assert "insertAtSelection('\\t')" in modal_src
+    assert "extractTsvFromHtmlTable" in modal_src
+
+    client_src = (FRONTEND_DIR / "src" / "api" / "client.ts").read_text(encoding="utf-8")
+    assert "try {\n      payload = JSON.parse(text)" in client_src
+    assert "服务端返回了非 JSON 响应" in client_src

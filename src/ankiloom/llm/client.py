@@ -15,7 +15,34 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_SEARCH_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_REASONING_BLOCK_RE = re.compile(
+    r"<(think|thinking|reasoning|thought|analysis)\b[^>]*>.*?</\1>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ORPHAN_REASONING_CLOSE_RE = re.compile(
+    r"</(?:think|thinking|reasoning|thought|analysis)>",
+    re.IGNORECASE,
+)
+_ZERO_WIDTH_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u2060]")
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+class LLMRequestError(RuntimeError):
+    """Raised when an upstream LLM HTTP request fails (network, timeout, or non-2xx status)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "",
+        status_code: int | None = None,
+        is_timeout: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.status_code = status_code
+        self.is_timeout = is_timeout
 
 
 class LLMFormatError(RuntimeError):
@@ -33,14 +60,83 @@ class GeneratedExampleItem(BaseModel):
 
 
 class GeneratedExampleList(BaseModel):
-    examples: list[GeneratedExampleItem] = Field(default_factory=list)
+    examples: list[GeneratedExampleItem] = Field(min_length=1)
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"]).strip()
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+        for key in ("detail", "message"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    text = resp.text.strip()
+    return text[:300] if text else resp.reason_phrase or f"HTTP {resp.status_code}"
+
+
+def _extract_first_json_value(text: str) -> tuple[int, str] | None:
+    decoder = json.JSONDecoder()
+    for opener in ("{", "["):
+        pos = text.find(opener)
+        while pos != -1:
+            try:
+                _, end = decoder.raw_decode(text, pos)
+                return pos, text[pos:end].strip()
+            except ValueError:
+                pos = text.find(opener, pos + 1)
+    return None
 
 
 def _strip_json_fences(raw_text: str) -> str:
-    cleaned = raw_text.strip()
-    match = _CODE_FENCE_RE.match(cleaned)
-    if match:
-        return match.group(1).strip()
+    """Clean LLM output by stripping reasoning tags, zero-width chars, markdown fences, and prose."""
+    cleaned = _ZERO_WIDTH_RE.sub("", raw_text).strip()
+    if not cleaned:
+        return ""
+
+    # 1. Remove reasoning/thinking tags emitted by thinking models (Qwen3, DeepSeek-R1, etc.)
+    cleaned = _REASONING_BLOCK_RE.sub("", cleaned).strip()
+    # Handle stray closing tags when the opening tag lived in the model chat template
+    last_close: re.Match[str] | None = None
+    for m in _ORPHAN_REASONING_CLOSE_RE.finditer(cleaned):
+        last_close = m
+    if last_close is not None:
+        cleaned = cleaned[last_close.end() :].strip()
+
+    # 2. Extract content inside markdown ```json ... ``` fences (even if wrapped in prose)
+    fence_match = _CODE_FENCE_SEARCH_RE.search(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    # 3. Fast path: already valid JSON
+    try:
+        json.loads(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+
+    # 4. Extract outermost valid JSON object/array, preferring original over trailing-comma-repaired
+    #    unless repair unlocks an outer object that started earlier than any valid inner object.
+    orig_match = _extract_first_json_value(cleaned)
+    repaired = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
+    repaired_match = _extract_first_json_value(repaired) if repaired != cleaned else None
+
+    if orig_match is not None and repaired_match is not None:
+        return repaired_match[1] if repaired_match[0] < orig_match[0] else orig_match[1]
+    if orig_match is not None:
+        return orig_match[1]
+    if repaired_match is not None:
+        return repaired_match[1]
+
     return cleaned
 
 
@@ -56,7 +152,7 @@ class LLMClient:
         self.config = config
         self._injected_client = http_client
 
-    def resolve_provider(self, task_name: str | None = None) -> LLMProviderConfig:
+    def _resolve_provider_with_name(self, task_name: str | None = None) -> tuple[str, LLMProviderConfig]:
         provider_name = (
             self.config.task_routing.get(task_name, self.config.default_provider)
             if task_name
@@ -66,7 +162,11 @@ class LLMClient:
             if not self.config.providers:
                 raise RuntimeError("No LLM providers configured")
             provider_name = next(iter(self.config.providers))
-        return self.config.providers[provider_name]
+        return provider_name, self.config.providers[provider_name]
+
+    def resolve_provider(self, task_name: str | None = None) -> LLMProviderConfig:
+        _, provider = self._resolve_provider_with_name(task_name)
+        return provider
 
     async def _post_chat(
         self,
@@ -75,6 +175,7 @@ class LLMClient:
         *,
         json_mode: bool = True,
         max_tokens: int | None = None,
+        provider_name: str = "",
     ) -> str:
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -93,23 +194,53 @@ class LLMClient:
         if provider.extra_body:
             payload.update(provider.extra_body)
 
-        if self._injected_client is not None:
-            resp = await self._injected_client.post(
-                url, headers=headers, json=payload, timeout=provider.timeout_sec
-            )
+        label = provider_name or provider.model
+        try:
+            if self._injected_client is not None:
+                resp = await self._injected_client.post(
+                    url, headers=headers, json=payload, timeout=provider.timeout_sec
+                )
+            else:
+                async with httpx.AsyncClient(timeout=provider.timeout_sec) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise LLMRequestError(
+                f"LLM provider '{label}' timed out after {provider.timeout_sec}s",
+                provider=label,
+                is_timeout=True,
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _extract_http_error_detail(exc.response)
+            raise LLMRequestError(
+                f"LLM provider '{label}' returned HTTP {exc.response.status_code}: {detail}",
+                provider=label,
+                status_code=exc.response.status_code,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise LLMRequestError(
+                f"Failed to reach LLM provider '{label}' ({provider.base_url}): {exc}",
+                provider=label,
+            ) from exc
+
+        try:
             data = resp.json()
-        else:
-            async with httpx.AsyncClient(timeout=provider.timeout_sec) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+        except ValueError as exc:
+            snippet = resp.text.strip()[:200]
+            raise LLMRequestError(
+                f"LLM provider '{label}' returned non-JSON HTTP {resp.status_code} response: {snippet}",
+                provider=label,
+                status_code=resp.status_code,
+            ) from exc
 
         choices = data.get("choices") or []
         if not choices:
             raise LLMFormatError("LLM returned empty choices array")
-        content = choices[0].get("message", {}).get("content", "")
-        if not isinstance(content, str):
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if content is None:
+            content = ""
+        elif not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False)
         return content
 
@@ -123,7 +254,7 @@ class LLMClient:
         max_retries: int | None = None,
     ) -> T:
         """Call OpenAI-compatible endpoint and validate JSON against Pydantic model with retry-on-error."""
-        provider = self.resolve_provider(task_name)
+        provider_name, provider = self._resolve_provider_with_name(task_name)
         retries = provider.max_retries if max_retries is None else max_retries
 
         messages: list[dict[str, str]] = [
@@ -134,15 +265,18 @@ class LLMClient:
         last_err: Exception | None = None
 
         for attempt in range(retries + 1):
-            last_raw = await self._post_chat(provider, messages, json_mode=True)
+            last_raw = await self._post_chat(
+                provider, messages, json_mode=True, provider_name=provider_name
+            )
             cleaned = _strip_json_fences(last_raw)
             try:
                 return response_model.model_validate_json(cleaned)
             except (ValidationError, ValueError) as exc:
                 last_err = exc
                 logger.warning(
-                    "LLM JSON validation failed (task=%s, attempt=%d/%d): %s",
+                    "LLM JSON validation failed (task=%s, provider=%s, attempt=%d/%d): %s",
                     task_name,
+                    provider_name,
                     attempt + 1,
                     retries + 1,
                     exc,

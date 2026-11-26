@@ -197,3 +197,81 @@ async def test_api_intake_enrich_select_approve_generate_and_media_stream(
         assert fb_stream.content == FAKE_TTS_BYTES
         assert fb_stream.headers["x-ankiloom-fallback"] == "tts"
         assert fb_stream.headers["x-ankiloom-error-code"] == "E-MDD-MISS"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_status", "expected_code", "expected_msg_substr"),
+    [
+        ("http_401", 502, "E-LLM-REQ", "Invalid API Key"),
+        ("connect_err", 503, "E-LLM-REQ", "Failed to reach LLM provider"),
+        ("timeout", 504, "E-LLM-REQ", "timed out"),
+        ("bad_json", 422, "E-LLM-FMT", "E-LLM-FMT"),
+    ],
+)
+async def test_generate_examples_returns_structured_json_errors_instead_of_500(
+    tmp_path: Path,
+    scenario: str,
+    expected_status: int,
+    expected_code: str,
+    expected_msg_substr: str,
+) -> None:
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / f"wb_{scenario}.db"),
+            sqlite_dict_cache_db=str(tmp_path / f"cache_{scenario}.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        ),
+        llm=LLMConfig(
+            default_provider="mock",
+            providers={
+                "mock": LLMProviderConfig(
+                    base_url="http://mock.local/v1",
+                    api_key="k",
+                    model="qwen3",
+                    max_retries=0,
+                )
+            },
+            task_routing={"example_generation": "mock"},
+        ),
+    )
+
+    def llm_handler(_request: httpx.Request) -> httpx.Response:
+        if scenario == "http_401":
+            return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+        if scenario == "connect_err":
+            raise httpx.ConnectError("Connection refused")
+        if scenario == "timeout":
+            raise httpx.ReadTimeout("Read timed out")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "not json"}}]})
+
+    from ankiloom.anki.client import AnkiConnectClient
+
+    def offline_anki(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("mock offline anki")
+
+    app = create_app(
+        cfg,
+        llm_client=LLMClient(
+            cfg.llm, http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))
+        ),
+        tts_service=TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_fake_tts),
+        anki_client=AnkiConnectClient(
+            cfg.anki, http_client=httpx.AsyncClient(transport=httpx.MockTransport(offline_anki))
+        ),
+    )
+    await app.state.container.workbench_repo.init_db()
+    await app.state.container.cache_repo.init_db()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        paste = await client.post("/api/intake/paste", json={"text": "record"})
+        pid = paste.json()["proposal_ids"][0]
+
+        res = await client.post(f"/api/proposals/{pid}/generate-examples")
+        assert res.status_code == expected_status
+        assert "application/json" in res.headers["content-type"]
+        detail = res.json()["detail"]
+        assert detail["error_code"] == expected_code
+        assert expected_msg_substr in detail["message"]

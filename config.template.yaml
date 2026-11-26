@@ -108,8 +108,8 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        # 透传进料表自定义列 notes（缺省为空），后续在 Anki 复习期自由维护
-        Notes: "{{ raw_row.notes | default('') }}"
+        # 优先透传自定义列 notes，缺省自动回退至进料核心列 context_hint，后续在 Anki 复习期自由维护
+        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
       # Re-loom 旧卡返工白名单：严禁包含 Notes 等用户手写字段
       reloom_updatable_fields:
         - "IPA"
@@ -131,7 +131,7 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        Notes: "{{ raw_row.notes | default('') }}"
+        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"

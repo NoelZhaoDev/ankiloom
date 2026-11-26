@@ -120,19 +120,34 @@ export interface SnapshotResult {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init)
   const text = await resp.text()
-  const payload = text ? JSON.parse(text) : {}
+  let payload: Record<string, unknown> | null = null
+  if (text) {
+    try {
+      payload = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+  }
   if (!resp.ok) {
     const detail = payload?.detail
-    const msg =
+    const detailMsg =
       typeof detail === 'string'
         ? detail
-        : detail?.message || payload?.message || `HTTP ${resp.status}`
+        : typeof detail === 'object' && detail !== null && 'message' in detail
+          ? String((detail as { message?: unknown }).message ?? '')
+          : ''
+    const payloadMsg = typeof payload?.message === 'string' ? payload.message : ''
+    const fallbackText = text.trim().slice(0, 200)
+    const msg = detailMsg || payloadMsg || (fallbackText ? `HTTP ${resp.status}: ${fallbackText}` : `HTTP ${resp.status}`)
     const err = new Error(msg) as Error & { status?: number; detail?: unknown }
     err.status = resp.status
     err.detail = detail
     throw err
   }
-  return payload as T
+  if (text && payload === null) {
+    throw new Error(`服务端返回了非 JSON 响应 (HTTP ${resp.status})`)
+  }
+  return (payload ?? {}) as T
 }
 
 export const api = {

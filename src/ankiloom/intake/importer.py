@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from ankiloom.models import (
 )
 
 CORE_COLUMNS = {"headword", "lang", "context_hint"}
+_PASTE_SOFT_SEP_RE = re.compile(r"[ \u00a0]{2,}|\u3000+")
 
 AnkiDedupChecker = Callable[[str, list[str]], Awaitable[set[str]]]
 
@@ -119,19 +121,25 @@ def parse_csv_bytes(data: bytes) -> list[IntakeItem]:
 
 
 def parse_quick_paste(text: str, *, default_lang: str = "en") -> list[IntakeItem]:
-    """Parse multiline quick paste (`headword` or `headword<TAB>context_hint`)."""
+    """Parse multiline quick paste (`headword`, `headword<TAB>context_hint`, or `headword  context_hint`)."""
     items: list[IntakeItem] = []
     norm_lang = default_lang.strip().lower() or "en"
     for raw_line in text.splitlines():
-        if not raw_line.strip():
+        stripped = raw_line.strip()
+        if not stripped:
             continue
-        if "\t" in raw_line:
-            headword_part, hint_part = raw_line.split("\t", 1)
+        if "\t" in stripped:
+            headword_part, hint_part = stripped.split("\t", 1)
             headword = headword_part.strip()
             context_hint = hint_part.strip() or None
         else:
-            headword = raw_line.strip()
-            context_hint = None
+            parts = _PASTE_SOFT_SEP_RE.split(stripped, maxsplit=1)
+            if len(parts) == 2:
+                headword = parts[0].strip()
+                context_hint = parts[1].strip() or None
+            else:
+                headword = stripped
+                context_hint = None
         items.append(
             IntakeItem(
                 headword=headword,

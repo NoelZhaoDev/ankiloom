@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,6 +10,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 
 DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
@@ -18,7 +20,7 @@ DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Sentence": "{{ selected_fields.example_text }}",
     "SentenceTrans": "{{ selected_fields.example_translation }}",
     "SentenceAudio": "{{ selected_fields.example_audio_uri | to_anki_sound }}",
-    "Notes": "{{ raw_row.notes | default('') }}",
+    "Notes": "{{ raw_row.notes or proposal.context_hint or '' }}",
 }
 
 DEFAULT_RELOOM_UPDATABLE_FIELDS: list[str] = [
@@ -31,18 +33,68 @@ DEFAULT_RELOOM_UPDATABLE_FIELDS: list[str] = [
 ]
 
 
-def _interpolate_env(value: Any) -> Any:
+def _parse_dotenv_file(path: Path) -> dict[str, str]:
+    """Parse a standard .env file without mutating global os.environ."""
+    if not path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("export ", "export\t")):
+            line = line[6:].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            quote = val[0]
+            val = val[1:-1]
+            if quote == '"':
+                val = (
+                    val.replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+                    .replace('\\"', '"')
+                    .replace("\\\\", "\\")
+                )
+        else:
+            val = _INLINE_COMMENT_RE.sub("", val).strip()
+        result[key] = val
+    return result
+
+
+def _build_env_lookup(config_file: Path | None) -> dict[str, str]:
+    """Build interpolation env map: .env files as fallback, real os.environ always wins."""
+    merged: dict[str, str] = {}
+    candidates: list[Path] = [Path.cwd() / ".env"]
+    if config_file is not None:
+        sibling_env = config_file.resolve().parent / ".env"
+        if sibling_env != candidates[0].resolve():
+            candidates.append(sibling_env)
+    for env_path in candidates:
+        merged.update(_parse_dotenv_file(env_path))
+    merged.update(os.environ)
+    return merged
+
+
+def _interpolate_env(value: Any, env: Mapping[str, str] | None = None) -> Any:
+    lookup = os.environ if env is None else env
     if isinstance(value, str):
         def _replace(match: re.Match[str]) -> str:
             var_name = match.group(1)
             fallback = match.group(2) if match.group(2) is not None else ""
-            return os.environ.get(var_name, fallback)
+            return lookup.get(var_name, fallback)
 
         return ENV_VAR_PATTERN.sub(_replace, value)
     if isinstance(value, list):
-        return [_interpolate_env(item) for item in value]
+        return [_interpolate_env(item, lookup) for item in value]
     if isinstance(value, dict):
-        return {k: _interpolate_env(v) for k, v in value.items()}
+        return {k: _interpolate_env(v, lookup) for k, v in value.items()}
     return value
 
 
@@ -230,5 +282,6 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid YAML root object in {resolved}")
 
-    interpolated = _interpolate_env(parsed)
+    env_lookup = _build_env_lookup(resolved)
+    interpolated = _interpolate_env(parsed, env=env_lookup)
     return AppConfig.model_validate(interpolated)

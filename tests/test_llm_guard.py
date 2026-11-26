@@ -8,7 +8,7 @@ import pytest
 
 from ankiloom.config import DictionarySourceConfig, LLMConfig, LLMProviderConfig
 from ankiloom.dict_engine.tier_l3 import L3LlmParser
-from ankiloom.llm.client import LLMClient
+from ankiloom.llm.client import LLMClient, LLMRequestError, _strip_json_fences
 from ankiloom.models import ErrorCode
 
 MESSY_LEGACY_HTML = """
@@ -177,3 +177,63 @@ async def test_generate_examples_and_warmup(tmp_path: Path) -> None:
     )
     assert len(examples) == 3
     assert all(e.source == "llm_generated" and e.audio_uri is None for e in examples)
+
+
+@pytest.mark.asyncio
+async def test_thinking_model_tags_prose_and_trailing_commas_cleaned() -> None:
+    raw_thinking_reply = (
+        "\ufeff<think>\nLet me think about {wrong: json} first...\n</think>\n"
+        "Here are the 3 natural examples:\n"
+        "```json\n"
+        "{\n"
+        '  "examples": [\n'
+        '    {"text": "She broke the record.", "translation": "她打破了纪录。",},\n'
+        '    {"text": "Keep a record of it.", "translation": "把它记录下来。"},\n'
+        '    {"text": "This is a classic record.", "translation": "这是一张经典唱片。"},\n'
+        "  ],\n"
+        "}\n"
+        "```\n"
+        "<|im_end|>"
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": raw_thinking_reply}}]}
+        )
+
+    llm = _make_mock_llm_client(handler)
+    examples = await llm.generate_examples(headword="record", lang="en")
+    assert len(examples) == 3
+    assert examples[0].text == "She broke the record."
+    assert examples[0].translation == "她打破了纪录。"
+
+    # Orphan closing </think> tag and <reasoning> tag cleaning
+    orphan = 'draft thoughts {bad}\n</think>\u200b{"examples": [{"text": "Hi.", "translation": "你好。"}]}'
+    assert json.loads(_strip_json_fences(orphan))["examples"][0]["text"] == "Hi."
+
+    reasoning = '<reasoning>step 1</reasoning>Sure: {"examples": [{"text": "Ok.", "translation": "好。"}]} thanks!'
+    assert json.loads(_strip_json_fences(reasoning))["examples"][0]["text"] == "Ok."
+
+
+@pytest.mark.asyncio
+async def test_llm_request_error_captures_upstream_http_and_timeout() -> None:
+    def auth_error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": "Invalid API Key provided"}},
+        )
+
+    llm_auth = _make_mock_llm_client(auth_error_handler)
+    with pytest.raises(LLMRequestError) as exc_info:
+        await llm_auth.generate_examples(headword="record", lang="en")
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.provider == "local_ollama"
+    assert "Invalid API Key provided" in str(exc_info.value)
+
+    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    llm_timeout = _make_mock_llm_client(timeout_handler)
+    with pytest.raises(LLMRequestError) as timeout_info:
+        await llm_timeout.generate_examples(headword="record", lang="en")
+    assert timeout_info.value.is_timeout is True

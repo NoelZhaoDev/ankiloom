@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
 from ankiloom.anki.sync_service import PushSummary
+from ankiloom.llm.client import LLMFormatError, LLMRequestError
 from ankiloom.media.resolver import MediaNotFoundError
 from ankiloom.models import (
     CardProposal,
@@ -283,14 +284,36 @@ async def generate_examples_for_proposal(proposal_id: str, request: Request) -> 
         raise HTTPException(status_code=404, detail="Proposal not found")
 
     existing_count = len(proposal.candidates.examples)
-    generated = await container.llm_client.generate_examples(
-        headword=proposal.selected_fields.headword,
-        lang=proposal.lang,
-        context_hint=proposal.context_hint,
-        definition=proposal.selected_fields.definition or None,
-        count=3,
-        id_prefix=f"ai_{existing_count + 1}",
-    )
+    try:
+        generated = await container.llm_client.generate_examples(
+            headword=proposal.selected_fields.headword,
+            lang=proposal.lang,
+            context_hint=proposal.context_hint,
+            definition=proposal.selected_fields.definition or None,
+            count=3,
+            id_prefix=f"ai_{existing_count + 1}",
+        )
+    except LLMFormatError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": exc.error_code, "message": str(exc)},
+        ) from exc
+    except LLMRequestError as exc:
+        status = 504 if exc.is_timeout else (502 if exc.status_code is not None else 503)
+        raise HTTPException(
+            status_code=status,
+            detail={
+                "error_code": "E-LLM-REQ",
+                "provider": exc.provider,
+                "upstream_status": exc.status_code,
+                "message": str(exc),
+            },
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "E-LLM-CFG", "message": str(exc)},
+        ) from exc
     proposal.candidates.examples.extend(generated)
     updated = await container.workbench_repo.update_proposal(proposal)
     container.event_bus.publish(updated)

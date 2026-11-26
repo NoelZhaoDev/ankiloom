@@ -103,3 +103,43 @@ async def test_quick_paste_and_csv_intake(tmp_path: Path) -> None:
     by_hw = {p.selected_fields.headword: p for p in proposals}
     assert by_hw["serendipity"].context_hint == "happy accident"
     assert by_hw["ubiquitous"].raw_row == {"source_tag": "article"}
+
+
+@pytest.mark.asyncio
+async def test_quick_paste_recognizes_tabs_soft_spaces_fullwidth_and_keeps_phrases(
+    tmp_path: Path,
+) -> None:
+    repo = WorkbenchRepo(tmp_path / "workbench.db")
+    await repo.init_db()
+    service = IntakeService(repo, default_lang="en")
+
+    paste_text = "\n".join(
+        [
+            "record\tnoun: achievement",
+            "apple    fruit in basket",
+            "serendipity  happy accident",
+            "ubiquitous\u3000everywhere",
+            "break down",
+            "take off  phrasal verb: depart",
+        ]
+    )
+    summary = await service.import_paste(paste_text, default_lang="en")
+    assert summary.imported_count == 6
+    assert summary.skipped_duplicate_count == 0
+
+    proposals = await repo.list_proposals()
+    by_hw = {p.selected_fields.headword: p for p in proposals}
+    assert set(by_hw.keys()) == {
+        "record",
+        "apple",
+        "serendipity",
+        "ubiquitous",
+        "break down",
+        "take off",
+    }
+    assert by_hw["record"].context_hint == "noun: achievement"
+    assert by_hw["apple"].context_hint == "fruit in basket"
+    assert by_hw["serendipity"].context_hint == "happy accident"
+    assert by_hw["ubiquitous"].context_hint == "everywhere"
+    assert by_hw["break down"].context_hint is None
+    assert by_hw["take off"].context_hint == "phrasal verb: depart"

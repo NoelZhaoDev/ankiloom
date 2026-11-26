@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from ankiloom.config import DictionarySourceConfig
 from ankiloom.dict_engine.tier_l1 import ParsedDictEntry
 from ankiloom.dict_engine.tier_l2 import sound_href_to_mdd_uri
-from ankiloom.llm.client import LLMClient, LLMFormatError
+from ankiloom.llm.client import LLMClient, LLMFormatError, LLMRequestError
 from ankiloom.models import (
     ErrorCode,
     ExampleCandidate,
@@ -122,7 +122,7 @@ class L3LlmParser:
                 user_prompt=user_prompt,
                 response_model=L3ExtractionPayload,
             )
-        except LLMFormatError as exc:
+        except (LLMFormatError, LLMRequestError) as exc:
             # Spec §8 E-LLM-FMT: after retries fail, fall back to plain text & auto-open raw_html drawer
             logger.warning("L3 extraction fallback triggered for '%s': %s", resolved_key, exc)
             warnings.append(str(exc))

@@ -59,6 +59,50 @@ llm:
     assert cfg.llm.providers["fallback_env"].api_key == "fallback-token"
 
 
+def test_load_config_reads_sibling_dotenv_and_env_takes_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    monkeypatch.delenv("DOTENV_ONLY_KEY", raising=False)
+    monkeypatch.setenv("OVERRIDDEN_KEY", "from-real-env")
+
+    (tmp_path / ".env").write_text(
+        """
+# comment line
+DOTENV_ONLY_KEY="sk-from-dotenv"
+export OVERRIDDEN_KEY='sk-from-dotenv-should-lose'
+INLINE_COMMENT_KEY=token-abc # trailing comment
+""",
+        encoding="utf-8",
+    )
+    yaml_file = tmp_path / "local.yaml"
+    yaml_file.write_text(
+        """
+version: "1.0"
+llm:
+  default_provider: "cloud_fast"
+  providers:
+    cloud_fast:
+      base_url: "https://api.example.com/v1"
+      api_key: "${DOTENV_ONLY_KEY}"
+      model: "qwen"
+    override_test:
+      base_url: "https://api.example.com/v1"
+      api_key: "${OVERRIDDEN_KEY}"
+      model: "${INLINE_COMMENT_KEY}"
+""",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(yaml_file)
+    assert cfg.llm.providers["cloud_fast"].api_key == "sk-from-dotenv"
+    assert cfg.llm.providers["override_test"].api_key == "from-real-env"
+    assert cfg.llm.providers["override_test"].model == "token-abc"
+    # .env loading must not mutate global os.environ
+    assert "DOTENV_ONLY_KEY" not in os.environ
+
+
 def test_repo_config_template_loads_cleanly() -> None:
     template_path = Path(__file__).resolve().parents[1] / "config.template.yaml"
     cfg = load_config(template_path)
@@ -66,3 +110,5 @@ def test_repo_config_template_loads_cleanly() -> None:
     assert cfg.anki.mappings["en"].deck == "AnkiLoom::EN"
     assert cfg.anki.mappings["ja"].deck == "AnkiLoom::JA"
     assert "Notes" not in cfg.anki.mappings["en"].reloom_updatable_fields
+    assert "proposal.context_hint" in cfg.anki.mappings["en"].fields["Notes"]
+    assert "proposal.context_hint" in cfg.anki.mappings["ja"].fields["Notes"]

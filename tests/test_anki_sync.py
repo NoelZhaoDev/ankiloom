@@ -367,3 +367,94 @@ async def test_anki_exception_matrix_off_404_and_dup(tmp_path: Path) -> None:
     res_updated = await online_sync.push_approved()
     assert res_updated.pushed_count == 1
     assert server.notes[existing_nid]["fields"]["Meaning"]["value"] == "updated def"
+
+
+@pytest.mark.asyncio
+async def test_three_column_xlsx_context_hint_maps_to_anki_notes_and_reloom_protects(
+    tmp_path: Path,
+) -> None:
+    """Default 3-column Excel (headword, lang, context_hint) must populate Anki Notes via fallback."""
+    from openpyxl import Workbook
+
+    from ankiloom.intake.importer import IntakeService
+
+    xlsx_path = tmp_path / "three_cols.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.append(["headword", "lang", "context_hint"])
+    ws.append(["record", "en", "noun: sports achievement"])
+    ws.append(["apple", "en", ""])
+    wb.save(xlsx_path)
+    wb.close()
+
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        )
+    )
+    repo = WorkbenchRepo(cfg.storage.sqlite_state_db)
+    await repo.init_db()
+
+    intake = IntakeService(repo, default_lang="en")
+    summary = await intake.import_file(xlsx_path)
+    assert summary.imported_count == 2
+
+    proposals = await repo.list_proposals()
+    for p in proposals:
+        p.selected_fields.definition = f"def for {p.selected_fields.headword}"
+        p.status = ProposalStatus.APPROVED
+        await repo.update_proposal(p)
+
+    server = FakeAnkiServer()
+    anki_client = _make_anki_client(cfg, server)
+    tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir)
+    media = MediaResolver(cfg, tts)
+    sync = AnkiSyncService(cfg, repo, media, client=anki_client)
+
+    push_res = await sync.push_approved()
+    assert push_res.pushed_count == 2
+    assert push_res.failed_count == 0
+
+    notes_by_word = {
+        n["fields"]["Word"]["value"]: n for n in server.notes.values()
+    }
+    assert notes_by_word["record"]["fields"]["Notes"]["value"] == "noun: sports achievement"
+    assert notes_by_word["apple"]["fields"]["Notes"]["value"] == ""
+
+    # Verify raw_row.notes still takes precedence when both notes and context_hint exist
+    both_prop = CardProposal(
+        mode=ProposalMode.CREATE,
+        lang="en",
+        context_hint="fallback hint",
+        raw_row={"notes": "explicit notes column"},
+        status=ProposalStatus.APPROVED,
+        selected_fields=SelectedFields(headword="vivid", definition="adj. 生动的"),
+    )
+    await repo.create_proposal(both_prop)
+    push_both = await sync.push_approved()
+    assert push_both.pushed_count == 1
+    vivid_note = next(
+        n for n in server.notes.values() if n["fields"]["Word"]["value"] == "vivid"
+    )
+    assert vivid_note["fields"]["Notes"]["value"] == "explicit notes column"
+
+    # Re-loom anti-overwrite iron rule: Notes must still NEVER be sent in updateNoteFields
+    record_note = notes_by_word["record"]
+    record_note["fields"]["Notes"]["value"] = "USER EDITED NOTE"
+    reloom_prop = CardProposal(
+        mode=ProposalMode.RELOOM,
+        lang="en",
+        context_hint="should never overwrite",
+        anki_note_id=record_note["noteId"],
+        anki_card_ids=record_note["cards"],
+        status=ProposalStatus.APPROVED,
+        selected_fields=SelectedFields(headword="record", definition="n. 新释义"),
+    )
+    await repo.create_proposal(reloom_prop)
+    push_reloom = await sync.push_approved()
+    assert push_reloom.pushed_count == 1
+    assert server.notes[record_note["noteId"]]["fields"]["Notes"]["value"] == "USER EDITED NOTE"
