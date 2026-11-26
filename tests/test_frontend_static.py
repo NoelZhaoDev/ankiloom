@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ankiloom.api.app import create_app
+from ankiloom.config import AppConfig, StorageConfig
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_DIR = REPO_ROOT / "frontend"
+FRONTEND_DIST = FRONTEND_DIR / "dist"
+
+
+def test_minimalist_frontend_has_no_router_and_built_dist_exists() -> None:
+    """AGENTS.md §1 & Spec §9.6: Single-view frontend with zero routing libraries and valid static build."""
+    pkg = json.loads((FRONTEND_DIR / "package.json").read_text(encoding="utf-8"))
+    all_deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+    forbidden_routers = ("react-router", "react-router-dom", "wouter", "@tanstack/react-router")
+    for router_pkg in forbidden_routers:
+        assert router_pkg not in all_deps, f"Forbidden router dependency found: {router_pkg}"
+
+    # Verify zero router imports in frontend/src
+    for ts_file in (FRONTEND_DIR / "src").rglob("*.ts*"):
+        text = ts_file.read_text(encoding="utf-8")
+        assert "react-router" not in text
+        assert "BrowserRouter" not in text
+        assert "HashRouter" not in text
+
+    # Verify production static build artifacts exist
+    index_html = FRONTEND_DIST / "index.html"
+    assets_dir = FRONTEND_DIST / "assets"
+    assert index_html.is_file(), "frontend/dist/index.html missing (run npm run build)"
+    assert assets_dir.is_dir() and any(assets_dir.iterdir()), "frontend/dist/assets missing"
+
+
+def test_hotkeys_module_covers_full_keyboard_contract() -> None:
+    hotkeys_src = (FRONTEND_DIR / "src" / "hooks" / "useHotkeys.ts").read_text(encoding="utf-8")
+    for required_token in (
+        "isEditableTarget",
+        "metaKey",
+        "ctrlKey",
+        "e.key >= '1' && e.key <= '5'",
+        "onReplayPrimary",
+        "onReplayWord",
+        "onToggleRawHtml",
+        "onGenerateExamples",
+        "onApprove",
+        "onSkip",
+    ):
+        assert required_token in hotkeys_src
+
+
+@pytest.mark.asyncio
+async def test_fastapi_serves_static_frontend_and_api_single_port(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        )
+    )
+    app = create_app(cfg, frontend_dist_dir=FRONTEND_DIST)
+    await app.state.container.workbench_repo.init_db()
+    await app.state.container.cache_repo.init_db()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        root_res = await client.get("/")
+        assert root_res.status_code == 200
+        assert "text/html" in root_res.headers["content-type"]
+        assert "AnkiLoom" in root_res.text
+
+        health_res = await client.get("/api/health")
+        assert health_res.status_code == 200
+        assert health_res.json()["status"] == "ok"
+
+        anki_res = await client.get("/api/anki/status")
+        assert anki_res.status_code == 200
+        assert "online" in anki_res.json()

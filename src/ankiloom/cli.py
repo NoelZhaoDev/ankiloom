@@ -70,5 +70,28 @@ def dump_raw(
         typer.echo(result.html)
 
 
+@app.command("serve")
+def serve(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    host: Annotated[str | None, typer.Option("--host", help="Bind host")] = None,
+    port: Annotated[int | None, typer.Option("--port", "-p", help="Bind port")] = None,
+) -> None:
+    """Run AnkiLoom single-process FastAPI server hosting both /api and static frontend."""
+    import uvicorn
+
+    from ankiloom.api.app import create_app
+    from ankiloom.config import load_config
+
+    cfg = load_config(config)
+    bind_host = host or cfg.runtime.host
+    bind_port = port or cfg.runtime.port
+    fastapi_app = create_app(cfg)
+    typer.echo(f"Starting AnkiLoom workbench at http://{bind_host}:{bind_port}")
+    uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
+
+
 def main() -> None:
     app()

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ankiloom.media.resolver import MediaNotFoundError
@@ -291,3 +291,29 @@ async def stream_media(
         headers["X-AnkiLoom-Error-Code"] = resolved.error_code
 
     return Response(content=resolved.data, media_type=resolved.content_type, headers=headers)
+
+
+@router.get("/proposals/{proposal_id}/stream")
+async def stream_proposal_events(proposal_id: str, request: Request) -> StreamingResponse:
+    """SSE endpoint for progressive slow-path updates (expanded with scheduler bus in M4)."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    async def event_gen():
+        yield f"event: proposal_updated\ndata: {proposal.model_dump_json()}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@router.get("/anki/status")
+async def anki_status_stub(request: Request) -> dict[str, Any]:
+    """Status probe placeholder (live AnkiConnect RPC wired in M4)."""
+    container = _get_container(request)
+    return {
+        "online": False,
+        "connect_url": container.config.anki.connect_url,
+        "error_code": "E-ANKI-OFF",
+        "message": "AnkiConnect 集成将在 M4 接入",
+    }

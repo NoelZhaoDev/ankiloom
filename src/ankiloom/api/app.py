@@ -4,8 +4,11 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from ankiloom.api.routes import router as api_router
 from ankiloom.config import AppConfig, load_config
@@ -58,12 +61,23 @@ def build_container(
     )
 
 
+def resolve_frontend_dist_dir(explicit_dir: str | Path | None = None) -> Path:
+    if explicit_dir is not None:
+        return Path(explicit_dir)
+    # Repository root: src/ankiloom/api/app.py -> parents[3]
+    repo_candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    if repo_candidate.exists():
+        return repo_candidate
+    return Path("frontend/dist")
+
+
 def create_app(
     config: AppConfig | None = None,
     *,
     llm_client: LLMClient | None = None,
     tts_service: TTSService | None = None,
     media_resolver: MediaResolver | None = None,
+    frontend_dist_dir: str | Path | None = None,
 ) -> FastAPI:
     resolved_config = config or load_config()
     container = build_container(
@@ -88,4 +102,21 @@ def create_app(
     app = FastAPI(title="AnkiLoom", version="0.1.0", lifespan=lifespan)
     app.state.container = container
     app.include_router(api_router)
+
+    dist_dir = resolve_frontend_dist_dir(frontend_dist_dir)
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/", include_in_schema=False)
+    async def serve_workbench_index():
+        index_html = dist_dir / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+        return HTMLResponse(
+            "<h1>AnkiLoom frontend not built yet</h1>"
+            "<p>Run <code>cd frontend && npm install && npm run build</code>.</p>",
+            status_code=503,
+        )
+
     return app
