@@ -40,7 +40,7 @@
 * **前端**：Vite + React + Tailwind CSS，构建为纯静态产物（`dist/`）后**直接由 FastAPI 静态托管**。运行时单进程、单端口，零跨域与双服务部署负担。
 * **并发约束**：仅使用 FastAPI 原生 `asyncio` 后台任务，**严禁引入 Redis、Celery 等外部中间件**。
 * **媒体转码**：检查 `.mdd` 音频二进制头魔数，遇到 `.spx`（Speex）等不兼容格式时按需调用本地 `ffmpeg` 转码为 MP3 并缓存。
-* **配置隔离**：仓库仅提交 `config.template.yaml`，真实路径与密钥存放于 `.gitignore` 忽略的 `config.local.yaml`；API Key 必须支持 `${ENV_VAR}` 环境变量注入。
+* **配置隔离**：仓库仅提交 `config.template.yaml`，真实路径与密钥存放于 `.gitignore` 忽略的 `config.local.yaml`；API Key 支持 `${ENV_VAR}` 环境变量注入，配置加载时自动读取同级/工作目录 `.env`（系统环境变量优先级高于 `.env`，且不污染全局 `os.environ`）。
 
 ---
 
@@ -56,6 +56,7 @@
    * 其余任意用户自定义列（如 `pos`、`level`、`notes`）全部原样存入 `raw_row`。
 2. **纯文本批量粘贴（Quick Paste）**：
    * 支持在工作台粘贴多行文本，每行格式为 `headword` 或 `headword<TAB>context_hint`，默认归属当前选中语种。
+   * 前端输入框拦截 `Tab` 键直接插入 `\t`，并支持将剪贴板 HTML 表格单元格自动还原为 `\t` 分隔；后端除字面 `\t` 外，兼容 2 个及以上连续空格、不换行空格（NBSP）与全角空格分隔，同时严格保留单空格英文短语（如 `break down`）。
 
 ### 3.2 内部核心对象：`CardProposal`
 
@@ -128,7 +129,7 @@ parser_trace:
 
 | 当前状态 | 触发事件 | 前置条件（Guard） | 系统动作 | 目标状态 | 失败回滚策略 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 外部进料 | `INTAKE_IMPORT` | `headword` 非空，且未命中双层去重（本地已推送记录 + Anki `findNotes`） | 创建 `mode="create"` 提案写入 `workbench.db` | `PENDING` | 已存在词头自动跳过并汇总计数，不报错中断 |
+| 外部进料 | `INTAKE_IMPORT` | `headword` 非空；**Anki 在线时**未命中「本地活跃队列（`PENDING`/`ENRICHED`/`APPROVED`）∪ Anki 实时 `findNotes`」（已在 Anki 删除的旧卡允许重导）；**Anki 离线时**须用户显式确认降级（`allow_offline_fallback=true`），方改用本地历史（含 `synced_headwords` 与 `SYNCED`）强行拦重 | 创建 `mode="create"` 提案写入 `workbench.db` | `PENDING` | 已存在词头自动跳过并汇总计数；Anki 离线且未确认降级时返回 `503 E-ANKI-OFF` 提醒先开启 Anki |
 | Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
 | `PENDING` | `RUN_ENRICH` | 存在对应 `lang` 的可用词源 | 按 L1→L2→L3 瀑布流提取候选并缓存至 `dict_cache.db` | `ENRICHED` | 无词典命中时仍置 `ENRICHED`（空候选池），允许手填或 AI 造句 |
 | `ENRICHED` | `USER_APPROVE` | 必填映射字段非空；若选中无原生音频例句且开启 TTS，需合成就绪 | 锁定 `selected_fields` 与媒体 URI | `APPROVED` | 停留在 `ENRICHED`，前端高亮缺失项 |
@@ -251,8 +252,8 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        # 透传进料表的任意自定义列，缺省为空，后续在 Anki 复习期自由补充
-        Notes: "{{ raw_row.notes | default('') }}"
+        # 优先透传进料表自定义列 notes，缺省自动回退至核心列 context_hint，后续在 Anki 复习期自由补充
+        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
       # Re-loom 返工更新白名单：仅允许覆盖以下字段，绝对保护 Notes 等用户手写字段
       reloom_updatable_fields:
         - "IPA"
@@ -315,12 +316,12 @@ anki:
 
 | 错误码 | 触发场景 | 强制处理与兜底策略 |
 | :--- | :--- | :--- |
-| `E-INTAKE-DUP` | 进料词头已存在于本地已推送库或目标 Anki 牌组 | 自动过滤跳过，导入结束时弹出摘要提示（例如“导入 12 词，自动跳过 5 个重复词”） |
+| `E-INTAKE-DUP` | 进料词头命中重复校验（Anki 在线时为「本地活跃队列 ∪ Anki 实时牌组」；Anki 离线确认降级后为「本地活跃队列 ∪ 保留的本地已同步历史」） | 自动过滤跳过，导入结束时弹出摘要提示（例如“导入 12 词，自动跳过 5 个重复词”；离线降级时额外标注按本地历史去重） |
 | `E-MDX-LINK` | `@@@LINK=` 跳转存在死链或超过 3 跳循环引用 | 维护 `visited` 集合终止环路，回退词干还原模糊检索并展示相近词头 |
 | `E-MDD-MISS` | HTML 引用的音频在 `.mdd` 缺失或为 `.spx` 格式 | 缺失则置空并自动回退 TTS；`.spx` 调用 `ffmpeg` 转码为 MP3 后缓存 |
-| `E-LLM-FMT` | L3 模型输出非法 JSON 或缺字段 | Pydantic 校验后最多带错重试 2 次；仍失败则降级纯文本并自动展开 `raw_html` 逃生舱 |
+| `E-LLM-FMT` / `E-LLM-REQ` | 模型输出含思考标签/冗余文本/非法 JSON，或上游鉴权、连接、超时失败 | 解析前清洗思考标签（`<think>`/`<reasoning>` 等）、零宽字符、代码围栏、冗余解释与外层尾随逗号；格式错最多带错重试 2 次，L3 失败降级纯文本并展开 `raw_html`，AI 造句接口捕获异常返回结构化 JSON（422/502/503/504），前端兜底非 JSON 错误响应 |
 | `E-LLM-URI` | LLM 幻觉篡改或伪造 `mdd://` 路径 | 强制比对正则预抽取白名单，**无条件丢弃**非法路径并记录告警日志 |
-| `E-ANKI-OFF` | 推送、查重或拉旗标时桌面 Anki 未启动（3 秒超时） | 顶栏亮黄灯提示；已审卡片保持 `APPROVED` 留在本地队列，Anki 启动后支持一键补推 |
+| `E-ANKI-OFF` | 进料查重、推送或拉旗标时桌面 Anki 未启动（3 秒超时） | 顶栏亮黄灯提示；进料时默认 `503` 拦停并保留用户输入，提示开启 Anki 重试或显式确认改用本地历史强行去重；推送时已审卡片保持 `APPROVED` 留在本地队列等待补推 |
 | `E-ANKI-404` | Re-loom 更新时对应 `anki_note_id` 已被手动删除 | 中止单条更新并标红，前端提供“转为新卡重建”或“跳过”选项 |
 | `E-ANKI-DUP` | `addNote` 时 Anki 仍报首字段重复（如绕过查重或手动并发建卡） | 反查已有 Note ID，弹窗交由用户选择“跳过”或“仅更新白名单字段” |
 
