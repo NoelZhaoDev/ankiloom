@@ -13,6 +13,7 @@ import {
 import { IntakeModal } from './components/IntakeModal'
 import { RawHtmlDrawer } from './components/RawHtmlDrawer'
 import { ReviewStage } from './components/ReviewStage'
+import { SettingsDrawer } from './components/SettingsDrawer'
 import { TopBar } from './components/TopBar'
 import { useHotkeys } from './hooks/useHotkeys'
 
@@ -30,12 +31,14 @@ export default function App() {
   const [examplePage, setExamplePage] = useState(0)
 
   const [intakeOpen, setIntakeOpen] = useState(false)
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false)
   const [rawDrawerOpen, setRawDrawerOpen] = useState(false)
   const [rawEntries, setRawEntries] = useState<RawHtmlEntry[]>([])
   const [rawLoading, setRawLoading] = useState(false)
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [generatingExamples, setGeneratingExamples] = useState(false)
+  const [enrichingDictId, setEnrichingDictId] = useState<string | null>(null)
   const [selectingExampleId, setSelectingExampleId] = useState<string | null>(null)
   const [playingTarget, setPlayingTarget] = useState<string | null>(null)
   const [toast, setToast] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(
@@ -394,9 +397,52 @@ export default function App() {
     [currentProposal, refreshQueue, showToast],
   )
 
+  const handleEnrichOnDemand = useCallback(
+    async (dictId: string) => {
+      if (!currentProposal || enrichingDictId) return
+      setEnrichingDictId(dictId)
+      try {
+        const res = await api.enrichProposalWithDict(currentProposal.proposal_id, dictId)
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.proposal_id === res.proposal.proposal_id ? res.proposal : item,
+          ),
+        )
+        if (res.added_count > 0) {
+          showToast(`已从「${res.dict_label}」补充 ${res.added_count} 条候选`)
+        } else {
+          showToast(`「${res.dict_label}」未查到新的补充候选`, 'warn')
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '按需词典补充失败', 'error')
+      } finally {
+        setEnrichingDictId(null)
+      }
+    },
+    [currentProposal, enrichingDictId, showToast],
+  )
+
+  const handleConfigReloaded = useCallback(
+    async (message: string) => {
+      showToast(message)
+      await refreshAnkiStatus()
+      if (currentProposal) {
+        try {
+          const refreshed = await api.getProposal(currentProposal.proposal_id)
+          setQueue((prev) =>
+            prev.map((item) => (item.proposal_id === refreshed.proposal_id ? refreshed : item)),
+          )
+        } catch {
+          // Non-fatal
+        }
+      }
+    },
+    [currentProposal, refreshAnkiStatus, showToast],
+  )
+
   const hotkeyHandlers = useMemo(
     () => ({
-      disabled: intakeOpen,
+      disabled: intakeOpen || settingsDrawerOpen,
       onSelectExample: (localIdx: number) => {
         if (!currentProposal) return
         const target = currentProposal.candidates.examples[examplePage * PAGE_SIZE + localIdx]
@@ -409,7 +455,9 @@ export default function App() {
       onApprove: handleApprove,
       onSkip: handleSkip,
       onEscape: () => {
-        if (intakeOpen) {
+        if (settingsDrawerOpen) {
+          setSettingsDrawerOpen(false)
+        } else if (intakeOpen) {
           setIntakeOpen(false)
         } else if (document.activeElement instanceof HTMLElement) {
           document.activeElement.blur()
@@ -438,6 +486,7 @@ export default function App() {
       handleSkip,
       intakeOpen,
       rawDrawerOpen,
+      settingsDrawerOpen,
     ],
   )
 
@@ -456,6 +505,7 @@ export default function App() {
         onPullFlagged={handlePullFlagged}
         onPushAnki={handlePushAnki}
         onExportSnapshot={handleExportSnapshot}
+        onOpenSettings={() => setSettingsDrawerOpen(true)}
       />
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -467,6 +517,7 @@ export default function App() {
           examplePage={examplePage}
           playingTarget={playingTarget}
           generatingExamples={generatingExamples}
+          enrichingDictId={enrichingDictId}
           selectingExampleId={selectingExampleId}
           rawDrawerOpen={rawDrawerOpen}
           onDefinitionChange={(val) => {
@@ -479,6 +530,7 @@ export default function App() {
           onSelectExample={handleSelectExample}
           onExamplePageChange={setExamplePage}
           onGenerateExamples={handleGenerateExamples}
+          onEnrichOnDemand={handleEnrichOnDemand}
           onToggleRawDrawer={() => setRawDrawerOpen((v) => !v)}
           onApprove={handleApprove}
           onSkip={handleSkip}
@@ -501,6 +553,13 @@ export default function App() {
         onRefreshAnkiStatus={refreshAnkiStatus}
         onClose={() => setIntakeOpen(false)}
         onImported={handleImported}
+      />
+
+      <SettingsDrawer
+        open={settingsDrawerOpen}
+        activeLangHint={currentProposal?.lang}
+        onClose={() => setSettingsDrawerOpen(false)}
+        onConfigReloaded={handleConfigReloaded}
       />
 
       {toast && (

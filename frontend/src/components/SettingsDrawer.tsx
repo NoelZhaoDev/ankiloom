@@ -1,0 +1,881 @@
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Code2,
+  GripVertical,
+  Loader2,
+  RefreshCw,
+  Save,
+  Sliders,
+  X,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  api,
+  type ConfigValidationDetail,
+  type DictionarySourceConfig,
+  type HealthCheckReport,
+  type HealthProbeItem,
+  type LanguageDictionariesConfig,
+  type SanitizedAppConfig,
+  type TriggerMode,
+} from '../api/client'
+
+interface SettingsDrawerProps {
+  open: boolean
+  activeLangHint?: string
+  onClose: () => void
+  onConfigReloaded: (message: string) => void
+}
+
+const VOICE_PRESETS: Record<string, string[]> = {
+  en: [
+    'en-GB-SoniaNeural',
+    'en-GB-RyanNeural',
+    'en-US-JennyNeural',
+    'en-US-GuyNeural',
+    'en-US-AriaNeural',
+  ],
+  ja: ['ja-JP-NanamiNeural', 'ja-JP-KeitaNeural'],
+}
+
+function tierBadgeClass(tier: string): string {
+  if (tier === 'L1_JSON') return 'bg-emerald-50 text-emerald-700 border-emerald-200'
+  if (tier === 'L2_CSS') return 'bg-sky-50 text-sky-700 border-sky-200'
+  return 'bg-amber-50 text-amber-800 border-amber-200'
+}
+
+function tierShortLabel(tier: string): string {
+  if (tier === 'L1_JSON') return 'L1'
+  if (tier === 'L2_CSS') return 'L2'
+  return 'L3'
+}
+
+function probeDotClass(status: HealthProbeItem['status']): string {
+  if (status === 'ok') return 'bg-emerald-500'
+  if (status === 'warn') return 'bg-amber-400'
+  return 'bg-red-500'
+}
+
+export function SettingsDrawer({
+  open,
+  activeLangHint,
+  onClose,
+  onConfigReloaded,
+}: SettingsDrawerProps) {
+  const [activeTab, setActiveTab] = useState<'visual' | 'raw'>('visual')
+
+  // Tab 1: Structured Config & Health Check
+  const [configDraft, setConfigDraft] = useState<SanitizedAppConfig | null>(null)
+  const [loadingConfig, setLoadingConfig] = useState(false)
+  const [savingVisual, setSavingVisual] = useState(false)
+  const [selectedLang, setSelectedLang] = useState<string>('en')
+  const [dirtyPriorityLangs, setDirtyPriorityLangs] = useState<Set<string>>(new Set())
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
+
+  const [checkingHealth, setCheckingHealth] = useState(false)
+  const [healthReport, setHealthReport] = useState<HealthCheckReport | null>(null)
+  const [visualError, setVisualError] = useState<string | null>(null)
+
+  // Tab 2: Raw YAML Editor
+  const [rawYaml, setRawYaml] = useState('')
+  const [loadingRaw, setLoadingRaw] = useState(false)
+  const [savingRaw, setSavingRaw] = useState(false)
+  const [rawError, setRawError] = useState<ConfigValidationDetail | null>(null)
+
+  const loadStructuredConfig = useCallback(async () => {
+    setLoadingConfig(true)
+    setVisualError(null)
+    try {
+      const cfg = await api.getConfig()
+      setConfigDraft(cfg)
+      setDirtyPriorityLangs(new Set())
+      const availableLangs = Object.keys(cfg.dictionaries || {})
+      const preferred =
+        (activeLangHint && availableLangs.includes(activeLangHint) && activeLangHint) ||
+        (availableLangs.includes(cfg.runtime.default_lang) && cfg.runtime.default_lang) ||
+        availableLangs[0] ||
+        'en'
+      setSelectedLang((prev) => (availableLangs.includes(prev) ? prev : preferred))
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : '加载配置失败')
+    } finally {
+      setLoadingConfig(false)
+    }
+  }, [activeLangHint])
+
+  const loadRawConfig = useCallback(async () => {
+    setLoadingRaw(true)
+    setRawError(null)
+    try {
+      const text = await api.getRawConfig()
+      setRawYaml(text)
+    } catch (err) {
+      setRawError({
+        message: err instanceof Error ? err.message : '读取原始 YAML 失败',
+      })
+    } finally {
+      setLoadingRaw(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    loadStructuredConfig()
+    loadRawConfig()
+  }, [open, loadStructuredConfig, loadRawConfig])
+
+  const languageTabs = useMemo(() => {
+    const keys = new Set<string>(['en', 'ja'])
+    if (configDraft?.dictionaries) {
+      for (const k of Object.keys(configDraft.dictionaries)) {
+        keys.add(k)
+      }
+    }
+    return Array.from(keys)
+  }, [configDraft])
+
+  const currentLangGroup: LanguageDictionariesConfig = useMemo(() => {
+    return (
+      configDraft?.dictionaries?.[selectedLang] ?? {
+        sources: [],
+        field_priority: { ipa: [], word_audio: [], definition: [], examples: [] },
+      }
+    )
+  }, [configDraft, selectedLang])
+
+  const updateLangSources = useCallback(
+    (
+      lang: string,
+      updater: (sources: DictionarySourceConfig[]) => DictionarySourceConfig[],
+      syncFieldPriority: boolean,
+    ) => {
+      setConfigDraft((prev) => {
+        if (!prev) return prev
+        const existingGroup = prev.dictionaries[lang] ?? {
+          sources: [],
+          field_priority: { ipa: [], word_audio: [], definition: [], examples: [] },
+        }
+        const nextSources = updater([...existingGroup.sources])
+        const nextIds = nextSources.map((s) => s.id)
+        const nextPriority = syncFieldPriority
+          ? {
+              ipa: [...nextIds],
+              word_audio: [...nextIds],
+              definition: [...nextIds],
+              examples: [...nextIds],
+            }
+          : existingGroup.field_priority
+
+        return {
+          ...prev,
+          dictionaries: {
+            ...prev.dictionaries,
+            [lang]: {
+              sources: nextSources,
+              field_priority: nextPriority,
+            },
+          },
+        }
+      })
+      if (syncFieldPriority) {
+        setDirtyPriorityLangs((prev) => new Set(prev).add(lang))
+      }
+    },
+    [],
+  )
+
+  const handleMoveSource = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      if (fromIdx === toIdx || toIdx < 0) return
+      updateLangSources(
+        selectedLang,
+        (list) => {
+          if (toIdx >= list.length) return list
+          const [moved] = list.splice(fromIdx, 1)
+          list.splice(toIdx, 0, moved)
+          return list
+        },
+        true,
+      )
+    },
+    [selectedLang, updateLangSources],
+  )
+
+  const handleRunHealthCheck = useCallback(async () => {
+    setCheckingHealth(true)
+    setVisualError(null)
+    try {
+      const report = await api.runHealthCheck()
+      setHealthReport(report)
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : '连通性自检请求失败')
+    } finally {
+      setCheckingHealth(false)
+    }
+  }, [])
+
+  const handleSaveVisual = useCallback(async () => {
+    if (!configDraft || savingVisual) return
+    setSavingVisual(true)
+    setVisualError(null)
+    try {
+      // Preserve untouched field_priority for languages not reordered in Tab 1
+      const dictsToSend: Record<string, LanguageDictionariesConfig> = {}
+      for (const [lang, group] of Object.entries(configDraft.dictionaries)) {
+        dictsToSend[lang] = dirtyPriorityLangs.has(lang)
+          ? group
+          : { sources: group.sources, field_priority: group.field_priority }
+      }
+      const updated = await api.updateConfig({
+        dictionaries: dictsToSend,
+        llm: {
+          default_provider: configDraft.llm.default_provider,
+          task_routing: configDraft.llm.task_routing,
+        },
+        tts: {
+          enabled: configDraft.tts.enabled,
+          default_engine: configDraft.tts.default_engine,
+          auto_generate_on_select: configDraft.tts.auto_generate_on_select,
+          voices: configDraft.tts.voices,
+        },
+      })
+      setConfigDraft(updated)
+      setDirtyPriorityLangs(new Set())
+      await loadRawConfig()
+      onConfigReloaded('配置已保存并热重载（单词典缓存已保留）')
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : '保存配置失败')
+    } finally {
+      setSavingVisual(false)
+    }
+  }, [configDraft, dirtyPriorityLangs, loadRawConfig, onConfigReloaded, savingVisual])
+
+  const handleSaveRaw = useCallback(async () => {
+    if (savingRaw) return
+    setSavingRaw(true)
+    setRawError(null)
+    try {
+      const res = await api.updateRawConfig(rawYaml)
+      setConfigDraft(res.config)
+      setDirtyPriorityLangs(new Set())
+      onConfigReloaded('YAML 校验通过并已原子落盘热重载')
+    } catch (err) {
+      const typed = err as Error & { detail?: ConfigValidationDetail | string }
+      if (typed.detail && typeof typed.detail === 'object') {
+        setRawError(typed.detail)
+      } else {
+        setRawError({
+          message: typed.message || 'YAML 校验失败，磁盘文件未修改',
+        })
+      }
+    } finally {
+      setSavingRaw(false)
+    }
+  }, [onConfigReloaded, rawYaml, savingRaw])
+
+  const handleRawKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      const el = e.currentTarget
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      const next = rawYaml.slice(0, start) + '  ' + rawYaml.slice(end)
+      setRawYaml(next)
+      requestAnimationFrame(() => {
+        el.selectionStart = el.selectionEnd = start + 2
+      })
+    }
+  }
+
+  if (!open) return null
+
+  const providerNames = Object.keys(configDraft?.llm.providers || {})
+  const currentVoice = configDraft?.tts.voices?.[selectedLang] ?? ''
+  const voiceOptions = VOICE_PRESETS[selectedLang] ?? VOICE_PRESETS.en
+
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end">
+      {/* Backdrop */}
+      <div
+        className="fixed inset-0 bg-stone-900/25 backdrop-blur-[1px] transition-opacity"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      {/* Right Slide-Over Panel (520px, within 480-560px spec) */}
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="工作台配置抽屉"
+        className="relative z-50 w-[520px] max-w-[92vw] h-full bg-white border-l border-stone-200 shadow-2xl flex flex-col"
+      >
+        {/* Header */}
+        <div className="shrink-0 border-b border-stone-200 px-5 pt-4 pb-3 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-stone-900">工作台配置与自检</h2>
+              <p className="text-[11px] text-stone-400 font-mono truncate max-w-[360px]">
+                {configDraft?.config_path || 'config.local.yaml'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              title="关闭 (Esc)"
+              className="rounded-md p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 transition cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Dual Tabs */}
+          <div className="grid grid-cols-2 rounded-lg bg-stone-100 p-1 text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => setActiveTab('visual')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 transition cursor-pointer ${
+                activeTab === 'visual'
+                  ? 'bg-white text-stone-900 shadow-2xs'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              快捷配置与自检
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('raw')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 transition cursor-pointer ${
+                activeTab === 'raw'
+                  ? 'bg-white text-stone-900 shadow-2xs'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              高级 YAML
+            </button>
+          </div>
+        </div>
+
+        {/* Tab 1: Visual Quick Config & Health Check */}
+        {activeTab === 'visual' ? (
+          <>
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+              {visualError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-start gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                  <span>{visualError}</span>
+                </div>
+              )}
+
+              {/* 1. One-Click Connectivity Health Check */}
+              <section className="rounded-xl border border-stone-200 bg-stone-50/60 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-3.5 w-3.5 text-stone-600" />
+                    <h3 className="text-xs font-semibold text-stone-700">连通性自检</h3>
+                    {healthReport && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          healthReport.status === 'ok'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : healthReport.status === 'degraded'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-red-100 text-red-700'
+                        }`}
+                      >
+                        {healthReport.status === 'ok'
+                          ? '全部正常'
+                          : healthReport.status === 'degraded'
+                            ? '部分异常'
+                            : '连接失败'}{' '}
+                        · {healthReport.total_latency_ms}ms
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={checkingHealth}
+                    onClick={handleRunHealthCheck}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {checkingHealth ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {checkingHealth ? '探测中...' : '测试所有连接'}
+                  </button>
+                </div>
+
+                {healthReport ? (
+                  <div className="space-y-1.5 text-xs">
+                    {[
+                      healthReport.anki,
+                      healthReport.tts,
+                      ...healthReport.llm_providers,
+                      ...healthReport.dictionaries,
+                    ].map((item, idx) => (
+                      <div
+                        key={`${item.id ?? item.name}-${idx}`}
+                        className="flex items-start justify-between gap-2 rounded-lg bg-white border border-stone-200/80 px-2.5 py-1.5"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span
+                            className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${probeDotClass(
+                              item.status,
+                            )}`}
+                          />
+                          <div className="min-w-0">
+                            <div className="font-medium text-stone-800 flex items-center gap-1.5">
+                              <span className="truncate">{item.name}</span>
+                              {item.lang && (
+                                <span className="rounded bg-stone-100 px-1 py-0.2 text-[10px] font-mono uppercase text-stone-500">
+                                  {item.lang}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-stone-500 break-all">{item.detail}</p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-stone-400 tabular-nums mt-0.5">
+                          {item.latency_ms}ms
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-stone-400">
+                    点击「测试所有连接」并发探测 AnkiConnect、LLM Provider、TTS 及已启用词典 SQLite（单项限时 3s）。
+                  </p>
+                )}
+              </section>
+
+              {loadingConfig && !configDraft ? (
+                <div className="py-10 text-center text-xs text-stone-400">正在加载配置...</div>
+              ) : configDraft ? (
+                <>
+                  {/* 2. Per-Language Dictionary Management */}
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                        分语种词典调度
+                      </h3>
+                      <div className="inline-flex items-center gap-1">
+                        {languageTabs.map((lang) => (
+                          <button
+                            key={lang}
+                            type="button"
+                            onClick={() => setSelectedLang(lang)}
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-mono uppercase transition cursor-pointer ${
+                              selectedLang === lang
+                                ? 'bg-stone-900 text-white'
+                                : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                            }`}
+                          >
+                            {lang}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {currentLangGroup.sources.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50/50 px-4 py-6 text-center text-xs text-stone-500">
+                        语种 <span className="font-mono uppercase">{selectedLang}</span> 暂未挂载词典源，可切换至「高级 YAML」配置索引路径与选择器。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {currentLangGroup.sources.map((src, idx) => (
+                          <div
+                            key={src.id}
+                            draggable
+                            onDragStart={() => setDragIndex(idx)}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={() => {
+                              if (dragIndex !== null && dragIndex !== idx) {
+                                handleMoveSource(dragIndex, idx)
+                              }
+                              setDragIndex(null)
+                            }}
+                            onDragEnd={() => setDragIndex(null)}
+                            className={`rounded-xl border px-3 py-2.5 transition ${
+                              dragIndex === idx
+                                ? 'border-stone-400 bg-stone-100/70 opacity-75'
+                                : src.enabled
+                                  ? 'border-stone-200 bg-white'
+                                  : 'border-stone-200/70 bg-stone-50/70 opacity-70'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <GripVertical
+                                  className="h-3.5 w-3.5 text-stone-300 cursor-grab shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-stone-800 truncate">
+                                      {src.label || src.id}
+                                    </span>
+                                    <span
+                                      className={`rounded border px-1.5 py-0.2 text-[10px] font-mono font-medium ${tierBadgeClass(
+                                        src.tier,
+                                      )}`}
+                                    >
+                                      {tierShortLabel(src.tier)}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] font-mono text-stone-400 truncate">
+                                    {src.id} · {src.raw_sqlite_path}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <select
+                                  aria-label={`${src.label} 触发模式`}
+                                  value={src.trigger_mode}
+                                  onChange={(e) => {
+                                    const nextMode = e.target.value as TriggerMode
+                                    updateLangSources(
+                                      selectedLang,
+                                      (list) =>
+                                        list.map((item) =>
+                                          item.id === src.id
+                                            ? { ...item, trigger_mode: nextMode }
+                                            : item,
+                                        ),
+                                      false,
+                                    )
+                                  }}
+                                  className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-1 text-[11px] text-stone-700 focus:border-stone-400 focus:outline-none"
+                                >
+                                  <option value="always">always</option>
+                                  <option value="fallback">fallback</option>
+                                  <option value="on_demand">on_demand</option>
+                                </select>
+
+                                <div className="inline-flex flex-col">
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0}
+                                    onClick={() => handleMoveSource(idx, idx - 1)}
+                                    title="上移优先级"
+                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 disabled:opacity-25 cursor-pointer"
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={idx === currentLangGroup.sources.length - 1}
+                                    onClick={() => handleMoveSource(idx, idx + 1)}
+                                    title="下移优先级"
+                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 disabled:opacity-25 cursor-pointer"
+                                  >
+                                    <ArrowDown className="h-3 w-3" />
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={src.enabled}
+                                  aria-label={`启用 ${src.label}`}
+                                  onClick={() =>
+                                    updateLangSources(
+                                      selectedLang,
+                                      (list) =>
+                                        list.map((item) =>
+                                          item.id === src.id
+                                            ? { ...item, enabled: !item.enabled }
+                                            : item,
+                                        ),
+                                      false,
+                                    )
+                                  }
+                                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
+                                    src.enabled ? 'bg-stone-900' : 'bg-stone-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition mt-0.5 ${
+                                      src.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        <p className="text-[11px] text-stone-400">
+                          支持拖拽卡片或点击上下箭头调整顺序，重排将同步更新当前语种的默认字段优先级。
+                        </p>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* 3. LLM & TTS Quick Switch */}
+                  <section className="space-y-3 border-t border-stone-100 pt-4">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                      模型路由与 TTS 快捷切换
+                    </h3>
+
+                    <div className="grid grid-cols-1 gap-2.5 text-xs">
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-stone-600">默认 LLM Provider</span>
+                        <select
+                          value={configDraft.llm.default_provider}
+                          onChange={(e) =>
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    llm: { ...prev.llm, default_provider: e.target.value },
+                                  }
+                                : prev,
+                            )
+                          }
+                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                        >
+                          {providerNames.map((pName) => (
+                            <option key={pName} value={pName}>
+                              {pName} ({configDraft.llm.providers[pName]?.model})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-stone-600">L3 词典提取模型</span>
+                        <select
+                          value={
+                            configDraft.llm.task_routing.l3_mdx_extraction ??
+                            configDraft.llm.default_provider
+                          }
+                          onChange={(e) =>
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    llm: {
+                                      ...prev.llm,
+                                      task_routing: {
+                                        ...prev.llm.task_routing,
+                                        l3_mdx_extraction: e.target.value,
+                                      },
+                                    },
+                                  }
+                                : prev,
+                            )
+                          }
+                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                        >
+                          {providerNames.map((pName) => (
+                            <option key={pName} value={pName}>
+                              {pName} ({configDraft.llm.providers[pName]?.model})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-stone-600">AI 造句模型 (G)</span>
+                        <select
+                          value={
+                            configDraft.llm.task_routing.example_generation ??
+                            configDraft.llm.default_provider
+                          }
+                          onChange={(e) =>
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    llm: {
+                                      ...prev.llm,
+                                      task_routing: {
+                                        ...prev.llm.task_routing,
+                                        example_generation: e.target.value,
+                                      },
+                                    },
+                                  }
+                                : prev,
+                            )
+                          }
+                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                        >
+                          {providerNames.map((pName) => (
+                            <option key={pName} value={pName}>
+                              {pName} ({configDraft.llm.providers[pName]?.model})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div className="flex items-center justify-between gap-3 pt-1">
+                        <span className="text-stone-600">启用 TTS 音频兜底</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={configDraft.tts.enabled}
+                          onClick={() =>
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    tts: { ...prev.tts, enabled: !prev.tts.enabled },
+                                  }
+                                : prev,
+                            )
+                          }
+                          className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
+                            configDraft.tts.enabled ? 'bg-stone-900' : 'bg-stone-300'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition mt-0.5 ${
+                              configDraft.tts.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-stone-600">
+                          TTS 音色 (<span className="font-mono uppercase">{selectedLang}</span>)
+                        </span>
+                        <input
+                          type="text"
+                          list={`tts-voices-${selectedLang}`}
+                          value={currentVoice}
+                          onChange={(e) =>
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    tts: {
+                                      ...prev.tts,
+                                      voices: {
+                                        ...prev.tts.voices,
+                                        [selectedLang]: e.target.value,
+                                      },
+                                    },
+                                  }
+                                : prev,
+                            )
+                          }
+                          placeholder="例如 en-GB-SoniaNeural"
+                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-mono text-stone-800 focus:border-stone-400 focus:outline-none"
+                        />
+                        <datalist id={`tts-voices-${selectedLang}`}>
+                          {voiceOptions.map((voice) => (
+                            <option key={voice} value={voice} />
+                          ))}
+                        </datalist>
+                      </label>
+                    </div>
+                  </section>
+                </>
+              ) : null}
+            </div>
+
+            {/* Tab 1 Footer */}
+            <div className="shrink-0 border-t border-stone-200 bg-stone-50/80 px-5 py-3 flex items-center justify-between">
+              <span className="text-[11px] text-stone-400">按 Esc 关闭 · 保留 YAML 注释</span>
+              <button
+                type="button"
+                disabled={savingVisual || !configDraft}
+                onClick={handleSaveVisual}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:bg-stone-300 transition cursor-pointer"
+              >
+                {savingVisual ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                {savingVisual ? '保存中...' : '保存并热重载'}
+              </button>
+            </div>
+          </>
+        ) : (
+          /* Tab 2: Raw YAML Editor */
+          <>
+            <div className="flex-1 min-h-0 flex flex-col px-5 py-4 gap-3">
+              {rawError && (
+                <div className="shrink-0 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 space-y-1.5">
+                  <div className="flex items-start gap-2 font-medium">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div>
+                        {rawError.error_code && (
+                          <span className="font-mono mr-1.5">[{rawError.error_code}]</span>
+                        )}
+                        {rawError.message || 'YAML 校验失败，磁盘文件未修改'}
+                      </div>
+                      {rawError.line !== null && rawError.line !== undefined && (
+                        <div className="text-[11px] font-mono text-red-600">
+                          位置：第 {rawError.line} 行
+                          {rawError.column ? `，第 ${rawError.column} 列` : ''}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {rawError.errors && rawError.errors.length > 0 && (
+                    <ul className="list-disc pl-6 space-y-0.5 text-[11px] font-mono text-red-700 max-h-28 overflow-y-auto">
+                      {rawError.errors.map((e, i) => (
+                        <li key={i}>
+                          <strong>{e.loc}</strong>: {e.msg}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 flex flex-col">
+                <textarea
+                  value={rawYaml}
+                  onChange={(e) => setRawYaml(e.target.value)}
+                  onKeyDown={handleRawKeyDown}
+                  spellCheck={false}
+                  disabled={loadingRaw}
+                  placeholder="加载 config.local.yaml 中..."
+                  className="flex-1 w-full rounded-xl border border-stone-200 bg-stone-950 text-stone-100 p-3.5 font-mono text-xs leading-relaxed resize-none focus:border-stone-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* Tab 2 Footer */}
+            <div className="shrink-0 border-t border-stone-200 bg-stone-50/80 px-5 py-3 flex items-center justify-between">
+              <button
+                type="button"
+                disabled={loadingRaw || savingRaw}
+                onClick={loadRawConfig}
+                className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重新读取
+              </button>
+              <button
+                type="button"
+                disabled={savingRaw || loadingRaw}
+                onClick={handleSaveRaw}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:bg-stone-300 transition cursor-pointer"
+              >
+                {savingRaw ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                {savingRaw ? '校验保存中...' : '校验并保存'}
+              </button>
+            </div>
+          </>
+        )}
+      </aside>
+    </div>
+  )
+}

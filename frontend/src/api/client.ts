@@ -1,5 +1,7 @@
 export type ProposalMode = 'create' | 'reloom'
 export type ProposalStatus = 'PENDING' | 'ENRICHED' | 'APPROVED' | 'SYNCED' | 'SKIPPED' | 'ERROR'
+export type DictTier = 'L1_JSON' | 'L2_CSS' | 'L3_LLM'
+export type TriggerMode = 'always' | 'fallback' | 'on_demand'
 
 export interface PronunciationCandidate {
   system: string
@@ -7,6 +9,8 @@ export interface PronunciationCandidate {
   value: string
   audio_uri: string | null
   source: string
+  source_dict?: string
+  source_label?: string
 }
 
 export interface ExampleCandidate {
@@ -15,6 +19,15 @@ export interface ExampleCandidate {
   translation: string | null
   audio_uri: string | null
   source: string
+  source_dict?: string
+  source_label?: string
+}
+
+export interface OnDemandDictInfo {
+  id: string
+  label: string
+  tier: string
+  triggered: boolean
 }
 
 export interface SelectedFields {
@@ -33,6 +46,8 @@ export interface ParserTrace {
   cache_hit: boolean
   warnings: string[]
   open_raw_html: boolean
+  sources_used?: string[]
+  pending_l3_dicts?: string[]
 }
 
 export interface CardProposal {
@@ -52,9 +67,20 @@ export interface CardProposal {
     definitions: string[]
   }
   raw_html_refs: { dict_id: string; entry_key: string }[]
+  available_on_demand_dicts?: OnDemandDictInfo[]
   parser_trace: ParserTrace
   error_code: string | null
   error_message: string | null
+}
+
+export interface OnDemandEnrichResult {
+  proposal: CardProposal
+  dict_id: string
+  dict_label: string
+  added_pronunciations: PronunciationCandidate[]
+  added_definitions: string[]
+  added_examples: ExampleCandidate[]
+  added_count: number
 }
 
 export interface ProposalCounts {
@@ -117,6 +143,96 @@ export interface SnapshotResult {
   message: string
 }
 
+export interface DictionarySourceConfig {
+  id: string
+  label: string
+  enabled: boolean
+  tier: DictTier
+  trigger_mode: TriggerMode
+  fallback_when: string[]
+  raw_sqlite_path: string
+  parser_version: string
+  selectors: Record<string, string>
+  regex_preserve_audio: string
+}
+
+export interface FieldPriorityConfig {
+  ipa: string[]
+  word_audio: string[]
+  definition: string[]
+  examples: string[]
+}
+
+export interface LanguageDictionariesConfig {
+  sources: DictionarySourceConfig[]
+  field_priority: FieldPriorityConfig
+}
+
+export interface SanitizedLLMProvider {
+  base_url: string
+  api_key: string
+  api_key_is_env?: boolean
+  api_key_configured?: boolean
+  model: string
+  timeout_sec: number
+  max_retries: number
+  supports_json_schema: boolean
+  warmup_on_startup: boolean
+}
+
+export interface SanitizedAppConfig {
+  version: string
+  config_path?: string
+  runtime: {
+    default_lang: string
+    prefetch_window: number
+    background_concurrency: number
+    host: string
+    port: number
+  }
+  llm: {
+    default_provider: string
+    providers: Record<string, SanitizedLLMProvider>
+    task_routing: Record<string, string>
+  }
+  tts: {
+    enabled: boolean
+    default_engine: string
+    voices: Record<string, string>
+    auto_generate_on_select: boolean
+  }
+  dictionaries: Record<string, LanguageDictionariesConfig>
+}
+
+export interface ConfigValidationDetail {
+  error_code?: string
+  message?: string
+  line?: number | null
+  column?: number | null
+  errors?: { loc: string; msg: string; type?: string }[]
+}
+
+export interface HealthProbeItem {
+  id?: string
+  lang?: string
+  name: string
+  tier?: string
+  trigger_mode?: string
+  status: 'ok' | 'warn' | 'error'
+  latency_ms: number
+  detail: string
+}
+
+export interface HealthCheckReport {
+  status: 'ok' | 'degraded' | 'error'
+  checked_at: string
+  total_latency_ms: number
+  anki: HealthProbeItem
+  tts: HealthProbeItem
+  llm_providers: HealthProbeItem[]
+  dictionaries: HealthProbeItem[]
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init)
   const text = await resp.text()
@@ -162,6 +278,12 @@ export const api = {
   },
 
   getProposal: (id: string) => requestJson<CardProposal>(`/api/proposals/${id}`),
+
+  enrichProposalWithDict: (proposalId: string, dictId: string) =>
+    requestJson<OnDemandEnrichResult>(
+      `/api/proposals/${proposalId}/enrich/${encodeURIComponent(dictId)}`,
+      { method: 'POST' },
+    ),
 
   getRawHtml: (id: string) =>
     requestJson<{ proposal_id: string; entries: RawHtmlEntry[] }>(`/api/proposals/${id}/raw-html`),
@@ -238,6 +360,43 @@ export const api = {
 
   exportSnapshot: () =>
     requestJson<SnapshotResult>('/api/snapshot/export', { method: 'POST' }),
+
+  getConfig: () => requestJson<SanitizedAppConfig>('/api/config'),
+
+  updateConfig: (payload: {
+    dictionaries?: Record<string, LanguageDictionariesConfig>
+    llm?: { default_provider?: string; task_routing?: Record<string, string> }
+    tts?: {
+      enabled?: boolean
+      default_engine?: string
+      auto_generate_on_select?: boolean
+      voices?: Record<string, string>
+    }
+  }) =>
+    requestJson<SanitizedAppConfig>('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getRawConfig: async (): Promise<string> => {
+    const resp = await fetch('/api/config/raw')
+    const text = await resp.text()
+    if (!resp.ok) {
+      throw new Error(text.trim().slice(0, 200) || `HTTP ${resp.status}`)
+    }
+    return text
+  },
+
+  updateRawConfig: (content: string) =>
+    requestJson<{ status: string; config: SanitizedAppConfig }>('/api/config/raw', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+    }),
+
+  runHealthCheck: () =>
+    requestJson<HealthCheckReport>('/api/health/check', { method: 'POST' }),
 }
 
 export function mediaStreamUrl(uri: string, fallbackText?: string, lang?: string): string {

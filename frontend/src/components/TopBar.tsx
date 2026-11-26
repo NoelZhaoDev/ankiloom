@@ -1,4 +1,4 @@
-import { Download, Flag, Plus, Send } from 'lucide-react'
+import { Download, Flag, Plus, Send, Settings } from 'lucide-react'
 import type { AnkiStatus, ProposalMode } from '../api/client'
 
 interface TopBarProps {
@@ -12,6 +12,7 @@ interface TopBarProps {
   onPullFlagged: () => void
   onPushAnki: () => void
   onExportSnapshot: () => void
+  onOpenSettings: () => void
 }
 
 export function TopBar({
@@ -25,6 +26,7 @@ export function TopBar({
   onPullFlagged,
   onPushAnki,
   onExportSnapshot,
+  onOpenSettings,
 }: TopBarProps) {
   const isOnline = ankiStatus?.online ?? false
   const statusColor =
@@ -117,6 +119,16 @@ export function TopBar({
         >
           <Download className="h-3.5 w-3.5" />
           {busyAction === 'snapshot' ? '导出中...' : '导出快照'}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="配置与连通性自检"
+          aria-label="打开配置抽屉"
+          className="inline-flex items-center justify-center rounded-md border border-stone-200 bg-white p-1.5 text-stone-600 hover:bg-stone-100 hover:text-stone-900 transition cursor-pointer"
+        >
+          <Settings className="h-3.5 w-3.5" />
         </button>
       </div>
     </header>

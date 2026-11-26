@@ -96,3 +96,36 @@ def test_intake_modal_tab_support_and_client_non_json_guard() -> None:
     client_src = (FRONTEND_DIR / "src" / "api" / "client.ts").read_text(encoding="utf-8")
     assert "try {\n      payload = JSON.parse(text)" in client_src
     assert "服务端返回了非 JSON 响应" in client_src
+
+
+def test_v11_settings_drawer_hotkey_suspension_and_multisource_badges() -> None:
+    """Spec V1.1 §5.5: Settings drawer dual-tab, Esc close, hotkey suspension, source badges & on_demand bar."""
+    app_src = (FRONTEND_DIR / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert "settingsDrawerOpen" in app_src
+    assert "disabled: intakeOpen || settingsDrawerOpen" in app_src
+    assert "if (settingsDrawerOpen)" in app_src
+
+    topbar_src = (FRONTEND_DIR / "src" / "components" / "TopBar.tsx").read_text(encoding="utf-8")
+    assert "onOpenSettings" in topbar_src
+
+    drawer_src = (FRONTEND_DIR / "src" / "components" / "SettingsDrawer.tsx").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "快捷配置与自检",
+        "高级 YAML",
+        "测试所有连接",
+        "保存并热重载",
+        "校验并保存",
+        "draggable",
+        "runHealthCheck",
+        "updateRawConfig",
+    ):
+        assert token in drawer_src
+
+    stage_src = (FRONTEND_DIR / "src" / "components" / "ReviewStage.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "source_label" in stage_src
+    assert "available_on_demand_dicts" in stage_src
+    assert "onEnrichOnDemand" in stage_src

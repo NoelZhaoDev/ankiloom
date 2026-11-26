@@ -5,6 +5,8 @@ import {
   ChevronLeft,
   ChevronRight,
   FastForward,
+  Loader2,
+  Plus,
   Sparkles,
   Volume2,
 } from 'lucide-react'
@@ -22,6 +24,7 @@ interface ReviewStageProps {
   examplePage: number
   playingTarget: string | null
   generatingExamples: boolean
+  enrichingDictId: string | null
   selectingExampleId: string | null
   rawDrawerOpen: boolean
   onDefinitionChange: (val: string) => void
@@ -31,6 +34,7 @@ interface ReviewStageProps {
   onSelectExample: (ex: ExampleCandidate) => void
   onExamplePageChange: (page: number) => void
   onGenerateExamples: () => void
+  onEnrichOnDemand: (dictId: string) => void
   onToggleRawDrawer: () => void
   onApprove: () => void
   onSkip: () => void
@@ -48,6 +52,7 @@ export function ReviewStage({
   examplePage,
   playingTarget,
   generatingExamples,
+  enrichingDictId,
   selectingExampleId,
   rawDrawerOpen,
   onDefinitionChange,
@@ -57,6 +62,7 @@ export function ReviewStage({
   onSelectExample,
   onExamplePageChange,
   onGenerateExamples,
+  onEnrichOnDemand,
   onToggleRawDrawer,
   onApprove,
   onSkip,
@@ -224,13 +230,14 @@ export function ReviewStage({
           {/* IPA / Accent Switcher */}
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {proposal.candidates.pronunciations.length > 0 ? (
-              proposal.candidates.pronunciations.slice(0, 6).map((pron, idx) => {
+              proposal.candidates.pronunciations.slice(0, 8).map((pron, idx) => {
                 const isSelected =
                   pron.value === proposal.selected_fields.ipa &&
                   (pron.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null)
+                const sourceBadge = pron.source_label || pron.source_dict || pron.source
                 return (
                   <button
-                    key={`${pron.source}-${idx}`}
+                    key={`${pron.source_dict || pron.source}-${idx}`}
                     type="button"
                     onClick={() => onSelectPronunciation(pron)}
                     className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
@@ -250,6 +257,17 @@ export function ReviewStage({
                     )}
                     <span className="font-mono">{pron.value || '(发音)'}</span>
                     {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
+                    {sourceBadge && (
+                      <span
+                        className={`rounded px-1 py-0.2 text-[10px] font-medium ${
+                          isSelected
+                            ? 'bg-white/15 text-stone-200'
+                            : 'bg-stone-200/70 text-stone-500'
+                        }`}
+                      >
+                        {sourceBadge}
+                      </span>
+                    )}
                   </button>
                 )
               })
@@ -379,20 +397,59 @@ export function ReviewStage({
                     </div>
 
                     <div className="shrink-0 flex flex-col items-end gap-1">
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          isNativeAudio
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
-                            : 'bg-sky-50 text-sky-700 border border-sky-200/80'
-                        }`}
-                      >
-                        <Volume2
-                          className={`h-3 w-3 ${isPlaying || isBusy ? 'animate-pulse' : ''}`}
-                        />
-                        {isBusy ? '合成中...' : isNativeAudio ? '真人原声' : 'TTS 兜底'}
-                      </span>
-                      <span className="text-[10px] font-mono text-stone-400">{ex.source}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="rounded bg-stone-100 border border-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600"
+                          title={ex.source_dict || ex.source}
+                        >
+                          {ex.source_label || ex.source_dict || ex.source}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            isNativeAudio
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
+                              : 'bg-sky-50 text-sky-700 border border-sky-200/80'
+                          }`}
+                        >
+                          <Volume2
+                            className={`h-3 w-3 ${isPlaying || isBusy ? 'animate-pulse' : ''}`}
+                          />
+                          {isBusy ? '合成中...' : isNativeAudio ? '真人原声' : 'TTS 兜底'}
+                        </span>
+                      </div>
                     </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {/* On-Demand Dictionary Supplement Bar (Spec V1.1 §3.1) */}
+          {proposal.available_on_demand_dicts && proposal.available_on_demand_dicts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-[11px] text-stone-400 mr-0.5">按需补充：</span>
+              {proposal.available_on_demand_dicts.map((dictOpt) => {
+                const isLoadingDict = enrichingDictId === dictOpt.id
+                return (
+                  <button
+                    key={dictOpt.id}
+                    type="button"
+                    disabled={enrichingDictId !== null}
+                    onClick={() => onEnrichOnDemand(dictOpt.id)}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                      dictOpt.triggered
+                        ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70'
+                        : 'border-stone-200 bg-white text-stone-600 hover:border-stone-300 hover:bg-stone-50'
+                    }`}
+                  >
+                    {isLoadingDict ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : dictOpt.triggered ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <Plus className="h-3 w-3" />
+                    )}
+                    {dictOpt.label}
                   </button>
                 )
               })}
