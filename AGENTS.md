@@ -5,7 +5,7 @@
 ## 1. 架构硬红线（不可违背）
 
 * **唯一真理源（SSOT）**：Anki 是卡片数据的唯一真理源。**严禁**编写任何回写用户 Excel 文件的代码，**严禁**引入 OneDrive 文件锁检测或双向 Diff 同步逻辑。
-* **极简界面约束**：前端必须为单一视图（无路由、无列表页、无统计页、无配置表单页），构建为纯静态文件由 FastAPI 托管。
+* **极简界面约束**：前端必须为单一视图（无路由、无列表页、无统计页、无独立配置路由页，配置功能严格限定在右侧滑出抽屉内），构建为纯静态文件由 FastAPI 托管。
 * **轻量运行时**：并发与后台预热仅允许使用 Python 原生 `asyncio`，**严禁**引入 Redis、Celery、PostgreSQL 等外部重型服务。
 * **核心与私有解耦**：所有词典路径、Anki 模板映射与字段名必须通过 YAML 配置驱动，严禁在核心业务逻辑中硬编码具体词典名或单一语种字段。
 * **防覆盖铁律**：Re-loom（旧卡返工）模式推送 `updateNoteFields` 时，必须严格按 `reloom_updatable_fields` 白名单过滤字段，绝对禁止覆盖未授权字段（如用户的 `Notes`）。
@@ -41,7 +41,7 @@
 - 按里程碑粒度执行符合 Conventional Commits 规范的本地提交，前提是当前里程碑对应 `uv run pytest` 全量通过。
 - 仅允许本地分支操作与本地提交，**禁止自动执行 `git push` 或任何破坏性历史重写命令**。
 
-## 6. V1 实战避坑与实现细节守则
+## 6. V1 / V1.1 实战避坑与实现细节守则
 - **MDict 纯 Python 流式读取铁律**：Python 3.13 下传统 `readmdict` / `mdict-utils` 存在 `python-lzo` 编译与 `distutils` 移除风险，必须继续维护内置纯 Python 流式解析器（`mdict_reader.py`）；严禁将 `.mdx`/`.mdd` 整文件 `read_bytes()` 载入内存，必须保持文件句柄分块读取以应对 GB 级真实 `.mdd`。
 - **AnkiConnect 摘旗字段名与测试隔离**：调用 `setSpecificValueOfCard` 清除旗标时，`keys` 必须为复数 `["flags"]`（非 `"flag"`）、须带 `warning_check=True`，并按 `current_flags & ~0x7` 仅清除低 3 位；涉及 FastAPI / 进料去重的自动化测试必须显式注入 Mock/Offline `AnkiConnectClient`，避免命中本机已开启的真实桌面 Anki（`:8765`）。
 - **L2_CSS 文本提取与同形词头配对**：解析词典 HTML 文本必须使用 `get_text("", strip=False)` 再替换 `\xa0` 并折叠空白，禁止使用 `get_text(" ")` 以免把行内音标标签（如 `ˈæp<i>ə</i>l`）拆碎；多同形词头词典应使用可选 `entry_head` 选择器分块配对音标与英/美音频，Raw SQLite 查词需保持 `ORDER BY (key = ?) DESC, id ASC` 使大小写精确匹配优先。
@@ -51,3 +51,9 @@
 - **纯文本进料 Tab 键拦截与软空格容错**：HTML `<textarea>` 默认按 `Tab` 会转移焦点，前端进料框必须显式拦截 `Tab` 键在光标处插入 `\t` 并支持从 HTML 表格粘贴还原 `\t`；后端 `parse_quick_paste` 须兼容 `\t` 与 2 个及以上连续空格/NBSP/全角空格分隔，但严禁按单空格切分以免拆坏英文多词短语（如 `break down`）。
 - **默认 3 列 `context_hint` 到 `Notes` 的模板映射**：`importer.py` 将 `context_hint` 作为核心列存入 `CardProposal.context_hint` 而非 `raw_row`，因此默认 Anki 映射模板必须使用 `{{ raw_row.notes or proposal.context_hint or '' }}`（仅写 `raw_row.notes` 会导致默认 3 列 Excel 推送时 `Notes` 恒为空），且 `Notes` 仍须严格排除在 `reloom_updatable_fields` 之外。
 - **SSOT 进料去重与离线历史缓存边界**：`AnkiSyncService.find_existing_headwords` 禁止静默吞掉 `AnkiOfflineError` 返回空集（否则上层无法区分“在线未命中”与“Anki 离线”）；Anki 在线时去重必须严格以「本地活跃队列（`PENDING`/`ENRICHED`/`APPROVED`）∪ Anki 实时 `findNotes`」为准，确保在 Anki 删除卡片后可立即重导，同时**不得清空**本地 `synced_headwords` 历史表；Anki 离线时默认返回 `503 E-ANKI-OFF` 提醒用户开启 Anki，仅在用户明知风险显式确认（`allow_offline_fallback=true`）后，才启用完整本地历史（含 `synced_headwords` 与 `SYNCED`）强行拦重。
+- **Raw ADTS `.aac` 魔数区分与跨端音频兼容**：`media/resolver.py` 的 `detect_audio_format` 严禁仅凭 `data[0] == 0xFF and (data[1] & 0xE0) == 0xE0` 判定 MP3，否则会把原始 ADTS AAC 帧头（`0xFFF0`/`0xFFF1`/`0xFFF8`/`0xFFF9`，MPEG layer 位为 `00`）误判为 `("mp3", "audio/mpeg")` 引发浏览器与 AnkiMobile 播放异常；必须优先用 `(data[1] & 0xF6) == 0xF0` 识别为 `("aac", "audio/aac")`，MP3 帧同步须额外校验 `(data[1] & 0x06) != 0x00`；处理 `.aac` 时有 `ffmpeg` 走缓存转码 `.mp3`，无 `ffmpeg` 或转码失败则按原生 `audio/aac` 安全透传（不丢失原生词典音频，区别于 `.spx` 强制 `E-MDD-MISS` 降级 TTS）。
+- **一对多 `@@@LINK=`、直接词条重叠与多卷 `.mdd` 建库**：日语等词典存在大量同音/同形词一对多 `@@@LINK=` 以及同一词头同时命中 `entries` 与 `links` 的情况；`RawDictStore` 严禁对初始 `links` 查询使用 `LIMIT 1`，必须按 `ORDER BY (source_key = ?) DESC, rowid ASC` 展开全部跳转目标并与直接词条按 `entries.id` 去重合并（直接词条置前），同时用 `max_link_targets`（默认 20）限制单假名等超宽扇出；多目标合并时 `resolved_key` 应保留原查询词头以保证原文抽屉可取回完整同音词条。另，多卷 `.mdd` 常将插图与音频分卷存放，建库前应先检视各卷内容，必要时用 `ankiloom index --mdd` 仅挂载音频卷避免无用图片撑大 SQLite。
+- **Pydantic v2 `RootModel` 默认构造的 `PydanticUndefined` 陷阱与 V1 扁平格式拦截**：V1.1 废弃旧版扁平 `dictionaries.sources` / `priority_by_lang` 后，`DictionariesConfig` 使用 `RootModel[dict[str, LanguageDictionariesConfig]]`；当其通过 `Field(default_factory=DictionariesConfig)` 无参构造时，Pydantic v2 会向 `@model_validator(mode="before")` 传入 `pydantic_core.PydanticUndefined`，校验器必须显式判断 `data is None or data is PydanticUndefined` 返回 `{}`，否则所有默认 `AppConfig()` 初始化均会抛出校验异常；同时须在校验器中显式拒绝 `sources` / `priority_by_lang` 键，防止旧格式静默混入。
+- **配置保注释原子写盘、写目标隔离与热重载不杀缓存**：`resolve_config_paths` 在缺省回退读取 `config.template.yaml` 时，写目标必须锁定为 `config.local.yaml`，**严禁**覆盖受 Git 追踪的模板文件；Tab 1 结构化更新（`PUT /api/config`）必须经 `ruamel.yaml` round-trip 模式原地合并节点保留注释，且绝不覆写 `llm.providers.*.api_key`（防止前端脱敏掩码回写破坏真实密钥或 `${ENV_VAR}` 占位符）；所有配置写盘必须在语法解析与 Pydantic 校验全通过后，采用同目录临时文件 `fsync` + `os.replace` 原子替换；内存热重载（`AppContainer.reload_config`）须同步刷新全部持有 `config` 引用的子服务，并**严禁清空 `dict_cache.db`** 单词典缓存。
+- **多源慢路径 L3 精确投递、`on_demand` 防覆盖与 `field_priority` 保护**：多源调度严禁以 `tier_used != "L3_LLM"` 粗粒度触发后台慢路径（否则未满足 `fallback_when` 的 L3 词典会被调度器误跑）；必须由聚合器在 `parser_trace.pending_l3_dicts` 精确记录命中词条且未缓存的待跑 L3 ID 供 `PrefetchScheduler` 消费。`POST /api/proposals/{id}/enrich/{dict_id}` 增量合并严禁触碰 `proposal.selected_fields`，前端合并回调亦不得覆盖编辑中的 `definitionDraft`；抽屉 Tab 1 仅在用户主动拖拽或点击上下箭重排某语种词典时才同步更新该语种 `field_priority`，避免无关修改冲掉 YAML 中定制的字段级精细排序。
+- **侧滑配置抽屉热键挂起与 `Esc` 优先响应**：配置抽屉打开期间必须将 `disabled: intakeOpen || settingsDrawerOpen` 传入 `useHotkeys` 彻底挂起所有审核区快捷键（含全局 `Cmd/Ctrl+Enter`），而 `useHotkeys` 须在检查 `disabled` 之前处理 `Escape` 以保证随时按 `Esc` 收起抽屉；Tab 2 原始 YAML 编辑框须拦截 `Tab` 键插入 2 空格，避免焦外跳走。
