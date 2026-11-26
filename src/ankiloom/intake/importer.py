@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import csv
+import io
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from openpyxl import load_workbook
+
+from ankiloom.db.workbench_repo import WorkbenchRepo
+from ankiloom.models import (
+    CardProposal,
+    ErrorCode,
+    IntakeItem,
+    IntakeSummary,
+    ProposalMode,
+    ProposalStatus,
+    SelectedFields,
+    normalize_headword,
+)
+
+CORE_COLUMNS = {"headword", "lang", "context_hint"}
+
+AnkiDedupChecker = Callable[[str, list[str]], Awaitable[set[str]]]
+
+
+def _clean_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    return str(val).strip()
+
+
+def _build_intake_items_from_rows(
+    headers: list[str], rows: list[list[Any]]
+) -> list[IntakeItem]:
+    normalized_headers: list[tuple[int, str, str]] = []
+    for idx, raw_header in enumerate(headers):
+        trimmed = _clean_cell(raw_header)
+        if not trimmed:
+            continue
+        normalized_headers.append((idx, trimmed, trimmed.lower()))
+
+    header_lower_map = {lower: idx for idx, _, lower in normalized_headers}
+    if "headword" not in header_lower_map:
+        raise ValueError("Input file must contain a 'headword' column")
+
+    items: list[IntakeItem] = []
+    for row in rows:
+        hw_idx = header_lower_map["headword"]
+        headword = _clean_cell(row[hw_idx]) if hw_idx < len(row) else ""
+
+        lang_idx = header_lower_map.get("lang")
+        lang = _clean_cell(row[lang_idx]) if (lang_idx is not None and lang_idx < len(row)) else ""
+
+        hint_idx = header_lower_map.get("context_hint")
+        context_hint = (
+            _clean_cell(row[hint_idx]) if (hint_idx is not None and hint_idx < len(row)) else ""
+        )
+
+        raw_row: dict[str, Any] = {}
+        for idx, orig_name, lower_name in normalized_headers:
+            if lower_name in CORE_COLUMNS:
+                continue
+            cell_val = row[idx] if idx < len(row) else None
+            if cell_val is not None:
+                raw_row[orig_name] = (
+                    cell_val.strip() if isinstance(cell_val, str) else cell_val
+                )
+            else:
+                raw_row[orig_name] = ""
+
+        items.append(
+            IntakeItem(
+                headword=headword,
+                lang=lang.lower() or None,
+                context_hint=context_hint or None,
+                raw_row=raw_row,
+            )
+        )
+    return items
+
+
+def parse_xlsx_bytes(data: bytes, *, sheet_name: str | None = None) -> list[IntakeItem]:
+    """Parse an .xlsx file strictly from an in-memory buffer (read-only, zero write handles)."""
+    bio = io.BytesIO(data)
+    wb = load_workbook(filename=bio, read_only=True, data_only=True)
+    try:
+        if sheet_name and sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+        else:
+            ws = wb.active
+        if ws is None:
+            return []
+
+        row_iter = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(row_iter)
+        except StopIteration:
+            return []
+
+        headers = [_clean_cell(h) for h in header_row]
+        rows = [list(r) for r in row_iter]
+        return _build_intake_items_from_rows(headers, rows)
+    finally:
+        wb.close()
+
+
+def parse_csv_bytes(data: bytes) -> list[IntakeItem]:
+    """Parse a UTF-8/UTF-8-BOM CSV strictly from memory."""
+    text = data.decode("utf-8-sig")
+    reader = csv.reader(io.StringIO(text))
+    try:
+        headers = next(reader)
+    except StopIteration:
+        return []
+    rows = [list(r) for r in reader]
+    return _build_intake_items_from_rows(headers, rows)
+
+
+def parse_quick_paste(text: str, *, default_lang: str = "en") -> list[IntakeItem]:
+    """Parse multiline quick paste (`headword` or `headword<TAB>context_hint`)."""
+    items: list[IntakeItem] = []
+    norm_lang = default_lang.strip().lower() or "en"
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        if "\t" in raw_line:
+            headword_part, hint_part = raw_line.split("\t", 1)
+            headword = headword_part.strip()
+            context_hint = hint_part.strip() or None
+        else:
+            headword = raw_line.strip()
+            context_hint = None
+        items.append(
+            IntakeItem(
+                headword=headword,
+                lang=norm_lang,
+                context_hint=context_hint,
+                raw_row={},
+            )
+        )
+    return items
+
+
+class IntakeService:
+    """Read-only intake pipeline with dual-layer deduplication (local DB + optional Anki hook)."""
+
+    def __init__(
+        self,
+        repo: WorkbenchRepo,
+        *,
+        default_lang: str = "en",
+        anki_dedup_checker: AnkiDedupChecker | None = None,
+    ) -> None:
+        self.repo = repo
+        self.default_lang = default_lang.strip().lower() or "en"
+        self.anki_dedup_checker = anki_dedup_checker
+
+    async def import_file(
+        self,
+        file_path: str | Path,
+        *,
+        sheet_name: str | None = None,
+        default_lang: str | None = None,
+    ) -> IntakeSummary:
+        """Read-only file intake: reads raw bytes into memory without ever modifying source file."""
+        path = Path(file_path)
+        raw_bytes = path.read_bytes()
+        return await self.import_file_bytes(
+            raw_bytes,
+            filename=path.name,
+            sheet_name=sheet_name,
+            default_lang=default_lang,
+        )
+
+    async def import_file_bytes(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        sheet_name: str | None = None,
+        default_lang: str | None = None,
+    ) -> IntakeSummary:
+        suffix = Path(filename).suffix.lower()
+        if suffix in {".xlsx", ".xlsm"}:
+            items = parse_xlsx_bytes(data, sheet_name=sheet_name)
+        elif suffix == ".csv":
+            items = parse_csv_bytes(data)
+        else:
+            raise ValueError(f"Unsupported intake file format: {suffix} (expected .xlsx or .csv)")
+        return await self.import_items(items, default_lang=default_lang)
+
+    async def import_paste(
+        self, text: str, *, default_lang: str | None = None
+    ) -> IntakeSummary:
+        lang = (default_lang or self.default_lang).strip().lower() or "en"
+        items = parse_quick_paste(text, default_lang=lang)
+        return await self.import_items(items, default_lang=lang)
+
+    async def import_items(
+        self, items: list[IntakeItem], *, default_lang: str | None = None
+    ) -> IntakeSummary:
+        fallback_lang = (default_lang or self.default_lang).strip().lower() or "en"
+        summary = IntakeSummary()
+
+        # Group non-empty items by language for batched dedup
+        valid_items: list[tuple[str, IntakeItem, str]] = []
+        by_lang_headwords: dict[str, list[str]] = {}
+        for item in items:
+            hw = item.headword.strip()
+            if not hw:
+                summary.skipped_empty_count += 1
+                continue
+            lang = (item.lang or fallback_lang).strip().lower() or fallback_lang
+            hw_norm = normalize_headword(hw)
+            valid_items.append((lang, item, hw_norm))
+            by_lang_headwords.setdefault(lang, []).append(hw)
+
+        if not valid_items:
+            summary.message = "未检测到有效词条"
+            return summary
+
+        known_by_lang: dict[str, set[str]] = {}
+        for lang, hw_list in by_lang_headwords.items():
+            known = await self.repo.get_known_headwords(lang)
+            if self.anki_dedup_checker is not None:
+                remote_known = await self.anki_dedup_checker(lang, hw_list)
+                known |= {normalize_headword(w) for w in remote_known}
+            known_by_lang[lang] = known
+
+        to_create: list[CardProposal] = []
+        seen_in_batch: set[tuple[str, str]] = set()
+
+        for lang, item, hw_norm in valid_items:
+            hw_clean = item.headword.strip()
+            if hw_norm in known_by_lang[lang] or (lang, hw_norm) in seen_in_batch:
+                summary.skipped_duplicate_count += 1
+                summary.skipped_duplicates.append(hw_clean)
+                continue
+
+            seen_in_batch.add((lang, hw_norm))
+            proposal = CardProposal(
+                mode=ProposalMode.CREATE,
+                lang=lang,
+                context_hint=item.context_hint,
+                status=ProposalStatus.PENDING,
+                raw_row=dict(item.raw_row),
+                selected_fields=SelectedFields(headword=hw_clean),
+            )
+            to_create.append(proposal)
+
+        if to_create:
+            await self.repo.bulk_create_proposals(to_create)
+            summary.imported_count = len(to_create)
+            summary.proposal_ids = [p.proposal_id for p in to_create]
+
+        if summary.skipped_duplicate_count > 0:
+            summary.error_code = ErrorCode.E_INTAKE_DUP
+            summary.message = (
+                f"导入 {summary.imported_count} 词，自动跳过 {summary.skipped_duplicate_count} 个重复词"
+            )
+        else:
+            summary.message = f"成功导入 {summary.imported_count} 词"
+
+        return summary

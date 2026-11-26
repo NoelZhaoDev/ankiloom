@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from ankiloom!")
+from ankiloom.cli import main
+
+__all__ = ["main"]

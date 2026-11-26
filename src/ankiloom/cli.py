@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from ankiloom.dict_engine.raw_index import RawDictStore, build_raw_sqlite
+
+app = typer.Typer(
+    name="ankiloom",
+    help="AnkiLoom local card-making workbench CLI",
+    no_args_is_help=True,
+)
+
+
+@app.command("index")
+def index_dict(
+    mdx_path: Annotated[Path, typer.Argument(help="Path to source .mdx dictionary file")],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Output SQLite Raw index path")],
+    mdd: Annotated[
+        list[Path] | None,
+        typer.Option("--mdd", help="Optional explicit .mdd files (auto-discovered if omitted)"),
+    ] = None,
+) -> None:
+    """Build a lossless Raw Layer SQLite index from .mdx / .mdd files."""
+    stats = build_raw_sqlite(mdx_path, out, mdd_paths=mdd)
+    typer.echo(
+        f"Indexed '{stats.dict_title}' -> {stats.sqlite_path} "
+        f"(entries={stats.entry_count}, links={stats.link_count}, media={stats.media_count})"
+    )
+
+
+@app.command("dump-raw")
+def dump_raw(
+    sqlite_path: Annotated[Path, typer.Argument(help="Path to Raw Layer SQLite index")],
+    headword: Annotated[str, typer.Argument(help="Headword to export clean raw HTML for")],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Optional output HTML file path (prints to stdout if omitted)"),
+    ] = None,
+) -> None:
+    """Export unpolluted raw HTML directly from Raw Layer SQLite for L2_CSS selector authoring."""
+    store = RawDictStore(sqlite_path, dict_id=sqlite_path.stem)
+    result = store.lookup_sync(headword)
+    if result.html is None:
+        typer.secho(
+            f"Headword '{headword}' not found (error={result.error_code}, suggestions={result.suggestions})",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(result.html, encoding="utf-8")
+        typer.echo(f"Exported raw HTML for '{result.resolved_key}' -> {out}")
+    else:
+        typer.echo(result.html)
+
+
+def main() -> None:
+    app()
