@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   BookOpen,
@@ -5,107 +6,191 @@ import {
   ChevronLeft,
   ChevronRight,
   FastForward,
+  Layers,
   Loader2,
+  Pencil,
   Plus,
+  RotateCcw,
+  Send,
+  Shuffle,
   Sparkles,
   Volume2,
+  X,
 } from 'lucide-react'
 import type {
   CardProposal,
   ExampleCandidate,
   PronunciationCandidate,
 } from '../api/client'
+import type { ExampleSortMode } from '../utils/exampleSort'
+import { getSourceColorStyle } from '../utils/sourceColors'
+import { buildClientTtsUri, getVoiceOptionsForLang } from '../utils/ttsPreview'
+
+export type OnDemandModule = 'pronunciations' | 'definitions' | 'examples'
+
+export interface OnDemandDictModuleState {
+  pronunciations: boolean
+  definitions: boolean
+  examples: boolean
+}
 
 interface ReviewStageProps {
   proposal: CardProposal | null
   loading: boolean
+  batchTotal: number
+  approvedCount: number
   definitionDraft: string
   definitionError: boolean
   examplePage: number
+  exampleSortMode: ExampleSortMode
+  displayedPronunciations: PronunciationCandidate[]
+  displayedExamples: ExampleCandidate[]
+  orderedSourceIds: string[]
+  onDemandModuleState: Record<string, OnDemandDictModuleState>
   playingTarget: string | null
   generatingExamples: boolean
   enrichingDictId: string | null
   selectingExampleId: string | null
-  rawDrawerOpen: boolean
+  rightPaneOpen: boolean
+  ttsEngine: string
+  ttsDefaultVoice: string
   onDefinitionChange: (val: string) => void
   onDefinitionBlur: () => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
   onPlayWordAudio: () => void
   onSelectExample: (ex: ExampleCandidate) => void
+  onReplayPrimary: () => void
   onExamplePageChange: (page: number) => void
+  onExampleSortModeChange: (mode: ExampleSortMode) => void
   onGenerateExamples: () => void
-  onEnrichOnDemand: (dictId: string) => void
-  onToggleRawDrawer: () => void
+  onEnrichOnDemand: (dictId: string, scope?: OnDemandModule | 'all') => void
+  onPreviewCustomTts: (text: string, voice: string) => void
+  onApplyCustomExample: (payload: {
+    text: string
+    translation: string
+    voice: string
+    audioUri: string
+  }) => Promise<void>
+  onToggleRightPane: () => void
   onApprove: () => void
   onSkip: () => void
   onOpenIntake: () => void
+  onPushAnki: () => void
   onResolveConflict: (action: 'recreate' | 'skip' | 'update_whitelist') => void
 }
 
 const PAGE_SIZE = 5
 
+const MODULE_LABELS: { key: OnDemandModule; short: string; full: string }[] = [
+  { key: 'pronunciations', short: '音', full: '发音/音标' },
+  { key: 'definitions', short: '释', full: '释义' },
+  { key: 'examples', short: '例', full: '例句' },
+]
+
 export function ReviewStage({
   proposal,
   loading,
+  batchTotal,
+  approvedCount,
   definitionDraft,
   definitionError,
   examplePage,
+  exampleSortMode,
+  displayedPronunciations,
+  displayedExamples,
+  orderedSourceIds,
+  onDemandModuleState,
   playingTarget,
   generatingExamples,
   enrichingDictId,
   selectingExampleId,
-  rawDrawerOpen,
+  rightPaneOpen,
+  ttsEngine,
+  ttsDefaultVoice,
   onDefinitionChange,
   onDefinitionBlur,
   onSelectPronunciation,
   onPlayWordAudio,
   onSelectExample,
+  onReplayPrimary,
   onExamplePageChange,
+  onExampleSortModeChange,
   onGenerateExamples,
   onEnrichOnDemand,
-  onToggleRawDrawer,
+  onPreviewCustomTts,
+  onApplyCustomExample,
+  onToggleRightPane,
   onApprove,
   onSkip,
   onOpenIntake,
+  onPushAnki,
   onResolveConflict,
 }: ReviewStageProps) {
+  const [editingExampleKey, setEditingExampleKey] = useState<string | null>(null)
+  const [editSentence, setEditSentence] = useState('')
+  const [editTranslation, setEditTranslation] = useState('')
+  const [editVoice, setEditVoice] = useState('')
+  const [applyingCustom, setApplyingCustom] = useState(false)
+
+  useEffect(() => {
+    setEditingExampleKey(null)
+    setEditSentence('')
+    setEditTranslation('')
+  }, [proposal?.proposal_id])
+
   if (loading && !proposal) {
     return (
-      <main className="flex-1 flex items-center justify-center p-8">
-        <div className="text-sm text-stone-400">正在加载待审词条...</div>
+      <main className="flex-1 min-w-0 min-h-0 flex items-center justify-center p-8">
+        <div className="text-sm text-stone-400 dark:text-stone-500">正在加载待审词条...</div>
       </main>
     )
   }
 
   if (!proposal) {
     return (
-      <main className="flex-1 flex items-center justify-center p-8">
+      <main className="flex-1 min-w-0 min-h-0 overflow-y-auto flex items-center justify-center p-6 sm:p-8">
         <div className="max-w-md text-center space-y-4">
-          <div className="mx-auto h-12 w-12 rounded-2xl bg-stone-200/70 flex items-center justify-center text-stone-500">
+          <div className="mx-auto h-12 w-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/70 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
             <Check className="h-6 w-6" />
           </div>
-          <div className="space-y-1">
-            <h1 className="text-lg font-semibold text-stone-800">待审队列已清空</h1>
-            <p className="text-xs text-stone-500 leading-relaxed">
-              点击右上角「导入/粘贴」投入一批新词，或点击「拉取返工旗标」从 Anki 拉回待优化旧卡。
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-semibold text-stone-800 dark:text-stone-100">
+              {batchTotal > 0 ? '本批待审词条已全部处理完毕' : '待审队列已清空'}
+            </h1>
+            <p className="text-xs text-stone-500 dark:text-stone-400 leading-relaxed">
+              {batchTotal > 0
+                ? '可随时点击左侧队列轨道中的任意词条或按 ↑/↓ 方向键秒回微调，确认无误后推送至 Anki。'
+                : '点击右上角「导入/粘贴」投入一批新词，或点击「拉取返工旗标」从 Anki 拉回待优化旧卡。'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenIntake}
-            className="inline-flex items-center gap-2 rounded-lg bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800 transition cursor-pointer"
-          >
-            导入新词开始审核
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {approvedCount > 0 && (
+              <button
+                type="button"
+                onClick={onPushAnki}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-4 py-2 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white transition cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                推送 {approvedCount} 张至 Anki
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenIntake}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-4 py-2 text-xs font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700 transition cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              导入新词开始审核
+            </button>
+          </div>
         </div>
       </main>
     )
   }
 
-  const allExamples = proposal.candidates.examples
-  const totalPages = Math.max(1, Math.ceil(allExamples.length / PAGE_SIZE))
+  const totalPages = Math.max(1, Math.ceil(displayedExamples.length / PAGE_SIZE))
   const safePage = Math.min(examplePage, totalPages - 1)
-  const visibleExamples = allExamples.slice(
+  const visibleExamples = displayedExamples.slice(
     safePage * PAGE_SIZE,
     safePage * PAGE_SIZE + PAGE_SIZE,
   )
@@ -114,14 +199,115 @@ export function ReviewStage({
     ([, v]) => v !== null && v !== undefined && String(v).trim() !== '',
   )
 
+  const onDemandDicts = proposal.available_on_demand_dicts ?? []
+  const voiceOptions = getVoiceOptionsForLang(proposal.lang, ttsDefaultVoice)
+
+  const selectedMatchesAnyCandidate = displayedExamples.some(
+    (e) => e.text === proposal.selected_fields.example_text,
+  )
+  const hasCustomAppliedExample =
+    Boolean(proposal.selected_fields.example_text.trim()) && !selectedMatchesAnyCandidate
+
+  const openEditorFor = (key: string, initialText: string, initialTranslation: string) => {
+    if (editingExampleKey === key) {
+      setEditingExampleKey(null)
+      return
+    }
+    setEditingExampleKey(key)
+    setEditSentence(initialText)
+    setEditTranslation(initialTranslation)
+    setEditVoice(voiceOptions[0] || ttsDefaultVoice || 'en-GB-SoniaNeural')
+  }
+
+  const handleApplyEdit = async () => {
+    const trimmed = editSentence.trim()
+    if (!trimmed || applyingCustom) return
+    setApplyingCustom(true)
+    try {
+      const voice = editVoice || voiceOptions[0] || ttsDefaultVoice || 'en-GB-SoniaNeural'
+      const audioUri = buildClientTtsUri(ttsEngine, voice, trimmed)
+      await onApplyCustomExample({
+        text: trimmed,
+        translation: editTranslation.trim(),
+        voice,
+        audioUri,
+      })
+      setEditingExampleKey(null)
+    } finally {
+      setApplyingCustom(false)
+    }
+  }
+
+  const renderModuleQuickToggles = (scope: OnDemandModule) => {
+    if (onDemandDicts.length === 0) return null
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {onDemandDicts.map((dictOpt) => {
+          const modState = onDemandModuleState[dictOpt.id]
+          const isActive = modState ? modState[scope] : dictOpt.triggered
+          const isBusy = enrichingDictId === dictOpt.id
+          const colorStyle = getSourceColorStyle(dictOpt.id, orderedSourceIds)
+
+          return (
+            <button
+              key={`${scope}-${dictOpt.id}`}
+              type="button"
+              disabled={enrichingDictId !== null}
+              onClick={() => onEnrichOnDemand(dictOpt.id, scope)}
+              title={
+                isActive
+                  ? `再次点击取消「${dictOpt.label}」的该模块补充并回退`
+                  : `从「${dictOpt.label}」单独补充该模块`
+              }
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                isActive
+                  ? `${colorStyle.badge} ring-1 ring-current/25`
+                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-500 dark:text-stone-400 hover:border-stone-300 dark:hover:border-stone-600 hover:text-stone-800 dark:hover:text-stone-200'
+              }`}
+            >
+              {isBusy ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              ) : isActive ? (
+                <RotateCcw className="h-2.5 w-2.5" />
+              ) : (
+                <Plus className="h-2.5 w-2.5" />
+              )}
+              <span>{dictOpt.label}</span>
+            </button>
+          )
+        })}
+      </div>
+    )
+  }
+
   return (
-    <main className="flex-1 overflow-y-auto px-6 py-5">
-      <div className="mx-auto max-w-3xl space-y-5">
+    <main className="flex-1 min-w-0 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4">
+      <div className="mx-auto max-w-4xl space-y-4">
+        {/* Revisiting APPROVED / SKIPPED status indicator */}
+        {(proposal.status === 'APPROVED' || proposal.status === 'SKIPPED') && (
+          <div
+            className={`rounded-lg border px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+              proposal.status === 'APPROVED'
+                ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/80 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200'
+                : 'border-stone-300 dark:border-stone-700 bg-stone-100/80 dark:bg-stone-800/70 text-stone-700 dark:text-stone-200'
+            }`}
+          >
+            <span className="font-medium">
+              {proposal.status === 'APPROVED'
+                ? '正在回看已通过词条（可微调后按 Enter 保存更新，或按 S 改为跳过）'
+                : '正在回看已跳过词条（按 Enter 可重新确认放行）'}
+            </span>
+            <span className="text-[11px] font-mono opacity-80">
+              {proposal.status}
+            </span>
+          </div>
+        )}
+
         {/* Error / Conflict Banner (E-ANKI-404 / E-ANKI-DUP) */}
         {(proposal.error_code === 'E-ANKI-404' || proposal.error_code === 'E-ANKI-DUP') && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs text-red-800">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+          <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-red-800 dark:text-red-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
               <span>
                 <strong className="font-mono mr-1.5">{proposal.error_code}</strong>
                 {proposal.error_message || 'Anki 同步存在冲突，请选择处理方式'}
@@ -148,7 +334,7 @@ export function ReviewStage({
               <button
                 type="button"
                 onClick={() => onResolveConflict('skip')}
-                className="rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 cursor-pointer"
+                className="rounded border border-red-200 dark:border-red-800 bg-white dark:bg-stone-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950 cursor-pointer"
               >
                 跳过
               </button>
@@ -156,27 +342,27 @@ export function ReviewStage({
           </div>
         )}
 
-        {/* Parser Warnings (e.g. E-LLM-FMT / E-LLM-URI) */}
+        {/* Parser Warnings */}
         {proposal.parser_trace.warnings.length > 0 && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-800 flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+          <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/80 dark:bg-amber-950/40 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span className="truncate">{proposal.parser_trace.warnings[0]}</span>
           </div>
         )}
 
         {/* Headword + Pronunciation + Word Audio */}
-        <section className="rounded-xl border border-stone-200 bg-white p-5 shadow-2xs space-y-3.5">
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 sm:p-5 shadow-2xs space-y-3.5">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-baseline gap-2.5">
-                <h1 className="text-3xl font-bold tracking-tight text-stone-900">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-stone-900 dark:text-stone-50 break-words">
                   {proposal.selected_fields.headword}
                 </h1>
-                <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[11px] font-mono uppercase text-stone-500">
+                <span className="rounded bg-stone-100 dark:bg-stone-800 px-1.5 py-0.5 text-[11px] font-mono uppercase text-stone-500 dark:text-stone-400">
                   {proposal.lang}
                 </span>
                 {proposal.context_hint && (
-                  <span className="rounded-full bg-amber-50 border border-amber-200/80 px-2.5 py-0.5 text-xs text-amber-800">
+                  <span className="rounded-full bg-amber-50 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-800/80 px-2.5 py-0.5 text-xs text-amber-800 dark:text-amber-200">
                     语境：{proposal.context_hint}
                   </span>
                 )}
@@ -187,23 +373,24 @@ export function ReviewStage({
                   {rawRowEntries.map(([k, v]) => (
                     <span
                       key={k}
-                      className="rounded bg-stone-50 border border-stone-200/80 px-2 py-0.5 text-[11px] text-stone-500"
+                      className="rounded bg-stone-50 dark:bg-stone-800/80 border border-stone-200/80 dark:border-stone-700 px-2 py-0.5 text-[11px] text-stone-500 dark:text-stone-300"
                     >
-                      <span className="font-mono text-stone-400">{k}:</span> {String(v)}
+                      <span className="font-mono text-stone-400 dark:text-stone-500">{k}:</span>{' '}
+                      {String(v)}
                     </span>
                   ))}
                 </div>
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={onPlayWordAudio}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   playingTarget === 'word'
-                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                    : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                    ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200'
+                    : 'border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700'
                 }`}
               >
                 <Volume2 className="h-3.5 w-3.5" />
@@ -213,151 +400,399 @@ export function ReviewStage({
 
               <button
                 type="button"
-                onClick={onToggleRawDrawer}
+                onClick={onToggleRightPane}
+                title="展开或收起右侧参考与预览栏 (R)"
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
-                  rawDrawerOpen
-                    ? 'border-stone-400 bg-stone-100 text-stone-900'
-                    : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                  rightPaneOpen
+                    ? 'border-stone-400 dark:border-stone-600 bg-stone-100 dark:bg-stone-800 text-stone-900 dark:text-stone-100'
+                    : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800'
                 }`}
               >
                 <BookOpen className="h-3.5 w-3.5" />
-                原词典
+                <span className="hidden sm:inline">原词典</span>
                 <span className="kbd-cap">R</span>
               </button>
             </div>
           </div>
 
-          {/* IPA / Accent Switcher */}
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            {proposal.candidates.pronunciations.length > 0 ? (
-              proposal.candidates.pronunciations.slice(0, 8).map((pron, idx) => {
-                const isSelected =
-                  pron.value === proposal.selected_fields.ipa &&
-                  (pron.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null)
-                const sourceBadge = pron.source_label || pron.source_dict || pron.source
-                return (
-                  <button
-                    key={`${pron.source_dict || pron.source}-${idx}`}
-                    type="button"
-                    onClick={() => onSelectPronunciation(pron)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
-                      isSelected
-                        ? 'border-stone-900 bg-stone-900 text-white'
-                        : 'border-stone-200 bg-stone-50 text-stone-700 hover:border-stone-300'
-                    }`}
-                  >
-                    {pron.variant && (
-                      <span
-                        className={`text-[10px] font-mono uppercase ${
-                          isSelected ? 'text-stone-300' : 'text-stone-400'
-                        }`}
-                      >
-                        {pron.variant}
-                      </span>
-                    )}
-                    <span className="font-mono">{pron.value || '(发音)'}</span>
-                    {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
-                    {sourceBadge && (
-                      <span
-                        className={`rounded px-1 py-0.2 text-[10px] font-medium ${
-                          isSelected
-                            ? 'bg-white/15 text-stone-200'
-                            : 'bg-stone-200/70 text-stone-500'
-                        }`}
-                      >
-                        {sourceBadge}
-                      </span>
-                    )}
-                  </button>
-                )
-              })
-            ) : (
-              <span className="text-xs font-mono text-stone-400">
-                {proposal.selected_fields.ipa || '暂无音标候选'}
-              </span>
+          {/* Pronunciations Header + Color-Coded IPA / Accent Switcher */}
+          <div className="space-y-2 pt-0.5">
+            {onDemandDicts.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-stone-400 dark:text-stone-500">
+                  音标与发音候选
+                </span>
+                {renderModuleQuickToggles('pronunciations')}
+              </div>
             )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {displayedPronunciations.length > 0 ? (
+                displayedPronunciations.slice(0, 12).map((pron, idx) => {
+                  const isSelected =
+                    pron.value === proposal.selected_fields.ipa &&
+                    (pron.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null)
+                  const sourceId = pron.source_dict || pron.source
+                  const sourceBadge = pron.source_label || sourceId
+                  const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
+
+                  return (
+                    <button
+                      key={`${sourceId}-${idx}`}
+                      type="button"
+                      onClick={() => onSelectPronunciation(pron)}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                        isSelected
+                          ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
+                          : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
+                      }`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
+                      {pron.variant && (
+                        <span
+                          className={`text-[10px] font-mono uppercase ${
+                            isSelected
+                              ? 'text-stone-300 dark:text-stone-600'
+                              : 'text-stone-400 dark:text-stone-500'
+                          }`}
+                        >
+                          {pron.variant}
+                        </span>
+                      )}
+                      <span className="font-mono">{pron.value || '(发音)'}</span>
+                      {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
+                      {sourceBadge && (
+                        <span
+                          className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                            isSelected ? colorStyle.selectedBadge : colorStyle.badge
+                          }`}
+                        >
+                          {sourceBadge}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })
+              ) : (
+                <span className="text-xs font-mono text-stone-400 dark:text-stone-500">
+                  {proposal.selected_fields.ipa || '暂无音标候选'}
+                </span>
+              )}
+            </div>
           </div>
         </section>
 
-        {/* Editable Definition Box */}
-        <section className="rounded-xl border border-stone-200 bg-white p-4 shadow-2xs space-y-2">
-          <div className="flex items-center justify-between">
-            <label
-              htmlFor="ankiloom-def-input"
-              className="text-xs font-semibold uppercase tracking-wider text-stone-500"
-            >
-              释义微调
-            </label>
-            <span className="text-[11px] text-stone-400">
-              编辑时自动屏蔽单字母热键 · <span className="font-mono">⌘+Enter</span> 全局放行
+        {/* Prominent Reversible Per-Module On-Demand Dictionary Supplement Bar */}
+        {onDemandDicts.length > 0 && (
+          <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 px-3.5 py-2.5 shadow-2xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                按需补充
+              </span>
+              {onDemandDicts.map((dictOpt) => {
+                const modState = onDemandModuleState[dictOpt.id] ?? {
+                  pronunciations: dictOpt.triggered,
+                  definitions: dictOpt.triggered,
+                  examples: dictOpt.triggered,
+                }
+                const anyActive =
+                  modState.pronunciations || modState.definitions || modState.examples
+                const isLoadingDict = enrichingDictId === dictOpt.id
+                const colorStyle = getSourceColorStyle(dictOpt.id, orderedSourceIds)
+
+                return (
+                  <div
+                    key={dictOpt.id}
+                    className={`inline-flex items-center rounded-lg border p-0.5 gap-0.5 transition ${
+                      anyActive
+                        ? 'border-stone-300 dark:border-stone-600 bg-stone-50 dark:bg-stone-800/80'
+                        : 'border-stone-200 dark:border-stone-800 bg-stone-50/50 dark:bg-stone-950/40'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={enrichingDictId !== null}
+                      onClick={() => onEnrichOnDemand(dictOpt.id, 'all')}
+                      title={
+                        anyActive
+                          ? `点击取消「${dictOpt.label}」全部补充并回退`
+                          : `点击从「${dictOpt.label}」补充全部模块`
+                      }
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
+                        anyActive
+                          ? `${colorStyle.badge} border`
+                          : 'text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800'
+                      }`}
+                    >
+                      {isLoadingDict ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : anyActive ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Plus className="h-3 w-3" />
+                      )}
+                      <span>{dictOpt.label}</span>
+                    </button>
+
+                    <div className="inline-flex items-center gap-0.5 pl-0.5 pr-0.5">
+                      {MODULE_LABELS.map((m) => {
+                        const modActive = modState[m.key]
+                        return (
+                          <button
+                            key={m.key}
+                            type="button"
+                            disabled={enrichingDictId !== null}
+                            onClick={() => onEnrichOnDemand(dictOpt.id, m.key)}
+                            title={
+                              modActive
+                                ? `已补充${m.full}，再次点击取消并回退`
+                                : `仅补充「${dictOpt.label}」的${m.full}`
+                            }
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                              modActive
+                                ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900'
+                                : 'bg-white dark:bg-stone-900 text-stone-500 dark:text-stone-400 border border-stone-200 dark:border-stone-700 hover:text-stone-800 dark:hover:text-stone-200'
+                            }`}
+                          >
+                            {m.short}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            <span className="text-[10px] text-stone-400 dark:text-stone-500">
+              再次点击可取消补充并回退
+            </span>
+          </section>
+        )}
+
+        {/* Editable Definition Box (Heightened for Comfortable Editing) */}
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 shadow-2xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label
+                htmlFor="ankiloom-def-input"
+                className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400"
+              >
+                释义微调
+              </label>
+              {renderModuleQuickToggles('definitions')}
+            </div>
+            <span className="text-[11px] text-stone-400 dark:text-stone-500">
+              编辑时屏蔽单字母热键 · <span className="font-mono">⌘+Enter</span> 全局放行
             </span>
           </div>
           <textarea
             id="ankiloom-def-input"
-            rows={2}
+            rows={5}
             value={definitionDraft}
             onChange={(e) => onDefinitionChange(e.target.value)}
             onBlur={onDefinitionBlur}
             placeholder="输入或微调该词条释义（必填）..."
-            className={`w-full rounded-lg border px-3 py-2 text-sm text-stone-800 placeholder:text-stone-400 focus:outline-none transition ${
+            className={`w-full min-h-[124px] resize-y rounded-lg border px-3 py-2.5 text-sm leading-relaxed text-stone-800 dark:text-stone-100 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:outline-none transition ${
               definitionError
-                ? 'border-red-400 bg-red-50/40 ring-2 ring-red-200'
-                : 'border-stone-200 bg-stone-50/50 focus:border-stone-400 focus:bg-white'
+                ? 'border-red-400 bg-red-50/40 dark:bg-red-950/30 ring-2 ring-red-200 dark:ring-red-900'
+                : 'border-stone-200 dark:border-stone-700 bg-stone-50/50 dark:bg-stone-950/60 focus:border-stone-400 dark:focus:border-stone-500 focus:bg-white dark:focus:bg-stone-950'
             }`}
           />
           {definitionError && (
-            <p className="text-xs text-red-600">请先补充释义后再确认放行。</p>
+            <p className="text-xs text-red-600 dark:text-red-400">
+              请先补充释义后再确认放行。
+            </p>
           )}
         </section>
 
         {/* Candidate Examples 1-5 */}
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between px-0.5">
-            <div className="flex items-center gap-2">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
                 候选例句（按 1–5 选句并试听）
               </h2>
+
               {totalPages > 1 && (
-                <div className="inline-flex items-center gap-1 text-xs text-stone-500">
+                <div className="inline-flex items-center gap-1 text-xs text-stone-500 dark:text-stone-400">
                   <button
                     type="button"
                     disabled={safePage === 0}
                     onClick={() => onExamplePageChange(safePage - 1)}
-                    className="rounded p-0.5 hover:bg-stone-200 disabled:opacity-30 cursor-pointer"
-                    title="上一批 ["
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-stone-200/80 dark:hover:bg-stone-800 disabled:opacity-30 cursor-pointer"
+                    title="上一页 ([ 或 ←)"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
+                    <span className="kbd-cap">[</span>
                   </button>
-                  <span className="font-mono text-[11px]">
+                  <span className="font-mono text-[11px] tabular-nums px-0.5">
                     {safePage + 1}/{totalPages}
                   </span>
                   <button
                     type="button"
                     disabled={safePage >= totalPages - 1}
                     onClick={() => onExamplePageChange(safePage + 1)}
-                    className="rounded p-0.5 hover:bg-stone-200 disabled:opacity-30 cursor-pointer"
-                    title="下一批 ]"
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-stone-200/80 dark:hover:bg-stone-800 disabled:opacity-30 cursor-pointer"
+                    title="下一页 (] 或 →)"
                   >
+                    <span className="kbd-cap">]</span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
               )}
+
+              {renderModuleQuickToggles('examples')}
             </div>
 
-            <button
-              type="button"
-              disabled={generatingExamples}
-              onClick={onGenerateExamples}
-              className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-              {generatingExamples ? 'AI 造句中...' : 'AI 现编 3 句'}
-              <span className="kbd-cap">G</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {displayedExamples.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExampleSortModeChange(exampleSortMode === 'mixed' ? 'grouped' : 'mixed')
+                  }
+                  title={
+                    exampleSortMode === 'mixed'
+                      ? '当前按词典穿插混合排序，点击切换为按词典分组'
+                      : '当前按词典分组排序，点击切换为多词典穿插混合'
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2 py-1 text-[11px] font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-700 transition cursor-pointer"
+                >
+                  {exampleSortMode === 'mixed' ? (
+                    <>
+                      <Shuffle className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                      混合排序
+                    </>
+                  ) : (
+                    <>
+                      <Layers className="h-3 w-3 text-stone-400" />
+                      按词典分组
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={generatingExamples}
+                onClick={onGenerateExamples}
+                className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1 text-xs font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700 disabled:opacity-50 transition cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                {generatingExamples ? 'AI 造句中...' : 'AI 现编 3 句'}
+                <span className="kbd-cap">G</span>
+              </button>
+            </div>
           </div>
 
+          {/* Custom Applied Example Summary (when edited text differs from candidates) */}
+          {hasCustomAppliedExample && (
+            <div className="rounded-xl border border-sky-300 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 p-3 space-y-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded-full bg-sky-600 text-white px-2 py-0.2 text-[10px] font-medium">
+                      当前自定义例句（TTS）
+                    </span>
+                  </div>
+                  <p className="text-sm font-medium text-stone-900 dark:text-stone-100 leading-snug">
+                    {proposal.selected_fields.example_text}
+                  </p>
+                  {proposal.selected_fields.example_translation && (
+                    <p className="text-xs text-stone-600 dark:text-stone-300">
+                      {proposal.selected_fields.example_translation}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onReplayPrimary}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-200 dark:border-sky-800 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100/70 dark:hover:bg-sky-900/50 cursor-pointer"
+                  >
+                    <Volume2 className="h-3 w-3" />
+                    重播
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openEditorFor(
+                        '__custom__',
+                        proposal.selected_fields.example_text,
+                        proposal.selected_fields.example_translation,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-200 dark:border-sky-800 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    修改
+                  </button>
+                </div>
+              </div>
+
+              {editingExampleKey === '__custom__' && (
+                <div className="pt-2 border-t border-sky-200/80 dark:border-sky-800/80 space-y-2">
+                  <textarea
+                    rows={2}
+                    value={editSentence}
+                    onChange={(e) => setEditSentence(e.target.value)}
+                    placeholder="编辑自定义例句内容..."
+                    className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={editTranslation}
+                    onChange={(e) => setEditTranslation(e.target.value)}
+                    placeholder="可选：编辑中文释义/译文..."
+                    className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <select
+                      value={editVoice}
+                      onChange={(e) => setEditVoice(e.target.value)}
+                      className="rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-mono text-stone-700 dark:text-stone-200"
+                    >
+                      {voiceOptions.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!editSentence.trim()}
+                        onClick={() => onPreviewCustomTts(editSentence, editVoice)}
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-300 dark:border-sky-700 bg-white dark:bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Volume2 className="h-3 w-3" />
+                        试听 TTS
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!editSentence.trim() || applyingCustom}
+                        onClick={() => void handleApplyEdit()}
+                        className="inline-flex items-center gap-1 rounded-md bg-stone-900 dark:bg-stone-100 px-2.5 py-1 text-[11px] font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="h-3 w-3" />
+                        {applyingCustom ? '应用中...' : '应用到卡片'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingExampleKey(null)}
+                        className="rounded-md p-1 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {visibleExamples.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-stone-300 bg-white/70 px-6 py-8 text-center text-xs text-stone-500">
+            <div className="rounded-xl border border-dashed border-stone-300 dark:border-stone-700 bg-white/70 dark:bg-stone-900/60 px-6 py-8 text-center text-xs text-stone-500 dark:text-stone-400">
               当前词典无候选例句，按 <span className="kbd-cap mx-1">G</span> 触发 AI 结合语境现编 3 条，或直接放行。
             </div>
           ) : (
@@ -369,88 +804,164 @@ export function ReviewStage({
                   (ex.audio_uri!.startsWith('mdd://') || ex.audio_uri!.startsWith('local://'))
                 const isBusy = selectingExampleId === ex.id
                 const isPlaying = playingTarget === ex.id
+                const isEditing = editingExampleKey === ex.id
+                const sourceId = ex.source_dict || ex.source
+                const sourceBadge = ex.source_label || sourceId
+                const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
 
                 return (
-                  <button
+                  <div
                     key={ex.id}
-                    type="button"
-                    onClick={() => onSelectExample(ex)}
-                    className={`w-full text-left rounded-xl border p-3.5 transition flex items-start gap-3 cursor-pointer ${
+                    className={`rounded-xl border border-l-[3px] transition ${colorStyle.accentBorder} ${
                       isSelected
-                        ? 'border-stone-900 bg-white ring-2 ring-stone-900/10 shadow-xs'
-                        : 'border-stone-200 bg-white/80 hover:border-stone-300 hover:bg-white'
+                        ? 'border-stone-900 dark:border-stone-200 bg-white dark:bg-stone-900 ring-2 ring-stone-900/10 dark:ring-stone-100/15 shadow-xs'
+                        : 'border-stone-200 dark:border-stone-800 bg-white/85 dark:bg-stone-900/80 hover:border-stone-300 dark:hover:border-stone-700 hover:bg-white dark:hover:bg-stone-900'
                     }`}
                   >
-                    <span
-                      className={`kbd-cap mt-0.5 shrink-0 ${
-                        isSelected ? '!bg-stone-900 !text-white !border-stone-900' : ''
-                      }`}
-                    >
-                      {idx + 1}
-                    </span>
-
-                    <div className="flex-1 min-w-0 space-y-1">
-                      <p className="text-sm font-medium text-stone-900 leading-snug">{ex.text}</p>
-                      {ex.translation && (
-                        <p className="text-xs text-stone-500 leading-snug">{ex.translation}</p>
-                      )}
-                    </div>
-
-                    <div className="shrink-0 flex flex-col items-end gap-1">
-                      <div className="flex items-center gap-1.5">
+                    <div className="p-3 sm:p-3.5 flex items-start gap-2.5 sm:gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onSelectExample(ex)}
+                        className="flex-1 min-w-0 text-left flex items-start gap-2.5 sm:gap-3 cursor-pointer"
+                      >
                         <span
-                          className="rounded bg-stone-100 border border-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600"
-                          title={ex.source_dict || ex.source}
-                        >
-                          {ex.source_label || ex.source_dict || ex.source}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                            isNativeAudio
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
-                              : 'bg-sky-50 text-sky-700 border border-sky-200/80'
+                          className={`kbd-cap mt-0.5 shrink-0 ${
+                            isSelected
+                              ? '!bg-stone-900 !text-white !border-stone-900 dark:!bg-stone-100 dark:!text-stone-900 dark:!border-stone-100'
+                              : ''
                           }`}
                         >
-                          <Volume2
-                            className={`h-3 w-3 ${isPlaying || isBusy ? 'animate-pulse' : ''}`}
-                          />
-                          {isBusy ? '合成中...' : isNativeAudio ? '真人原声' : 'TTS 兜底'}
+                          {idx + 1}
                         </span>
+
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <p className="text-sm font-medium text-stone-900 dark:text-stone-100 leading-snug break-words">
+                            {ex.text}
+                          </p>
+                          {ex.translation && (
+                            <p className="text-xs text-stone-500 dark:text-stone-400 leading-snug break-words">
+                              {ex.translation}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+
+                      <div className="shrink-0 flex flex-col items-end gap-1.5">
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${colorStyle.badge}`}
+                            title={sourceId}
+                          >
+                            {sourceBadge}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              isNativeAudio
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/80'
+                                : 'bg-sky-50 text-sky-700 border border-sky-200/80 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/80'
+                            }`}
+                          >
+                            <Volume2
+                              className={`h-3 w-3 ${isPlaying || isBusy ? 'animate-pulse' : ''}`}
+                            />
+                            {isBusy ? '合成中...' : isNativeAudio ? '真人原声' : 'TTS 兜底'}
+                          </span>
+                        </div>
+
+                        {!isNativeAudio && (
+                          <button
+                            type="button"
+                            onClick={() => openEditorFor(ex.id, ex.text, ex.translation ?? '')}
+                            title="手动编辑例句并测试选择不同 TTS 音色"
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition cursor-pointer ${
+                              isEditing
+                                ? 'border-sky-400 bg-sky-50 text-sky-800 dark:border-sky-700 dark:bg-sky-950/70 dark:text-sky-200'
+                                : 'border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-700'
+                            }`}
+                          >
+                            <Pencil className="h-2.5 w-2.5" />
+                            {isEditing ? '收起编辑' : '编辑 / 试听 TTS'}
+                          </button>
+                        )}
                       </div>
                     </div>
-                  </button>
-                )
-              })}
-            </div>
-          )}
 
-          {/* On-Demand Dictionary Supplement Bar (Spec V1.1 §3.1) */}
-          {proposal.available_on_demand_dicts && proposal.available_on_demand_dicts.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              <span className="text-[11px] text-stone-400 mr-0.5">按需补充：</span>
-              {proposal.available_on_demand_dicts.map((dictOpt) => {
-                const isLoadingDict = enrichingDictId === dictOpt.id
-                return (
-                  <button
-                    key={dictOpt.id}
-                    type="button"
-                    disabled={enrichingDictId !== null}
-                    onClick={() => onEnrichOnDemand(dictOpt.id)}
-                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
-                      dictOpt.triggered
-                        ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70'
-                        : 'border-stone-200 bg-white text-stone-600 hover:border-stone-300 hover:bg-stone-50'
-                    }`}
-                  >
-                    {isLoadingDict ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : dictOpt.triggered ? (
-                      <Check className="h-3 w-3" />
-                    ) : (
-                      <Plus className="h-3 w-3" />
+                    {/* Inline TTS Sentence Editor for Non-Native-Audio Examples */}
+                    {!isNativeAudio && isEditing && (
+                      <div className="border-t border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 px-3.5 py-3 rounded-b-xl space-y-2">
+                        <div className="flex items-center justify-between text-[11px] text-stone-500 dark:text-stone-400">
+                          <span className="font-medium">手动微调例句并测试 TTS 合成音色</span>
+                          <span>应用后将同步更新卡片与右侧 Anki 预览</span>
+                        </div>
+                        <textarea
+                          rows={2}
+                          autoFocus
+                          value={editSentence}
+                          onChange={(e) => setEditSentence(e.target.value)}
+                          placeholder="输入想要 TTS 合成的例句文本..."
+                          className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 dark:focus:border-stone-500 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={editTranslation}
+                          onChange={(e) => setEditTranslation(e.target.value)}
+                          placeholder="可选：编辑中文翻译..."
+                          className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-700 dark:text-stone-200 focus:border-stone-400 dark:focus:border-stone-500 focus:outline-none"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-stone-500 dark:text-stone-400">
+                              TTS 音色：
+                            </span>
+                            <select
+                              aria-label="选择 TTS 合成音色"
+                              value={editVoice}
+                              onChange={(e) => setEditVoice(e.target.value)}
+                              className="rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-mono text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
+                            >
+                              {voiceOptions.map((voice) => (
+                                <option key={voice} value={voice}>
+                                  {voice}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!editSentence.trim()}
+                              onClick={() => onPreviewCustomTts(editSentence, editVoice)}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                                playingTarget === 'tts-preview'
+                                  ? 'border-emerald-400 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'border-sky-300 dark:border-sky-700 bg-white dark:bg-stone-900 text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/60'
+                              }`}
+                            >
+                              <Volume2 className="h-3 w-3" />
+                              试听 TTS
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!editSentence.trim() || applyingCustom}
+                              onClick={() => void handleApplyEdit()}
+                              className="inline-flex items-center gap-1 rounded-md bg-stone-900 dark:bg-stone-100 px-2.5 py-1 text-[11px] font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:opacity-50 transition cursor-pointer"
+                            >
+                              <Check className="h-3 w-3" />
+                              {applyingCustom ? '应用中...' : '应用到卡片'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingExampleKey(null)}
+                              className="rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] text-stone-500 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      </div>
                     )}
-                    {dictOpt.label}
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -458,10 +969,18 @@ export function ReviewStage({
         </section>
 
         {/* Bottom Action & Keyboard Legend Strip */}
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200/80 pt-3.5 text-xs text-stone-500">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200/80 dark:border-stone-800 pt-3.5 pb-2 text-xs text-stone-500 dark:text-stone-400">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px]">
             <span>
-              <span className="kbd-cap mr-1">1-5</span>选句试听
+              <span className="kbd-cap mr-1">1-5</span>选句
+            </span>
+            <span>
+              <span className="kbd-cap mr-1">←</span>
+              <span className="kbd-cap mr-1">→</span>翻页
+            </span>
+            <span>
+              <span className="kbd-cap mr-1">↑</span>
+              <span className="kbd-cap mr-1">↓</span>队列
             </span>
             <span>
               <span className="kbd-cap mr-1">Space</span>重播
@@ -473,15 +992,18 @@ export function ReviewStage({
               <span className="kbd-cap mr-1">R</span>原词典
             </span>
             <span>
+              <span className="kbd-cap mr-1">P</span>预览
+            </span>
+            <span>
               <span className="kbd-cap mr-1">G</span>AI造句
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 ml-auto">
             <button
               type="button"
               onClick={onSkip}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-100 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-3 py-1.5 text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer"
             >
               <FastForward className="h-3.5 w-3.5" />
               跳过
@@ -490,11 +1012,11 @@ export function ReviewStage({
             <button
               type="button"
               onClick={onApprove}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-3.5 py-1.5 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white transition cursor-pointer"
             >
               <Check className="h-3.5 w-3.5" />
-              确认并下一词
-              <span className="kbd-cap !bg-stone-700 !border-stone-600 !text-stone-100">
+              {proposal.status === 'APPROVED' ? '保存并下一词' : '确认并下一词'}
+              <span className="kbd-cap !bg-stone-700 !border-stone-600 !text-stone-100 dark:!bg-stone-300 dark:!border-stone-400 dark:!text-stone-900">
                 Enter
               </span>
             </button>

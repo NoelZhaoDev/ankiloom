@@ -1,22 +1,35 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   html,
   body,
   #root {
     height: 100%;
+    width: 100%;
     margin: 0;
+    overflow: hidden;
   }
+}
+
+/* Subtle slim scrollbars for independent column scrolling */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(214 211 209) transparent;
+}
+
+.dark * {
+  scrollbar-color: rgb(68 64 60) transparent;
 }
 
 .kbd-cap {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 1.35rem;
-  height: 1.35rem;
-  padding: 0 0.35rem;
-  font-size: 0.7rem;
+  min-width: 1.3rem;
+  height: 1.3rem;
+  padding: 0 0.32rem;
+  font-size: 0.68rem;
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   border-radius: 0.3rem;
@@ -24,4 +37,137 @@
   background: rgb(255 255 255);
   color: rgb(68 64 60);
   box-shadow: 0 1px 0 rgb(214 211 209);
+}
+
+.dark .kbd-cap {
+  border-color: rgb(87 83 78);
+  background: rgb(41 37 36);
+  color: rgb(231 229 228);
+  box-shadow: 0 1px 0 rgb(28 25 23);
+}
+
+/* Live WYSIWYG AnkiLoom_Basic card styles (mirrors src/ankiloom/anki/provisioner.py) */
+.ankiloom-preview-card {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans", sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+  color: #1c1917;
+  background-color: #fafaf9;
+  text-align: left;
+  padding: 18px 16px;
+  word-break: break-word;
+}
+
+.ankiloom-preview-card.nightMode {
+  color: #e7e5e4;
+  background-color: #1c1917;
+}
+
+.ankiloom-preview-card .al-word {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-bottom: 6px;
+  line-height: 1.2;
+}
+
+.ankiloom-preview-card .al-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: #57534e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.ankiloom-preview-card.nightMode .al-meta {
+  color: #a8a29e;
+}
+
+.ankiloom-preview-card .al-audio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid #d6d3d1;
+  background: #ffffff;
+  color: #44403c;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.ankiloom-preview-card .al-audio-pill:hover {
+  background: #f5f5f4;
+  border-color: #a8a29e;
+}
+
+.ankiloom-preview-card.nightMode .al-audio-pill {
+  border-color: #57534e;
+  background: #292524;
+  color: #e7e5e4;
+}
+
+.ankiloom-preview-card.nightMode .al-audio-pill:hover {
+  background: #44403c;
+}
+
+.ankiloom-preview-card .al-divider {
+  border: 0;
+  border-top: 1px solid #e7e5e4;
+  margin: 14px 0;
+}
+
+.ankiloom-preview-card.nightMode .al-divider {
+  border-top-color: #44403c;
+}
+
+.ankiloom-preview-card .al-meaning {
+  font-size: 16px;
+  font-weight: 500;
+  margin-bottom: 14px;
+}
+
+.ankiloom-preview-card .al-sentence-box {
+  background: #ffffff;
+  border: 1px solid #e7e5e4;
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+
+.ankiloom-preview-card.nightMode .al-sentence-box {
+  background: #292524;
+  border-color: #44403c;
+}
+
+.ankiloom-preview-card .al-sentence {
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.ankiloom-preview-card .al-trans {
+  font-size: 13px;
+  color: #57534e;
+}
+
+.ankiloom-preview-card.nightMode .al-trans {
+  color: #a8a29e;
+}
+
+.ankiloom-preview-card .al-notes {
+  font-size: 13px;
+  color: #78716c;
+  border-left: 3px solid #d6d3d1;
+  padding-left: 10px;
+  margin-top: 10px;
+}
+
+.ankiloom-preview-card.nightMode .al-notes {
+  color: #a8a29e;
+  border-left-color: #57534e;
 }

@@ -12,6 +12,10 @@ export interface HotkeyHandlers {
   onEscape?: () => void
   onPrevExamplePage?: () => void
   onNextExamplePage?: () => void
+  onPrevProposal?: () => void
+  onNextProposal?: () => void
+  onToggleQueueRail?: () => void
+  onFocusAnkiPreview?: () => void
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -27,8 +31,9 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 /**
  * Spec §6 Full Keyboard-First Controller:
- * - Suppresses single-letter / digit / Space shortcuts while focus is in an editable input
+ * - Suppresses single-letter / digit / Space / arrow shortcuts while focus is in an editable input
  * - Cmd/Ctrl + Enter ALWAYS fires globally so users can approve immediately after tweaking definition
+ * - Escape always fires before `disabled` guard so drawers/modals close immediately
  */
 export function useHotkeys(handlers: HotkeyHandlers): void {
   useEffect(() => {
@@ -75,6 +80,16 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
           e.preventDefault()
           handlers.onToggleRawHtml()
           break
+        case 'p':
+        case 'P':
+          e.preventDefault()
+          handlers.onFocusAnkiPreview?.()
+          break
+        case 'q':
+        case 'Q':
+          e.preventDefault()
+          handlers.onToggleQueueRail?.()
+          break
         case 'g':
         case 'G':
           e.preventDefault()
@@ -90,12 +105,22 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
           handlers.onSkip()
           break
         case '[':
+        case 'ArrowLeft':
           e.preventDefault()
           handlers.onPrevExamplePage?.()
           break
         case ']':
+        case 'ArrowRight':
           e.preventDefault()
           handlers.onNextExamplePage?.()
+          break
+        case 'ArrowUp':
+          e.preventDefault()
+          handlers.onPrevProposal?.()
+          break
+        case 'ArrowDown':
+          e.preventDefault()
+          handlers.onNextProposal?.()
           break
       }
     }

@@ -12,7 +12,7 @@ import {
   Sliders,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   type ConfigValidationDetail,
@@ -23,29 +23,24 @@ import {
   type SanitizedAppConfig,
   type TriggerMode,
 } from '../api/client'
+import { VOICE_PRESETS } from '../utils/ttsPreview'
 
 interface SettingsDrawerProps {
   open: boolean
   activeLangHint?: string
   onClose: () => void
   onConfigReloaded: (message: string) => void
-}
-
-const VOICE_PRESETS: Record<string, string[]> = {
-  en: [
-    'en-GB-SoniaNeural',
-    'en-GB-RyanNeural',
-    'en-US-JennyNeural',
-    'en-US-GuyNeural',
-    'en-US-AriaNeural',
-  ],
-  ja: ['ja-JP-NanamiNeural', 'ja-JP-KeitaNeural'],
+  onNotify?: (message: string, kind?: 'info' | 'warn' | 'error') => void
 }
 
 function tierBadgeClass(tier: string): string {
-  if (tier === 'L1_JSON') return 'bg-emerald-50 text-emerald-700 border-emerald-200'
-  if (tier === 'L2_CSS') return 'bg-sky-50 text-sky-700 border-sky-200'
-  return 'bg-amber-50 text-amber-800 border-amber-200'
+  if (tier === 'L1_JSON') {
+    return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+  }
+  if (tier === 'L2_CSS') {
+    return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800'
+  }
+  return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
 }
 
 function tierShortLabel(tier: string): string {
@@ -65,6 +60,7 @@ export function SettingsDrawer({
   activeLangHint,
   onClose,
   onConfigReloaded,
+  onNotify,
 }: SettingsDrawerProps) {
   const [activeTab, setActiveTab] = useState<'visual' | 'raw'>('visual')
 
@@ -85,6 +81,16 @@ export function SettingsDrawer({
   const [loadingRaw, setLoadingRaw] = useState(false)
   const [savingRaw, setSavingRaw] = useState(false)
   const [rawError, setRawError] = useState<ConfigValidationDetail | null>(null)
+  const [rawReloadNotice, setRawReloadNotice] = useState<string | null>(null)
+  const rawNoticeTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (rawNoticeTimerRef.current !== null) {
+        window.clearTimeout(rawNoticeTimerRef.current)
+      }
+    }
+  }, [])
 
   const loadStructuredConfig = useCallback(async () => {
     setLoadingConfig(true)
@@ -107,25 +113,49 @@ export function SettingsDrawer({
     }
   }, [activeLangHint])
 
-  const loadRawConfig = useCallback(async () => {
-    setLoadingRaw(true)
-    setRawError(null)
-    try {
-      const text = await api.getRawConfig()
-      setRawYaml(text)
-    } catch (err) {
-      setRawError({
-        message: err instanceof Error ? err.message : '读取原始 YAML 失败',
-      })
-    } finally {
-      setLoadingRaw(false)
-    }
-  }, [])
+  const loadRawConfig = useCallback(
+    async (withFeedback = false) => {
+      setLoadingRaw(true)
+      setRawError(null)
+      if (withFeedback) {
+        setRawReloadNotice(null)
+      }
+      try {
+        const text = await api.getRawConfig()
+        setRawYaml(text)
+        if (withFeedback) {
+          const timeStr = new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+          setRawReloadNotice(`已重新读取 (${timeStr})`)
+          if (rawNoticeTimerRef.current !== null) {
+            window.clearTimeout(rawNoticeTimerRef.current)
+          }
+          rawNoticeTimerRef.current = window.setTimeout(() => {
+            setRawReloadNotice(null)
+          }, 3500)
+          onNotify?.('已从磁盘重新读取最新 YAML 配置')
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '读取原始 YAML 失败'
+        setRawError({ message: msg })
+        if (withFeedback) {
+          onNotify?.(msg, 'error')
+        }
+      } finally {
+        setLoadingRaw(false)
+      }
+    },
+    [onNotify],
+  )
 
   useEffect(() => {
     if (!open) return
+    setRawReloadNotice(null)
     loadStructuredConfig()
-    loadRawConfig()
+    loadRawConfig(false)
   }, [open, loadStructuredConfig, loadRawConfig])
 
   const languageTabs = useMemo(() => {
@@ -223,7 +253,6 @@ export function SettingsDrawer({
     setSavingVisual(true)
     setVisualError(null)
     try {
-      // Preserve untouched field_priority for languages not reordered in Tab 1
       const dictsToSend: Record<string, LanguageDictionariesConfig> = {}
       for (const [lang, group] of Object.entries(configDraft.dictionaries)) {
         dictsToSend[lang] = dirtyPriorityLangs.has(lang)
@@ -245,7 +274,7 @@ export function SettingsDrawer({
       })
       setConfigDraft(updated)
       setDirtyPriorityLangs(new Set())
-      await loadRawConfig()
+      await loadRawConfig(false)
       onConfigReloaded('配置已保存并热重载（单词典缓存已保留）')
     } catch (err) {
       setVisualError(err instanceof Error ? err.message : '保存配置失败')
@@ -301,7 +330,7 @@ export function SettingsDrawer({
     <div className="fixed inset-0 z-40 flex justify-end">
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-stone-900/25 backdrop-blur-[1px] transition-opacity"
+        className="fixed inset-0 bg-stone-900/30 dark:bg-black/50 backdrop-blur-[1px] transition-opacity"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -311,14 +340,16 @@ export function SettingsDrawer({
         role="dialog"
         aria-modal="true"
         aria-label="工作台配置抽屉"
-        className="relative z-50 w-[520px] max-w-[92vw] h-full bg-white border-l border-stone-200 shadow-2xl flex flex-col"
+        className="relative z-50 w-[520px] max-w-[92vw] h-full bg-white dark:bg-stone-900 border-l border-stone-200 dark:border-stone-800 shadow-2xl flex flex-col"
       >
         {/* Header */}
-        <div className="shrink-0 border-b border-stone-200 px-5 pt-4 pb-3 space-y-3">
+        <div className="shrink-0 border-b border-stone-200 dark:border-stone-800 px-5 pt-4 pb-3 space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-semibold text-stone-900">工作台配置与自检</h2>
-              <p className="text-[11px] text-stone-400 font-mono truncate max-w-[360px]">
+              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                工作台配置与自检
+              </h2>
+              <p className="text-[11px] text-stone-400 dark:text-stone-500 font-mono truncate max-w-[360px]">
                 {configDraft?.config_path || 'config.local.yaml'}
               </p>
             </div>
@@ -326,21 +357,21 @@ export function SettingsDrawer({
               type="button"
               onClick={onClose}
               title="关闭 (Esc)"
-              className="rounded-md p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 transition cursor-pointer"
+              className="rounded-md p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 transition cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
           {/* Dual Tabs */}
-          <div className="grid grid-cols-2 rounded-lg bg-stone-100 p-1 text-xs font-medium">
+          <div className="grid grid-cols-2 rounded-lg bg-stone-100 dark:bg-stone-800 p-1 text-xs font-medium">
             <button
               type="button"
               onClick={() => setActiveTab('visual')}
               className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 transition cursor-pointer ${
                 activeTab === 'visual'
-                  ? 'bg-white text-stone-900 shadow-2xs'
-                  : 'text-stone-500 hover:text-stone-800'
+                  ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-2xs'
+                  : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
               }`}
             >
               <Sliders className="h-3.5 w-3.5" />
@@ -351,8 +382,8 @@ export function SettingsDrawer({
               onClick={() => setActiveTab('raw')}
               className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 transition cursor-pointer ${
                 activeTab === 'raw'
-                  ? 'bg-white text-stone-900 shadow-2xs'
-                  : 'text-stone-500 hover:text-stone-800'
+                  ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-2xs'
+                  : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
               }`}
             >
               <Code2 className="h-3.5 w-3.5" />
@@ -364,28 +395,30 @@ export function SettingsDrawer({
         {/* Tab 1: Visual Quick Config & Health Check */}
         {activeTab === 'visual' ? (
           <>
-            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
               {visualError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-start gap-2">
+                <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
                   <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                   <span>{visualError}</span>
                 </div>
               )}
 
               {/* 1. One-Click Connectivity Health Check */}
-              <section className="rounded-xl border border-stone-200 bg-stone-50/60 p-3.5 space-y-3">
+              <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/60 dark:bg-stone-950/50 p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Activity className="h-3.5 w-3.5 text-stone-600" />
-                    <h3 className="text-xs font-semibold text-stone-700">连通性自检</h3>
+                    <Activity className="h-3.5 w-3.5 text-stone-600 dark:text-stone-400" />
+                    <h3 className="text-xs font-semibold text-stone-700 dark:text-stone-200">
+                      连通性自检
+                    </h3>
                     {healthReport && (
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                           healthReport.status === 'ok'
-                            ? 'bg-emerald-100 text-emerald-700'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
                             : healthReport.status === 'degraded'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-red-100 text-red-700'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                              : 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
                         }`}
                       >
                         {healthReport.status === 'ok'
@@ -401,7 +434,7 @@ export function SettingsDrawer({
                     type="button"
                     disabled={checkingHealth}
                     onClick={handleRunHealthCheck}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1 text-xs font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700 disabled:opacity-50 transition cursor-pointer"
                   >
                     {checkingHealth ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -422,7 +455,7 @@ export function SettingsDrawer({
                     ].map((item, idx) => (
                       <div
                         key={`${item.id ?? item.name}-${idx}`}
-                        className="flex items-start justify-between gap-2 rounded-lg bg-white border border-stone-200/80 px-2.5 py-1.5"
+                        className="flex items-start justify-between gap-2 rounded-lg bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 px-2.5 py-1.5"
                       >
                         <div className="flex items-start gap-2 min-w-0">
                           <span
@@ -431,15 +464,17 @@ export function SettingsDrawer({
                             )}`}
                           />
                           <div className="min-w-0">
-                            <div className="font-medium text-stone-800 flex items-center gap-1.5">
+                            <div className="font-medium text-stone-800 dark:text-stone-100 flex items-center gap-1.5">
                               <span className="truncate">{item.name}</span>
                               {item.lang && (
-                                <span className="rounded bg-stone-100 px-1 py-0.2 text-[10px] font-mono uppercase text-stone-500">
+                                <span className="rounded bg-stone-100 dark:bg-stone-800 px-1 py-0.2 text-[10px] font-mono uppercase text-stone-500 dark:text-stone-400">
                                   {item.lang}
                                 </span>
                               )}
                             </div>
-                            <p className="text-[11px] text-stone-500 break-all">{item.detail}</p>
+                            <p className="text-[11px] text-stone-500 dark:text-stone-400 break-all">
+                              {item.detail}
+                            </p>
                           </div>
                         </div>
                         <span className="shrink-0 font-mono text-[10px] text-stone-400 tabular-nums mt-0.5">
@@ -449,7 +484,7 @@ export function SettingsDrawer({
                     ))}
                   </div>
                 ) : (
-                  <p className="text-[11px] text-stone-400">
+                  <p className="text-[11px] text-stone-400 dark:text-stone-500">
                     点击「测试所有连接」并发探测 AnkiConnect、LLM Provider、TTS 及已启用词典 SQLite（单项限时 3s）。
                   </p>
                 )}
@@ -462,7 +497,7 @@ export function SettingsDrawer({
                   {/* 2. Per-Language Dictionary Management */}
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
                         分语种词典调度
                       </h3>
                       <div className="inline-flex items-center gap-1">
@@ -473,8 +508,8 @@ export function SettingsDrawer({
                             onClick={() => setSelectedLang(lang)}
                             className={`rounded-md px-2 py-0.5 text-[11px] font-mono uppercase transition cursor-pointer ${
                               selectedLang === lang
-                                ? 'bg-stone-900 text-white'
-                                : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                                ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900'
+                                : 'bg-stone-100 text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700'
                             }`}
                           >
                             {lang}
@@ -484,7 +519,7 @@ export function SettingsDrawer({
                     </div>
 
                     {currentLangGroup.sources.length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50/50 px-4 py-6 text-center text-xs text-stone-500">
+                      <div className="rounded-xl border border-dashed border-stone-300 dark:border-stone-700 bg-stone-50/50 dark:bg-stone-950/40 px-4 py-6 text-center text-xs text-stone-500 dark:text-stone-400">
                         语种 <span className="font-mono uppercase">{selectedLang}</span> 暂未挂载词典源，可切换至「高级 YAML」配置索引路径与选择器。
                       </div>
                     ) : (
@@ -504,21 +539,21 @@ export function SettingsDrawer({
                             onDragEnd={() => setDragIndex(null)}
                             className={`rounded-xl border px-3 py-2.5 transition ${
                               dragIndex === idx
-                                ? 'border-stone-400 bg-stone-100/70 opacity-75'
+                                ? 'border-stone-400 bg-stone-100/70 dark:bg-stone-800 opacity-75'
                                 : src.enabled
-                                  ? 'border-stone-200 bg-white'
-                                  : 'border-stone-200/70 bg-stone-50/70 opacity-70'
+                                  ? 'border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900'
+                                  : 'border-stone-200/70 dark:border-stone-800/60 bg-stone-50/70 dark:bg-stone-950/40 opacity-70'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
                                 <GripVertical
-                                  className="h-3.5 w-3.5 text-stone-300 cursor-grab shrink-0"
+                                  className="h-3.5 w-3.5 text-stone-300 dark:text-stone-600 cursor-grab shrink-0"
                                   aria-hidden="true"
                                 />
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5">
-                                    <span className="text-xs font-semibold text-stone-800 truncate">
+                                    <span className="text-xs font-semibold text-stone-800 dark:text-stone-100 truncate">
                                       {src.label || src.id}
                                     </span>
                                     <span
@@ -529,7 +564,7 @@ export function SettingsDrawer({
                                       {tierShortLabel(src.tier)}
                                     </span>
                                   </div>
-                                  <div className="text-[10px] font-mono text-stone-400 truncate">
+                                  <div className="text-[10px] font-mono text-stone-400 dark:text-stone-500 truncate">
                                     {src.id} · {src.raw_sqlite_path}
                                   </div>
                                 </div>
@@ -552,7 +587,7 @@ export function SettingsDrawer({
                                       false,
                                     )
                                   }}
-                                  className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-1 text-[11px] text-stone-700 focus:border-stone-400 focus:outline-none"
+                                  className="rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 px-1.5 py-1 text-[11px] text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
                                 >
                                   <option value="always">always</option>
                                   <option value="fallback">fallback</option>
@@ -565,7 +600,7 @@ export function SettingsDrawer({
                                     disabled={idx === 0}
                                     onClick={() => handleMoveSource(idx, idx - 1)}
                                     title="上移优先级"
-                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 disabled:opacity-25 cursor-pointer"
+                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
                                   >
                                     <ArrowUp className="h-3 w-3" />
                                   </button>
@@ -574,7 +609,7 @@ export function SettingsDrawer({
                                     disabled={idx === currentLangGroup.sources.length - 1}
                                     onClick={() => handleMoveSource(idx, idx + 1)}
                                     title="下移优先级"
-                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 disabled:opacity-25 cursor-pointer"
+                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
                                   >
                                     <ArrowDown className="h-3 w-3" />
                                   </button>
@@ -598,11 +633,13 @@ export function SettingsDrawer({
                                     )
                                   }
                                   className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
-                                    src.enabled ? 'bg-stone-900' : 'bg-stone-300'
+                                    src.enabled
+                                      ? 'bg-stone-900 dark:bg-stone-100'
+                                      : 'bg-stone-300 dark:bg-stone-700'
                                   }`}
                                 >
                                   <span
-                                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition mt-0.5 ${
+                                    className={`inline-block h-4 w-4 transform rounded-full bg-white dark:bg-stone-900 shadow transition mt-0.5 ${
                                       src.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
                                     }`}
                                   />
@@ -611,7 +648,7 @@ export function SettingsDrawer({
                             </div>
                           </div>
                         ))}
-                        <p className="text-[11px] text-stone-400">
+                        <p className="text-[11px] text-stone-400 dark:text-stone-500">
                           支持拖拽卡片或点击上下箭头调整顺序，重排将同步更新当前语种的默认字段优先级。
                         </p>
                       </div>
@@ -619,14 +656,14 @@ export function SettingsDrawer({
                   </section>
 
                   {/* 3. LLM & TTS Quick Switch */}
-                  <section className="space-y-3 border-t border-stone-100 pt-4">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                  <section className="space-y-3 border-t border-stone-100 dark:border-stone-800 pt-4">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
                       模型路由与 TTS 快捷切换
                     </h3>
 
                     <div className="grid grid-cols-1 gap-2.5 text-xs">
                       <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600">默认 LLM Provider</span>
+                        <span className="text-stone-600 dark:text-stone-300">默认 LLM Provider</span>
                         <select
                           value={configDraft.llm.default_provider}
                           onChange={(e) =>
@@ -639,7 +676,7 @@ export function SettingsDrawer({
                                 : prev,
                             )
                           }
-                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
                         >
                           {providerNames.map((pName) => (
                             <option key={pName} value={pName}>
@@ -650,7 +687,7 @@ export function SettingsDrawer({
                       </label>
 
                       <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600">L3 词典提取模型</span>
+                        <span className="text-stone-600 dark:text-stone-300">L3 词典提取模型</span>
                         <select
                           value={
                             configDraft.llm.task_routing.l3_mdx_extraction ??
@@ -672,7 +709,7 @@ export function SettingsDrawer({
                                 : prev,
                             )
                           }
-                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
                         >
                           {providerNames.map((pName) => (
                             <option key={pName} value={pName}>
@@ -683,7 +720,7 @@ export function SettingsDrawer({
                       </label>
 
                       <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600">AI 造句模型 (G)</span>
+                        <span className="text-stone-600 dark:text-stone-300">AI 造句模型 (G)</span>
                         <select
                           value={
                             configDraft.llm.task_routing.example_generation ??
@@ -705,7 +742,7 @@ export function SettingsDrawer({
                                 : prev,
                             )
                           }
-                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:outline-none"
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
                         >
                           {providerNames.map((pName) => (
                             <option key={pName} value={pName}>
@@ -716,7 +753,7 @@ export function SettingsDrawer({
                       </label>
 
                       <div className="flex items-center justify-between gap-3 pt-1">
-                        <span className="text-stone-600">启用 TTS 音频兜底</span>
+                        <span className="text-stone-600 dark:text-stone-300">启用 TTS 音频兜底</span>
                         <button
                           type="button"
                           role="switch"
@@ -732,11 +769,13 @@ export function SettingsDrawer({
                             )
                           }
                           className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
-                            configDraft.tts.enabled ? 'bg-stone-900' : 'bg-stone-300'
+                            configDraft.tts.enabled
+                              ? 'bg-stone-900 dark:bg-stone-100'
+                              : 'bg-stone-300 dark:bg-stone-700'
                           }`}
                         >
                           <span
-                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition mt-0.5 ${
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white dark:bg-stone-900 shadow transition mt-0.5 ${
                               configDraft.tts.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
                             }`}
                           />
@@ -744,7 +783,7 @@ export function SettingsDrawer({
                       </div>
 
                       <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600">
+                        <span className="text-stone-600 dark:text-stone-300">
                           TTS 音色 (<span className="font-mono uppercase">{selectedLang}</span>)
                         </span>
                         <input
@@ -768,7 +807,7 @@ export function SettingsDrawer({
                             )
                           }
                           placeholder="例如 en-GB-SoniaNeural"
-                          className="w-56 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-mono text-stone-800 focus:border-stone-400 focus:outline-none"
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs font-mono text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
                         />
                         <datalist id={`tts-voices-${selectedLang}`}>
                           {voiceOptions.map((voice) => (
@@ -783,13 +822,15 @@ export function SettingsDrawer({
             </div>
 
             {/* Tab 1 Footer */}
-            <div className="shrink-0 border-t border-stone-200 bg-stone-50/80 px-5 py-3 flex items-center justify-between">
-              <span className="text-[11px] text-stone-400">按 Esc 关闭 · 保留 YAML 注释</span>
+            <div className="shrink-0 border-t border-stone-200 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-950/60 px-5 py-3 flex items-center justify-between">
+              <span className="text-[11px] text-stone-400 dark:text-stone-500">
+                按 Esc 关闭 · 保留 YAML 注释
+              </span>
               <button
                 type="button"
                 disabled={savingVisual || !configDraft}
                 onClick={handleSaveVisual}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:bg-stone-300 transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-3.5 py-1.5 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:bg-stone-300 dark:disabled:bg-stone-700 transition cursor-pointer"
               >
                 {savingVisual ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -805,9 +846,9 @@ export function SettingsDrawer({
           <>
             <div className="flex-1 min-h-0 flex flex-col px-5 py-4 gap-3">
               {rawError && (
-                <div className="shrink-0 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 space-y-1.5">
+                <div className="shrink-0 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300 space-y-1.5">
                   <div className="flex items-start gap-2 font-medium">
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 mt-0.5" />
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
                     <div className="space-y-0.5">
                       <div>
                         {rawError.error_code && (
@@ -816,7 +857,7 @@ export function SettingsDrawer({
                         {rawError.message || 'YAML 校验失败，磁盘文件未修改'}
                       </div>
                       {rawError.line !== null && rawError.line !== undefined && (
-                        <div className="text-[11px] font-mono text-red-600">
+                        <div className="text-[11px] font-mono text-red-600 dark:text-red-400">
                           位置：第 {rawError.line} 行
                           {rawError.column ? `，第 ${rawError.column} 列` : ''}
                         </div>
@@ -824,7 +865,7 @@ export function SettingsDrawer({
                     </div>
                   </div>
                   {rawError.errors && rawError.errors.length > 0 && (
-                    <ul className="list-disc pl-6 space-y-0.5 text-[11px] font-mono text-red-700 max-h-28 overflow-y-auto">
+                    <ul className="list-disc pl-6 space-y-0.5 text-[11px] font-mono text-red-700 dark:text-red-300 max-h-28 overflow-y-auto">
                       {rawError.errors.map((e, i) => (
                         <li key={i}>
                           <strong>{e.loc}</strong>: {e.msg}
@@ -843,27 +884,38 @@ export function SettingsDrawer({
                   spellCheck={false}
                   disabled={loadingRaw}
                   placeholder="加载 config.local.yaml 中..."
-                  className="flex-1 w-full rounded-xl border border-stone-200 bg-stone-950 text-stone-100 p-3.5 font-mono text-xs leading-relaxed resize-none focus:border-stone-500 focus:outline-none"
+                  className="flex-1 w-full rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-950 text-stone-100 p-3.5 font-mono text-xs leading-relaxed resize-none focus:border-stone-500 focus:outline-none"
                 />
               </div>
             </div>
 
             {/* Tab 2 Footer */}
-            <div className="shrink-0 border-t border-stone-200 bg-stone-50/80 px-5 py-3 flex items-center justify-between">
-              <button
-                type="button"
-                disabled={loadingRaw || savingRaw}
-                onClick={loadRawConfig}
-                className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                重新读取
-              </button>
+            <div className="shrink-0 border-t border-stone-200 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-950/60 px-5 py-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  disabled={loadingRaw || savingRaw}
+                  onClick={() => void loadRawConfig(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs font-medium text-stone-600 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700 disabled:opacity-50 transition cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingRaw ? 'animate-spin' : ''}`} />
+                  {loadingRaw ? '读取中...' : '重新读取'}
+                </button>
+                {rawReloadNotice && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/70 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 truncate"
+                  >
+                    <Check className="h-3 w-3 shrink-0" />
+                    {rawReloadNotice}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={savingRaw || loadingRaw}
                 onClick={handleSaveRaw}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:bg-stone-300 transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-3.5 py-1.5 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:bg-stone-300 dark:disabled:bg-stone-700 transition cursor-pointer shrink-0"
               >
                 {savingRaw ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
