@@ -410,7 +410,7 @@ class AnkiConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    version: str = "1.1"
+    version: str = "1.2"
     storage: StorageConfig = Field(default_factory=StorageConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)

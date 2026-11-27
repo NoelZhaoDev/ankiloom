@@ -1,7 +1,7 @@
-# AnkiLoom V1.1 系统设计规范（Spec）
+# AnkiLoom V1.2 系统设计规范（Spec）
 
 > **给编码 Agent 的协作指令（How to use this Spec）**：
-> 本文档定义了 `AnkiLoom`（V1 基线 + V1.1 多源词典调度与侧滑配置抽屉增量）的产品边界、数据主权原则、核心契约与验收红线，**不预设具体代码实现**。
+> 本文档定义了 `AnkiLoom`（V1 基线 + V1.1 多源词典调度与侧滑配置抽屉 + V1.2 桌面优先三栏响应式工作台、声明式 YAML 变换原语、逃生舱配套资源与自定义 Anki 实景预览）的产品边界、数据主权原则、核心契约与验收红线，**不预设具体代码实现**。
 > 请先通读本文档与根目录的 `AGENTS.md`，在编写业务代码前自主拟定**分阶段实施计划（目录骨架、模块划分、依赖清单与验收命令）**，经人类确认后按里程碑推进。凡标注“明确排除”或“严禁”的条款均为硬性约束，禁止自行扩展。
 
 ---
@@ -18,17 +18,17 @@
 | :--- | :--- | :--- | :--- |
 | **1. 新词入库（Intake）** | 收集了一批生词准备制卡 | 进料源（只读 `.xlsx`/`.csv` 或网页纯文本粘贴） → 工作台审核 → `addNote` 推入 Anki | 推送成功后所有权永久移交 Anki，**绝不回写进料表** |
 | **2. 旧卡返工（Re-loom）** | 复习时对旧卡例句或音频不满 | Anki 端打指定旗标（默认橙旗 `flag:2`） → 工作台拉取返工 → `updateNoteFields` 原地更新并摘旗 | 仅更新配置允许的装配字段，**严禁覆盖用户在 Anki 手写的备注/词源等字段** |
-| **3. 资产快照（Snapshot）** | 需要全局检索、统计或表格冷备份 | AnkiConnect 单向全量拉取 → 导出带时间戳的只读 `.xlsx`/`.csv` | 纯下游产物，永不反向导入 |
+| **3. 资产快照（Snapshot）** | 需要全局检索、统计或表格冷备份 | AnkiConnect 单向全量拉取 → 导出带时间戳的只读 `.xlsx`/`.csv`（支持指定目录，缺省读取配置默认目录） | 纯下游产物，永不反向导入 |
 
 ### 1.2 三端职责硬切割（严禁越界开发）
 
-| 载体 | V1 / V1.1 唯一职责 | 明确排除（严禁开发） |
+| 载体 | V1 / V1.1 / V1.2 唯一职责 | 明确排除（严禁开发） |
 | :--- | :--- | :--- |
 | **进料源（Excel / CSV / 纯文本）** | 轻量生词投递口（仅读取词头、可选语种与备注） | **严禁回写 Excel**、不做 OneDrive 文件锁检测、不做 `.bak` 备份轮转 |
-| **AnkiLoom 本地工作台** | **单屏聚焦消费待审队列**：听音、选例句、微调释义、放行推送，以及通过**右侧滑出式配置抽屉**完成高频词典调度、模型/TTS 切换、原始 YAML 校验编辑与连通性自检 | **严禁开发**：多页路由、列表管理页、多条件筛选器、历史审计页、统计图表、独立配置路由页（设置功能严格限定在右侧滑出抽屉内） |
+| **AnkiLoom 本地工作台** | **单屏全视口聚焦消费待审队列**：左栏队列轨道（状态圆点、折叠、秒回与清理跳过）、中栏核心装配台（听音、选例句、微调释义、按需分模块补充/回退、无原声例句 TTS 试听）、右栏常驻原词典排版（支持配套 CSS/JS）与 Anki 实景预览（支持自定义模板与日/夜间卡面）、明暗主题切换，以及右侧滑出式配置抽屉 | **严禁开发**：多页路由、独立列表管理页、多条件筛选器、历史审计页、统计图表、独立配置路由页（设置功能严格限定在右侧滑出抽屉内） |
 | **Anki（桌面 + 移动）** | 唯一长期数据库、复习期补充笔记/词源、FSRS 调度与跨端同步 | 不做内置 SRS 复习端、不魔改 AnkiWeb、不自建同步服务 |
 
-### 1.3 V2 架构预留（V1/V1.1 仅保持抽象命名，不实现功能）
+### 1.3 V2 架构预留（V1.x 仅保持抽象命名，不实现功能）
 
 内部流转对象统一命名为领域无关的 `CardProposal`，底层词典查询与提案引擎保持独立 Service 边界，以便 V2 低成本挂载“非语言笔记 LLM 拆卡插件”或封装为 MCP Server。
 
@@ -37,7 +37,7 @@
 ## 2. 技术栈与运行时约束（Tech Stack & Runtime）
 
 * **后端**：Python 3.13+（强制 `uv` 管理项目沙箱）、FastAPI、Pydantic v2、`ruamel.yaml`（保注释配置读写与原子落盘）、`openpyxl`（仅用于进料只读解析与快照导出）、`edge-tts`（默认 TTS 兜底）、SQLite。
-* **前端**：Vite + React + Tailwind CSS，构建为纯静态产物（`dist/`）后**直接由 FastAPI 静态托管**。运行时单进程、单端口，零跨域与双服务部署负担，**严禁引入前端多页面路由**。
+* **前端**：Vite + React + Tailwind CSS v4（支持类切换深/浅色主题），构建为纯静态产物（`dist/`）后**直接由 FastAPI 静态托管**。运行时单进程、单端口，零跨域与双服务部署负担，**严禁引入前端多页面路由**。
 * **并发约束**：仅使用 FastAPI 原生 `asyncio` 后台任务，**严禁引入 Redis、Celery 等外部中间件**。
 * **媒体转码**：检查 `.mdd` 音频二进制头魔数，遇到 `.spx`（Speex）或原始 ADTS `.aac` 时按需调用本地 `ffmpeg` 转码为 MP3 并缓存（无 `ffmpeg` 时 `.spx` 走 `E-MDD-MISS` 降级 TTS，`.aac` 按原生 `audio/aac` 安全透传）。
 * **配置隔离**：仓库仅提交 `config.template.yaml`，真实路径与密钥存放于 `.gitignore` 忽略的 `config.local.yaml`；API Key 支持 `${ENV_VAR}` 环境变量注入，配置加载时自动读取同级/工作目录 `.env`（系统环境变量优先级高于 `.env`，且不污染全局 `os.environ`）。
@@ -91,8 +91,14 @@ candidates:                           # 候选池（多源并集去重，仅用�
       value: "/ˈrek.ɔːd/"
       audio_uri: "mdd://oald9/record__gb_1.mp3"
       source: "oald9"
-      source_dict: "oald9"            # 词典 ID（V1.1 必填）
-      source_label: "牛津高阶 9"       # 展示名（V1.1 必填）
+      source_dict: "oald9"            # 词典 ID（V1.1+ 必填）
+      source_label: "牛津高阶 9"       # 展示名（V1.1+ 必填）
+  definitions: ["n. 纪录；唱片"]       # 向后兼容纯文本释义列表
+  definition_items:                   # V1.2 带来源元信息的释义候选列表
+    - text: "n. 纪录；唱片"
+      source: "ldoce6"
+      source_dict: "ldoce6"
+      source_label: "朗文 6"
   examples:
     - id: "ex_1"
       text: "She broke the world record in 2024."
@@ -104,15 +110,15 @@ candidates:                           # 候选池（多源并集去重，仅用�
     - id: "ex_2"
       text: "Keep a record of all expenses."
       translation: "记录所有开支。"
-      audio_uri: null                 # 选中时按配置自动触发 TTS 合成
+      audio_uri: null                 # 选中时按配置自动触发 TTS 合成，并支持原地编辑试听
       source: "oald9"
       source_dict: "oald9"
       source_label: "牛津高阶 9"
 
-raw_html_refs:                        # 逃生舱：按需拉取原词典 HTML
+raw_html_refs:                        # 逃生舱：按需拉取原词典 HTML 与配套静态资源
   - dict_id: "ldoce6"
     entry_key: "record"
-available_on_demand_dicts:            # 当前语种已启用的 on_demand 补充词典按钮清单（V1.1）
+available_on_demand_dicts:            # 当前语种已启用的 on_demand 补充词典按钮清单（保持精简 4 字段）
   - id: "etymonline"
     label: "词源词典"
     tier: "L2_CSS"
@@ -122,6 +128,7 @@ parser_trace:
   cache_hit: true
   sources_used: ["oald9", "ldoce6"]   # 本次实际命中的词典 ID 列表
   pending_l3_dicts: []                # 待后台慢路径（SSE）补跑的 L3 词典 ID 列表
+  on_demand_fields: {}                # V1.2 按词典记录的持久化已激活模块（pronunciations/definitions/examples）
 ```
 
 ### 3.3 虚拟媒体 URI 协议
@@ -144,26 +151,36 @@ parser_trace:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 外部进料 | `INTAKE_IMPORT` | `headword` 非空；**Anki 在线时**未命中「本地活跃队列（`PENDING`/`ENRICHED`/`APPROVED`）∪ Anki 实时 `findNotes`」（已在 Anki 删除的旧卡允许重导）；**Anki 离线时**须用户显式确认降级（`allow_offline_fallback=true`），方改用本地历史（含 `synced_headwords` 与 `SYNCED`）强行拦重 | 创建 `mode="create"` 提案写入 `workbench.db` | `PENDING` | 已存在词头自动跳过并汇总计数；Anki 离线且未确认降级时返回 `503 E-ANKI-OFF` 提醒先开启 Anki |
 | Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
-| `PENDING` | `RUN_ENRICH` | 存在对应 `lang` 的启用词源 | 按语种分组执行四步多源调度（`always` 并行池 → `fallback` 条件兜底 → 暴露 `on_demand` 清单），并集去重与字段级择优后按单词典缓存至 `dict_cache.db` | `ENRICHED` | 无词典命中或个别索引缺失时记录告警，仍置 `ENRICHED` 允许手填或 AI 造句 |
-| `ENRICHED` | `ON_DEMAND_ENRICH` | 指定 `dict_id` 归属当前 `lang` 且 `enabled == true` | 单独解析该词典并增量追加 `candidates` 与 `raw_html_refs`，**严禁覆盖用户已编辑的 `selected_fields`**，并广播 SSE | `ENRICHED` | 索引缺失或未命中时返回空新增列表并记录告警，不影响已有候选与表单 |
-| `ENRICHED` | `USER_APPROVE` | 必填映射字段非空；若选中无原生音频例句且开启 TTS，需合成就绪 | 锁定 `selected_fields` 与媒体 URI | `APPROVED` | 停留在 `ENRICHED`，前端高亮缺失项 |
-| `ENRICHED` | `USER_SKIP` | 无 | 标记跳过（若为 `reloom` 模式，可选是否同步摘旗） | `SKIPPED` | 无副作用 |
+| `PENDING` | `RUN_ENRICH` | 存在对应 `lang` 的启用词源 | 按语种分组执行四步多源调度（`always` 并行池 → `fallback` 条件兜底 → 暴露 `on_demand` 清单），并集去重与字段级择优后按单词典配置指纹缓存至 `dict_cache.db` | `ENRICHED` | 无词典命中或个别索引缺失时记录告警，仍置 `ENRICHED` 允许手填或 AI 造句 |
+| 任意活跃态 | `REAGGREGATE` | 配置热重载或显式触发 | 按最新配置重跑快路径聚合，更新候选池与按需列表，**严禁覆盖用户已手改的 `selected_fields`**，并广播 SSE | 保持原状态（`PENDING` 升 `ENRICHED`） | 不破坏已有 `selected_fields` |
+| `ENRICHED` 等 | `ON_DEMAND_ENRICH` | 指定 `dict_id` 归属当前 `lang` 且 `enabled == true` | 单独解析该词典并按可选 `fields`（`pronunciations`/`definitions`/`examples`）增量追加候选与 `raw_html_refs`，持久化记录至 `on_demand_fields`，**严禁覆盖 `selected_fields`**，广播 SSE | 保持原状态 | 索引缺失或未命中时返回空新增列表并记录告警，不影响已有候选与表单 |
+| `ENRICHED` 等 | `ON_DEMAND_REMOVE` | 提案存在该 `dict_id` 的按需补充数据 | 按可选 `fields` 持久化移除该词典贡献的对应模块候选；若所有模块均已移除则同步清理 `sources_used` / `raw_html_refs` 并重置 `triggered=false`，广播 SSE | 保持原状态 | 无副作用 |
+| `ENRICHED` / 回看态 | `USER_APPROVE` | 必填映射字段非空；若选中无原生音频例句且开启 TTS，需合成就绪 | 锁定 `selected_fields` 与媒体 URI | `APPROVED` | 停留在原状态，前端高亮缺失项 |
+| `ENRICHED` / 回看态 | `USER_SKIP` | 无 | 标记跳过（可随时从左栏队列轨道点回重审） | `SKIPPED` | 无副作用 |
+| 非 `SYNCED` 态 | `QUEUE_DELETE / CLEAR_SKIPPED` | 单条删除或批量清理 `SKIPPED`（严禁批量删除 `SYNCED`） | 仅从 `proposals` 表移除队列项，**绝不触碰 `synced_headwords` 或 Anki** | 已移出队列 | 404/400 返回，不影响其余队列 |
 | `APPROVED` | `PUSH_ANKI` | AnkiConnect 在线且目标卡组/模板存在 | 1. 哈希上传媒体；2. `create` 调 `addNote`；`reloom` 仅将 `reloom_updatable_fields` 传入 `updateNoteFields` 并自动清除返工旗标 | `SYNCED` | 保持 `APPROVED` 留存本地队列等待补推；记录失败原因 |
-| 任意状态 | `EXPORT_SNAPSHOT` | AnkiConnect 在线 | 单向拉取指定牌组全量笔记，写出 `anki_snapshot_{YYYYMMDD_HHMM}.xlsx` | 不影响队列状态 | 报错提示，不影响本地数据库 |
+| 任意状态 | `EXPORT_SNAPSHOT` | AnkiConnect 在线 | 单向拉取指定牌组全量笔记，按请求目录或默认配置目录写出 `anki_snapshot_{YYYYMMDD_HHMM}.xlsx` | 不影响队列状态 | 报错提示，不影响本地数据库 |
 
 ---
 
-## 5. 分层多源词典引擎、配置规范与管理 API（V1.1）
+## 5. 分层多源词典引擎、声明式 YAML 变换与管理 API（V1.1 / V1.2）
 
-### 5.1 词典架构：无损原始索引 + 按需懒解析
+### 5.1 词典架构：无损原始索引 + 声明式配置封板 + 配置指纹缓存
 
 1. **Raw Layer（只读索引层）**：通过 CLI 预处理脚本将 `.mdx`/`.mdd` 转为本地只读 SQLite KV 库（保留原始 HTML、记录 `@@@LINK=` 跳转、索引音频 BLOB），**不做全量 HTML 清洗**。
-2. **Canonical Layer（三层降本提取 + 单词典缓存）**：仅查词时按需解析，结果按 `(dict_id, headword_norm, parser_version)` 分词典独立持久化至 `dict_cache.db`：
+2. **Canonical Layer（三层降本提取 + 声明式 YAML 通用原语）**：
    * **L1（标准 JSON）**：直读 Kaikki（Wiktionary JSONL）、Yomitan 词典包等原生结构化词源。
-   * **L2（配置驱动 CSS）**：主力版权 MDX（如朗文、牛津）通过 YAML CSS 选择器提取音标、释义、例句及绑定音频。
+   * **L2（配置驱动 CSS + `field_transforms` 封板）**：主力版权 MDX 通过 YAML CSS 选择器提取音标、释义、例句及绑定音频；**严禁在解析器代码中为特定词典编写特判补丁**，所有词典 DOM 怪癖（如日语多选择器合并、伪元素 `/` 符号补全、多词性子块音标继承）均由用户通过 `field_transforms` 通用原语在 `config.local.yaml` 中自助声明：
+     * `multi_match: "split" | "join"` + `join_with`：控制同一 scope 内多节点命中是拆分为多条候选还是合并为一个值；
+     * `inherit_previous: true | false`：同词条后续 `entry_head` 子块仅有音频而无独立音标时，自动继承最近有效音标，避免退化为空值；
+     * `regex_rules: [{ pattern, replace }]`：按序执行标准正则清洗/前后缀补全（Pydantic 校验期预编译，非法正则即拒绝保存）。
+     * 同 scope 内多音标与多音频数量一致时按顺位 1:1 配对。
    * **L3（正则保音频 + LLM 洗文本）**：老旧复杂 MDX 先用正则提取真实 `sound://` 白名单，再将精简纯文本交由小模型按 JSON Schema 结构化提取并永久缓存。
+3. **配置指纹派生缓存键（V1.2）**：
+   * `dict_cache.db` 按 `(dict_id, headword_norm, effective_cache_version)` 独立持久化，其中 `effective_cache_version` 由 `parser_version` 与 `(tier, selectors, field_transforms, regex_preserve_audio)` 的短 SHA-256 哈希共同构成。
+   * 用户修改某本词典的选择器或正则规则并热重载时，**严禁清空 `dict_cache.db`**——仅改动词典自动失效旧缓存，其余词典 100% 复用缓存；前端配合 `?reaggregate=true` 立即刷新当前词条候选池。
 
-### 5.2 分语种多源四步调度与聚合规则（V1.1）
+### 5.2 分语种多源四步调度与聚合规则
 
 查询词条 `(lang, headword)` 时，引擎严格按四步执行，**禁止命中单本后短路终止**：
 
@@ -172,39 +189,37 @@ parser_trace:
 | **1. 语种路由** | `source.enabled == true` 且归属当前 `lang` | 隔离其他语种词典，跨语种词典通过配置显式挂载至对应语种组；SQLite 缺失时告警跳过，不阻塞同语种其他词典 | 内存过滤 |
 | **2. `always` 并行池** | `trigger_mode == "always"` | 所有 L1/L2 词典并发查本地 SQLite；若存在未命中缓存的 `always` L3 词典，记入 `pending_l3_dicts` 转入异步慢路径防阻塞 | L1/L2 走快路径（小于 50ms 上屏）；L3 走 SSE 慢路径补位 |
 | **3. `fallback` 条件兜底** | `trigger_mode == "fallback"` | 待 `always` 池完成后检查 `fallback_when`（支持 `ipa_empty`、`word_audio_empty`、`definition_empty`、`examples_empty`），任一满足则按配置顺序触发 | L1/L2 立即合并；未缓存 L3 记入 `pending_l3_dicts` 走 SSE 推入前端 |
-| **4. `on_demand` 手动触发** | `trigger_mode == "on_demand"` | 默认跳过，仅向前端返回可点选的补充词典按钮清单；用户点击后单独触发该词典并增量合并进当前 `CardProposal` | 按需触发，单次请求返回并广播 SSE |
+| **4. `on_demand` 手动触发与撤回** | `trigger_mode == "on_demand"` | 默认跳过，向前端返回可点选的补充词典清单；用户可一键全量或按 `pronunciations`/`definitions`/`examples` 单模块触发补充，再次点击可持久化撤回 | 单次请求返回并广播 SSE |
 
-**候选池并集去重与字段择优规则**：
+**候选池并集去重、排序与字段择优规则**：
 * **候选池（`candidates`）并集与去重**：
-  * 每条 `pronunciation` 和 `example` 必须携带 `source_dict`（词典 ID）与 `source_label`（展示名）。
+  * 每条 `pronunciation`、`definition_item` 和 `example` 必须携带 `source_dict`（词典 ID）与 `source_label`（展示名）。
   * **例句去重规则**：对例句做小写化、去首尾空白及标点归一化后比对。若多本词典出现相同例句，**优先保留自带 `audio_uri` 的条目**；若均有或均无音频，则保留在 `field_priority.examples` 中顺位更高的词典条目（若胜出方缺翻译而落败方有翻译，可补全翻译）。
-  * **排序规则**：合并后的候选例句按对应词典在 `field_priority.examples` 中的顺序排列；同一词典内，自带原生音频的例句排在无音频例句之前。
+  * **例句排序规则**：支持在语种级配置 `example_sort_mode: "by_priority" | "interleave"`（默认 `by_priority` 保持词典顺位与单典内原生音频优先；`interleave` 按词典来源 Round-Robin 穿插混排），前端同时提供「混合排序 / 按词典分组」实时切换。
 * **默认预填（`selected_fields`）字段级择优**：
   * `ipa`、`word_audio_uri`、`definition`、`example_text` 四个槽位各自独立按 `field_priority` 瀑布流取首个非空命中值（不覆盖已存在的人工编辑）。
-* **配置热改缓存复用**：
-  * `dict_cache.db` 按 `(dict_id, headword_norm, parser_version)` 分词典独立缓存解析结果。用户在抽屉中调整词典开关、标签或优先级后，**严禁清空已有单词典缓存**，仅重新执行轻量聚合即可生效。
 
-### 5.3 `config.local.yaml` 核心契约（V1.1，已废弃旧版扁平 `sources` + `priority_by_lang` 格式）
+### 5.3 `config.local.yaml` 核心契约（V1.2，延续 V1.1 分语种结构，废弃 V1 扁平格式）
 
-> **破坏性变更说明**：V1 扁平字段 `dictionaries.sources` 与 `dictionaries.priority_by_lang` 已彻底废弃，配置校验器遇到上述旧键将直接返回 Schema 校验错误；所有词典源必须按 ISO 639-1 语种代码分组配置。
+> **兼容与废弃说明**：V1 扁平字段 `dictionaries.sources` 与 `dictionaries.priority_by_lang` 已彻底废弃，遇旧键返回 Schema 校验错误；V1.2 在 V1.1 基础上纯增量扩展 `field_transforms`、`example_sort_mode`、`assets_dir`/`css_files`/`js_files` 与 `anki.mappings.<lang>.preview`，100% 向下兼容 V1.1 配置。
 
 ```yaml
-version: "1.1"
+version: "1.2"
 
 storage:
-  default_intake_path: "/path/to/inbox.xlsx"    # 可选默认进料路径，也支持网页端直接选文件或粘贴
+  default_intake_path: "/path/to/inbox.xlsx"
   intake_sheet_name: "Inbox"
-  snapshot_export_dir: "./data/snapshots"
+  snapshot_export_dir: "./data/snapshots"       # 导出快照默认目录，网页端导出时可临时指定其他目录
   sqlite_state_db: "./data/workbench.db"
   sqlite_dict_cache_db: "./data/dict_cache.db"
   tts_cache_dir: "./data/tts_cache"
+  local_media_dir: "./data/media"
 
 runtime:
   default_lang: "en"
-  prefetch_window: 3                            # N+3 滑动窗口预取
-  background_concurrency: 2                     # P2 后台预热最大并发数
+  prefetch_window: 3
+  background_concurrency: 2
 
-# 统一走 OpenAI 兼容协议，改配置无缝切换 Ollama / 云端模型
 llm:
   default_provider: "local_ollama"
   providers:
@@ -215,9 +230,9 @@ llm:
       timeout_sec: 30
       max_retries: 2
       supports_json_schema: true
-      warmup_on_startup: true                   # 启动时后台异步预热加载模型权重
+      warmup_on_startup: true
       extra_body:
-        keep_alive: "20m"                       # 防止 Ollama 闲置 5 分钟卸载显存
+        keep_alive: "20m"
     cloud_fast:
       base_url: "https://api.openai.com/v1"
       api_key: "${ENV_LLM_API_KEY}"
@@ -239,55 +254,44 @@ tts:
 
 dictionaries:
   en:
+    example_sort_mode: "interleave"             # by_priority（默认）| interleave（多词典轮询混排）
     sources:
-      - id: "oald9"
-        label: "牛津高阶 9"
-        enabled: true
-        tier: "L2_CSS"                          # L1_JSON | L2_CSS | L3_LLM
-        trigger_mode: "always"                  # always | fallback | on_demand
-        raw_sqlite_path: "./data/dicts/oald9.sqlite"
-        parser_version: "1.0.0"
-        selectors:
-          ipa: ".PronCodes .PRON"
-          word_audio: "a.speaker[href^='sound://']"
-          sense_block: ".Sense"
-          definition: ".DEF"
-          example_block: ".EXAMPLE"
-          example_audio: "a.speaker.exafile[href^='sound://']"
-
       - id: "ldoce6"
         label: "朗文 6"
         enabled: true
         tier: "L2_CSS"
         trigger_mode: "always"
         raw_sqlite_path: "./data/dicts/ldoce6.sqlite"
+        assets_dir: "./RealDict/LDOCE6EC"       # V1.2 可选：逃生舱加载配套 CSS/JS/图片资源
+        css_files: []                           # 留空自动发现 assets_dir 下全部 .css
+        js_files: []                            # 留空自动发现 assets_dir 下全部 .js
         parser_version: "1.0.0"
         selectors: { ... }
-
-      - id: "collins_legacy"
-        label: "柯林斯旧版"
-        enabled: true
-        tier: "L3_LLM"
-        trigger_mode: "fallback"
-        fallback_when:                          # 仅当 always 池跑完后满足任一条件才触发
-          - "examples_empty"
-          - "definition_empty"
-        raw_sqlite_path: "./data/dicts/collins.sqlite"
-        regex_preserve_audio: "sound://[^\"'\\s]+"
-
-      - id: "etymonline"
-        label: "词源词典"
+        field_transforms:                       # V1.2 可选：声明式提取合并与正则清洗原语
+          ipa:
+            multi_match: "split"                # split（默认）| join
+            join_with: " "
+            inherit_previous: true              # 子块仅有音频无音标时沿用同词条上一个有效音标
+            regex_rules: []
+      - id: "cepd18"
+        label: "剑桥发音 18"
         enabled: true
         tier: "L2_CSS"
-        trigger_mode: "on_demand"               # 平时不跑，工作台按需点击触发
-        raw_sqlite_path: "./data/dicts/etym.sqlite"
-
-    # 字段级默认预填优先级（排序靠前优先；候选池展示顺序亦以此为基准）
+        trigger_mode: "on_demand"
+        raw_sqlite_path: "./data/dicts/cepd18.sqlite"
+        assets_dir: "./RealDict/cepd18"
+        selectors: { ... }
+        field_transforms:
+          ipa:
+            inherit_previous: true
+            regex_rules:
+              - pattern: "^(?!/)(.+?)(?<!/)$"
+                replace: "/\\1/"
     field_priority:
-      ipa: ["oald9", "ldoce6"]
-      word_audio: ["ldoce6", "oald9"]
-      definition: ["ldoce6", "oald9", "collins_legacy"]
-      examples: ["ldoce6", "oald9", "collins_legacy"]
+      ipa: ["cepd18", "ldoce6"]
+      word_audio: ["cepd18", "ldoce6"]
+      definition: ["ldoce6"]
+      examples: ["ldoce6"]
   ja:
     sources: []
     field_priority:
@@ -296,16 +300,15 @@ dictionaries:
       definition: []
       examples: []
 
-# 下游输出端：声明式模板映射（兼容任意复杂 Anki 模板）
 anki:
   connect_url: "http://127.0.0.1:8765"
   api_version: 6
-  reloom_flag: 2                                # 1=红, 2=橙, 3=绿, 4=蓝...
+  reloom_flag: 2
   mappings:
     en:
-      deck: "Language::English::Core"
-      note_type: "Vocab_Audio_v1"
-      dedup_field: "Word"                       # 进料查重依据字段
+      deck: "AnkiLoom::EN"
+      note_type: "AnkiLoom_Basic"
+      dedup_field: "Word"
       tags: ["ankiloom", "lang::en"]
       fields:
         Word: "{{ selected_fields.headword }}"
@@ -315,9 +318,7 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        # 优先透传进料表自定义列 notes，缺省自动回退至核心列 context_hint，后续在 Anki 复习期自由补充
         Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
-      # Re-loom 返工更新白名单：仅允许覆盖以下字段，绝对保护 Notes 等用户手写字段
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"
@@ -325,56 +326,82 @@ anki:
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
+      # V1.2 可选自定义实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
+      # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
+      # preview:
+      #   card_name: "Recognition"
+      #   front_file: "./templates/en_front.html"
+      #   back_file: "./templates/en_back.html"
+      #   css_file: "./templates/en_card.css"
 ```
 
-### 5.4 V1.1 配置管理、按需补充与连通性自检 API 契约（FastAPI）
+### 5.4 V1.1 / V1.2 管理、重聚合、按需撤回、资源代理与预览 API 契约（FastAPI）
 
 | 方法与路径 | 用途 | 关键行为与返回契约 |
 | :--- | :--- | :--- |
-| `POST /api/proposals/{id}/enrich/{dict_id}` | 触发单本 `on_demand` 词典补充当前卡片 | 执行指定词典解析并增量合并进当前 `CardProposal`（**严禁覆盖用户已手动修改过的 `selected_fields`**），广播 SSE 并返回新增候选明细（`added_pronunciations`、`added_definitions`、`added_examples`、`added_count`）及更新后的 `proposal` |
-| `GET /api/config` | 获取结构化配置供抽屉 Tab 1 渲染 | 返回脱敏后的配置 JSON（若 `api_key` 为明文则掩码脱敏，若为 `${ENV_VAR}` 则保留变量名标示，附带 `api_key_is_env` / `api_key_configured` 状态） |
-| `PUT /api/config` | 保存抽屉 Tab 1 的可视化改动 | 使用 `ruamel.yaml` round-trip 模式保留原有注释且不覆写 `api_key` 更新指定区块，经 Pydantic 校验通过后**原子写入** `config.local.yaml`（绝不覆盖 `config.template.yaml`）并热重载内存配置（不清空 `dict_cache.db`） |
-| `GET /api/config/raw` | 获取原始 YAML 文本供抽屉 Tab 2 编辑 | 直接返回 `config.local.yaml` 纯文本内容（`text/plain; charset=utf-8`） |
-| `PUT /api/config/raw` | 校验并保存原始 YAML 文本 | 依次执行 `ruamel.yaml` 语法解析 + Pydantic Schema 强校验（兼容纯文本或 JSON `{content}` 请求体）。失败返回 `422` 及精确报错（`error_code: E-CFG-YAML | E-CFG-SCHEMA`，含语法行列号 `line`/`column` 或字段路径 `errors[].loc`），**绝不写入磁盘**；成功则原子落盘并热重载 |
-| `POST /api/health/check` | 一键连通性自检 | 并发探测（单项超时上限 3 秒）：AnkiConnect 连通性与版本、各已配置 LLM Provider 可用性（`GET /models`）、TTS 引擎与缓存目录状态、每本启用词典的 SQLite 文件存在性与可读性；返回 `{status: "ok" | "degraded" | "error", checked_at, total_latency_ms, anki, tts, llm_providers, dictionaries}` |
+| `GET /api/proposals/{id}?reaggregate=true` / `POST /api/proposals/{id}/reaggregate` | 快路径查询与配置热重载重聚合（V1.2） | 当 `reaggregate=true` 或调用 `POST /reaggregate` 时，按最新热重载配置重跑快路径 L1/L2 聚合刷新候选池与 `raw_html_refs`，**严禁覆盖人工编辑过的 `selected_fields`**，并广播 SSE |
+| `DELETE /api/proposals/{id}` / `DELETE /api/proposals?status=SKIPPED` | 队列单条删除与批量清理跳过（V1.2） | 仅从 `proposals` 表移除队列项（拒绝批量删除 `SYNCED`），**严禁删除 `synced_headwords` 或触碰 Anki** |
+| `POST /api/proposals/{id}/enrich/{dict_id}` | 触发单本 `on_demand` 词典补充（V1.1/V1.2） | 支持可选请求体 `{ fields?: ["pronunciations", "definitions", "examples"] }`（缺省全量）；增量合并候选池并持久化记录 `on_demand_fields`，**严禁覆盖 `selected_fields`**，广播 SSE |
+| `DELETE /api/proposals/{id}/enrich/{dict_id}` | 持久化撤回 `on_demand` 词典补充（V1.2） | 支持可选 `?fields=...` 移除对应模块候选；若全部模块均移除则清理 `sources_used` 与 `raw_html_refs` 并重置 `triggered=false`，广播 SSE |
+| `PATCH /api/proposals/{id}` | 更新选中装配字段与候选回写（V1/V1.2） | 支持更新 `ipa`/`word_audio_uri`/`definition`/`example_*`；V1.2 新增可选 `update_candidate_id` 在编辑无原声例句后同步回写候选池文本/译文/音频 URI |
+| `POST /api/tts/preview` | 正式 TTS 试听合成接口（V1.2） | 接收 `{ text, lang, voice? }`，即时合成并缓存 MP3，返回 `{ audio_uri, voice, stream_url }` |
+| `GET /api/proposals/{id}/raw-html` & `GET /api/dicts/{dict_id}/assets/{asset_path:path}` | 原词典 HTML 与配套 CSS/JS/图片安全代理（V1.2） | `/raw-html` 附带每本词典的 `asset_base_url`、`css_urls`、`js_urls`；`/assets/{path}` 严防路径穿越（`is_relative_to`）并支持回退查询 SQLite `media` 表 |
+| `GET /api/anki/preview-template?lang=...` & `POST /api/proposals/{id}/preview-fields` | 自定义 Anki 实景预览模板与字段渲染（V1.2） | 按「YAML `preview` → AnkiConnect `modelTemplates`/`modelStyling`（2s 超时）→ 内置 `AnkiLoom_Basic`」三级解析返回模板与 CSS；`/preview-fields` 通过 `AnkiFieldMapper` 实时渲染当前编辑态字段（不上传媒体） |
+| `POST /api/snapshot/export` | 导出 Anki 资产快照（V1/V1.2） | 支持可选请求体 `{ export_dir?, decks? }`，缺省回退 `config.storage.snapshot_export_dir` |
+| `GET /api/config` & `PUT /api/config` | 抽屉 Tab 1 结构化配置读写（V1.1/V1.2） | `GET` 脱敏 `api_key` 并暴露 `storage.snapshot_export_dir`；`PUT` 经 `ruamel.yaml` round-trip 保注释合并（完整保留 `field_transforms`/`assets_dir`/`example_sort_mode` 且绝不覆写 `api_key`）、原子落盘并热重载（不清空 `dict_cache.db`） |
+| `GET /api/config/raw` & `PUT /api/config/raw` | 抽屉 Tab 2 原始 YAML 校验保存（V1.1） | 执行 `ruamel.yaml` 语法解析 + Pydantic Schema 强校验（含 `field_transforms.regex_rules` 正则编译校验）；失败返回 `422`（`E-CFG-YAML | E-CFG-SCHEMA`）绝不写盘，成功原子落盘并热重载 |
+| `POST /api/health/check` | 一键连通性自检（V1.1） | 并发探测（单项 3s 超时）AnkiConnect、TTS、各 LLM Provider 与各启用词典 SQLite 可读性 |
 
 ---
 
-## 6. 极简单屏工作台、侧滑配置抽屉与键盘流契约（Minimalist UI）
+## 6. 极简单屏三栏响应式工作台、主题切换与键盘流契约（V1.2 UI）
 
-前端采用**无路由单屏设计**，布局由固定三块主视图与右侧滑出式配置抽屉组成：
+前端采用**无路由单屏全视口设计**（`100vw × 100vh`，各栏内部独立滚动，杜绝整页滚动），支持全局**浅色 / 深色主题模式切换**（持久化至 `localStorage`），按视口宽度提供三档平滑响应式降级：
 
-1. **顶部极简操作条（高度不超过 48px）**：
-   * 左侧：当前模式标签（`新词入库` / `旧卡返工`）、待审队列进度（如 `3 / 18`）、AnkiConnect 状态指示灯。
-   * 右侧：四个轻量业务按钮——`导入/粘贴`（弹出极简浮层选文件或粘文本）、`拉取返工旗标`、`推送至 Anki`、`导出快照`——以及最右侧的**齿轮图标按钮**（点击展开右侧滑出式配置抽屉）。
-2. **主审核区（一屏一词）**：
-   * 词头 + IPA/音调切换标签（含极简词典**来源徽标**）+ 单词发音播放；
-   * 自动预填的释义微调框；
-   * 编号 `1` 到 `5` 的候选例句卡片（右上角显示词典**来源徽标** + `真人原声` / `TTS 兜底`角标）；
-   * **按需补充栏**：若当前词条所属语种配置了 `on_demand` 且启用的词典，在候选例句区底部展示一行紧凑按钮（如 `+ 词源词典`），点击后显示加载态并将结果无刷新并入当前候选区（不覆盖正在编辑的释义）。
-3. **右侧可折叠逃生舱抽屉（默认收起）**：`raw_html` 原词典排版逃生舱。
-4. **右侧滑出式配置抽屉（Settings Drawer，默认收起，宽度 480px–560px，半透明遮罩）**：
-   * **Tab 1：快捷配置与自检（可视化高频区）**
-     1. **一键连通性自检面板**：顶部放置“测试所有连接”按钮，以绿/黄/红状态灯列出 AnkiConnect、TTS、各 LLM Provider 及各启用词典 SQLite 索引的探测结果与耗时（ms）。
-     2. **分语种词典管理**：顶部提供语种切换标签（如 `EN` / `JA`）。每本词典渲染为紧凑卡片，支持开关切换（`enabled`）、拖拽或上移/下移按钮调整优先级顺序（重排时同步更新该语种 `field_priority`；仅改开关或模式时保留 YAML 精细字段优先级）、下拉切换触发模式（`always` / `fallback` / `on_demand`）、只读层级徽标（`L1` / `L2` / `L3`）。
-     3. **模型与 TTS 快捷切换**：切换默认 LLM Provider、任务路由目标模型（`l3_mdx_extraction` / `example_generation`）及当前语种 TTS 开关与音色。
-     4. 底部提供“保存并热重载”按钮，提交 `PUT /api/config`。
-   * **Tab 2：高级 YAML（原始编辑区）**
-     * 等宽字体纯文本编辑框（加载 `GET /api/config/raw`，拦截 `Tab` 键插入 2 空格），用于编辑 L2 CSS 选择器、`fallback_when` 精细条件、自定义 Anki 映射模板等低频复杂项。
-     * 点击“校验并保存”调用 `PUT /api/config/raw`；若返回 `422`，在编辑器顶部以红色提示栏清晰展示 YAML 行列号或 Pydantic 字段错误路径，保留用户输入以便修正。
+| 视口断点 | 布局形态 | 左栏（队列轨道） | 中栏（核心装配台） | 右栏（常驻参考与预览） |
+| :--- | :--- | :--- | :--- | :--- |
+| **`≥ 1440px`（宽屏）** | 三栏全开 | 常驻约 `20%`，支持点击按钮或按 `Q` 折叠 | 约 `48%`（`flex-1`） | 常驻约 `32%`（`min-[1440px]:w-[32%]`），支持按 `R` 折叠 |
+| **`1024px – 1439px`（中屏）** | 双栏 + 左抽屉 | 默认隐藏，顶栏按钮或按 `Q` 滑出左侧抽屉 | `flex-1` | 默认常驻约 `38%` |
+| **`< 1024px`（窄屏）** | 触控单列 + 双抽屉 | 默认隐藏，顶栏按钮呼出左侧抽屉 | 全宽单列，零横向溢出 | 默认隐藏，顶栏按钮呼出右侧抽屉 |
 
-**全键盘流契约**（焦点位于输入框内时自动屏蔽单字母快捷键；**配置抽屉或导入弹窗打开期间必须全局挂起所有审核区快捷键**，并绑定 `Esc` 关闭抽屉/弹窗）：
+### 6.1 界面模块契约
+
+1. **顶部极简操作条（高度 48px）**：
+   * 左侧：左队列呼出按钮（中/窄屏或宽屏折叠时显示，带待审计数与 `Q` 提示）、模式标签（`新词入库` / `旧卡返工`）、进度计数、AnkiConnect 状态灯。
+   * 右侧：`导入/粘贴`、`拉取返工旗标`、`推送至 Anki`（含待推计数）、`导出快照`（弹出轻量目录确认浮层，预填 `storage.snapshot_export_dir`）、右栏呼出按钮（窄屏或收起时显示）、**深/浅色主题切换按钮**、**齿轮设置按钮**。
+2. **左栏：队列轨道（Queue Rail）**：
+   * 展示当前批次全部非 `SYNCED` 词条、多段进度条与状态圆点（`预热中` / `待审` / `已过` / `跳过` / `异常`）。
+   * 支持点击或按 `↑` / `↓` 秒回任意词条（含已过/已跳过状态）微调重审；提供宽屏折叠按钮、「隐藏已跳过 / 显示已跳过」、一键「清理跳过」及单条悬停删除按钮。
+3. **中栏：核心装配台（Review Stage）**：
+   * 词头 + **双主题高对比度彩色来源徽标**的 IPA/音调切换标签（兼容无音频纯文本音标点选高亮）+ 单词发音播放。
+   * **醒目可回退按需补充栏**：置于词头卡片下方，支持每本 `on_demand` 词典一键总开关以及「音 / 释 / 例」三模块独立开关（各模块标题栏同步提供快捷开关），点击一次持久化补充，再次点击持久化撤回并回退字段快照。
+   * **加高释义微调框**（`rows={5}`，支持垂直拖拽调整）。
+   * 编号 `1` 到 `5` 的候选例句卡片：支持默认多词典「混合排序」与「按词典分组」一键切换；多页翻页按钮显式展示 `[` / `]` 键帽（同时支持 `←` / `→` 方向键）；对非原生音频例句提供内联「编辑 / 试听 TTS」面板，可修改句文/译文并切换 TTS 音色即时合成试听与应用。
+4. **右栏：常驻参考与预览（Reference & Preview Pane）**：
+   * **Tab 1：原词典排版** — 多词典来源渲染为独立可折叠手风琴卡片（支持「全部展开/折叠」），沙箱 `<iframe>`（`sandbox="allow-scripts"`）加载配套 CSS/JS 与深浅阅读基线样式，并经 `postMessage` 支持点击 `sound://` 试听原词典发音。
+   * **Tab 2：Anki 实景预览** — 可折叠的**正面（Front）**与**背面（Back）**实时卡片预览，支持「日间卡面 / 夜间卡面」切换与卡片内音频试听；自动展示用户自定义配置模板、AnkiConnect 拉取模板或内置 `AnkiLoom_Basic`。
+5. **右侧滑出式配置抽屉（Settings Drawer，宽度 480px–560px，半透明遮罩）**：
+   * **Tab 1（快捷配置与自检）**：一键连通性自检、分语种词典开关/拖拽重排/触发模式切换、模型路由与 TTS 音色切换、保存并热重载（自动触发当前词条重聚合）。
+   * **Tab 2（高级 YAML）**：等宽字体纯文本编辑框（拦截 `Tab` 插入 2 空格）、「重新读取」按钮（带加载旋转与时间戳成功确认反馈）、「校验并保存」精确 422 行列/字段错误展示。
+
+### 6.2 全键盘流契约
+
+焦点位于输入框内时自动屏蔽单字母/数字/方向键快捷键；**配置抽屉、进料浮层或快照导出浮层打开期间全局挂起所有审核区快捷键**，`Esc` 始终优先响应：
 
 | 快捷键 | 触发行为 |
 | :--- | :--- |
-| `1` 到 `5` | 选中对应序号的候选例句并立即自动试听（无原生录音时触发即时 TTS 合成） |
+| `1` 到 `5` | 选中当前页对应序号的候选例句并立即自动试听（无原生录音时触发即时 TTS 合成） |
+| `[` / `]` 或 `←` / `→` | 候选例句多页前后翻页 |
+| `↑` / `↓` | 在左栏队列轨道中切换上一词 / 下一词（秒回改错或微调） |
 | `Space` | 重播当前例句音频；未选例句时重播单词发音 |
 | `W` | 重播单词发音 |
-| `R` | 展开 / 收起右侧 `raw_html` 原词典逃生舱 |
+| `R` | 展开 / 切换至 / 收起右侧「原词典排版」栏 |
+| `P` | 展开 / 切换至右侧「Anki 实景预览」Tab |
+| `Q` | 折叠 / 展开左侧队列轨道（全断点生效） |
 | `G` | 触发慢路径 LLM 现编 3 条贴合 `context_hint` 的候选例句（SSE 局部补位） |
-| `Enter` / `Cmd+Enter` | 确认当前卡片（置为 `APPROVED`）并毫秒级切入下一词（`Cmd/Ctrl+Enter` 仅在无抽屉/弹窗遮挡时全局生效） |
-| `S` | 跳过当前词（置为 `SKIPPED`）并切入下一词 |
-| `Esc` | 优先关闭配置抽屉或导入浮层；无浮层时失焦当前输入框或收起 `raw_html` 抽屉 |
+| `Enter` / `Cmd+Enter` | 确认当前卡片（置为 `APPROVED`）并自动切入下一待审词（`Cmd/Ctrl+Enter` 无浮层遮挡时全局生效） |
+| `S` | 跳过当前词（置为 `SKIPPED`）并切入下一待审词 |
+| `Esc` | 依次关闭：配置抽屉 → 进料浮层 → 快照导出浮层 → 中/窄屏左侧队列抽屉 → 窄屏右侧参考抽屉 → 失焦当前输入框 |
 
 ---
 
@@ -393,7 +420,7 @@ anki:
    * **P2（队列余量预热）**：按 `background_concurrency` 限流静默处理剩余 `PENDING` 词条。
 3. **快慢分离 + SSE 渐进补位**：
    * 快路径（`GET /api/proposals/{id}`）仅读确定性数据与本地缓存，严禁阻塞等待 LLM/TTS。
-   * 慢路径（`GET /api/proposals/{id}/stream`）通过 SSE 异步推送 L3 提取结果、AI 造句、按需词典补充或实时 TTS 就绪事件，前端局部无刷新渲染。
+   * 慢路径（`GET /api/proposals/{id}/stream`）通过 SSE 异步推送 L3 提取结果、AI 造句、按需词典补充/撤回、热重载重聚合或实时 TTS 就绪事件，前端局部无刷新渲染。
 
 ---
 
@@ -401,18 +428,19 @@ anki:
 
 | 错误码 / 场景 | 触发场景 | 强制处理与兜底策略 |
 | :--- | :--- | :--- |
-| `E-INTAKE-DUP` | 进料词头命中重复校验（Anki 在线时为「本地活跃队列 ∪ Anki 实时牌组」；Anki 离线确认降级后为「本地活跃队列 ∪ 保留的本地已同步历史」） | 自动过滤跳过，导入结束时弹出摘要提示（例如“导入 12 词，自动跳过 5 个重复词”；离线降级时额外标注按本地历史去重） |
+| `E-INTAKE-DUP` | 进料词头命中重复校验（Anki 在线时为「本地活跃队列 ∪ Anki 实时牌组」；Anki 离线确认降级后为「本地活跃队列 ∪ 保留的本地已同步历史」） | 自动过滤跳过，导入结束时弹出摘要提示（离线降级时额外标注按本地历史去重） |
 | `E-MDX-LINK` | `@@@LINK=` 跳转存在死链或超过 3 跳循环引用 | 维护 `visited` 集合终止环路，回退词干还原模糊检索并展示相近词头 |
 | `E-MDD-MISS` | HTML 引用的音频在 `.mdd` 缺失或为 `.spx` 格式 | 缺失则置空并自动回退 TTS；`.spx` 有 `ffmpeg` 则转码 MP3 缓存，缺失 `ffmpeg` 走 `E-MDD-MISS` 降级 TTS（原始 ADTS `.aac` 缺失 `ffmpeg` 时按 `audio/aac` 安全透传） |
-| `E-LLM-FMT` / `E-LLM-REQ` | 模型输出含思考标签/冗余文本/非法 JSON，或上游鉴权、连接、超时失败 | 解析前清洗思考标签（`<think>`/`<reasoning>` 等）、零宽字符、代码围栏、冗余解释与外层尾随逗号；格式错最多带错重试 2 次，L3 失败降级纯文本并展开 `raw_html`，AI 造句接口捕获异常返回结构化 JSON（422/502/503/504），前端兜底非 JSON 错误响应 |
+| `E-LLM-FMT` / `E-LLM-REQ` | 模型输出含思考标签/冗余文本/非法 JSON，或上游鉴权、连接、超时失败 | 解析前清洗思考标签、零宽字符、代码围栏、冗余解释与外层尾随逗号；格式错最多带错重试 2 次，L3 失败降级纯文本并展开 `raw_html`，AI 造句接口返回结构化 JSON，前端兜底非 JSON 错误响应 |
 | `E-LLM-URI` | LLM 幻觉篡改或伪造 `mdd://` 路径 | 强制比对正则预抽取白名单，**无条件丢弃**非法路径并记录告警日志 |
-| `E-ANKI-OFF` | 进料查重、推送或拉旗标时桌面 Anki 未启动（3 秒超时） | 顶栏亮黄灯提示；进料时默认 `503` 拦停并保留用户输入，提示开启 Anki 重试或显式确认改用本地历史强行去重；推送时已审卡片保持 `APPROVED` 留在本地队列等待补推 |
+| `E-ANKI-OFF` | 进料查重、推送、拉旗标或拉取自定义 Anki 模板时桌面 Anki 未启动 | 顶栏亮黄灯提示；进料时默认 `503` 拦停并允许显式确认离线降级；推送时已审卡片安全保留在本地队列；实景预览模板自动降级至 YAML `preview` 或内置 `AnkiLoom_Basic` |
 | `E-ANKI-404` | Re-loom 更新时对应 `anki_note_id` 已被手动删除 | 中止单条更新并标红，前端提供“转为新卡重建”或“跳过”选项 |
-| `E-ANKI-DUP` | `addNote` 时 Anki 仍报首字段重复（如绕过查重或手动并发建卡） | 反查已有 Note ID，弹窗交由用户选择“跳过”或“仅更新白名单字段” |
-| `E-CFG-YAML` / `E-CFG-SCHEMA` | 抽屉 Tab 2 提交语法错误、缺失必填项或遗留 V1 扁平字段的 YAML | 后端返回 `422` 及精确行列号或字段路径，**绝不写入磁盘**，内存保持上一份合法配置；前端顶部红框展示错误并保留用户输入 |
+| `E-ANKI-DUP` | `addNote` 时 Anki 仍报首字段重复 | 反查已有 Note ID，交由用户选择“跳过”或“仅更新白名单字段” |
+| `E-CFG-YAML` / `E-CFG-SCHEMA` | 抽屉 Tab 2 提交语法错误、缺失必填项、非法 `field_transforms.regex_rules` 正则或遗留 V1 扁平字段 | 后端返回 `422` 及精确行列号或字段路径，**绝不写入磁盘**，内存保持上一份合法配置；前端顶部红框展示错误并保留用户输入 |
+| 逃生舱路径穿越 | 请求 `/api/dicts/{dict_id}/assets/..%2F...` 越权访问宿主机文件 | 严格执行 `is_relative_to(base_dir)` 与 `..` 拦截，返回 `403` 拒绝访问 |
 | 热重载词典索引缺失 | 新启用或配置的某本词典 SQLite 路径不存在 | 允许保存配置，但在 `POST /api/health/check` 中标记该词典为 `error`；查词调度自动跳过缺失索引并记录告警，绝不阻塞同语种其他词典 |
-| `on_demand` 词典合并冲突 | 用户修改表单后点击按需补充词典 | 仅增量追加新的 `candidates` 与 `raw_html_refs`，**严禁覆盖用户已在输入框修改过的 `selected_fields`** |
-| 抽屉打开时误触热键 | 配置抽屉打开状态下按下 `1-5`/`Space`/`W`/`R`/`G`/`S`/`Enter` | 前端快捷键监听器检查抽屉开关状态，打开期间全局屏蔽审核区热键，仅响应 `Esc` 关闭抽屉 |
+| `on_demand` / `reaggregate` 合并冲突 | 用户修改表单后点击按需补充或触发配置重聚合 | 仅增量更新 `candidates` 与 `raw_html_refs`，**严禁覆盖用户已在输入框修改过的 `selected_fields`** |
+| 浮层/抽屉打开时误触热键 | 配置抽屉、进料浮层或快照导出浮层打开期间按下审核区热键 | 前端快捷键监听器检查浮层开关状态，打开期间全局屏蔽审核区热键，仅响应 `Esc` 关闭 |
 
 ---
 
@@ -430,3 +458,6 @@ Agent 交付各里程碑时必须提供可执行的自动化测试（`uv run pyt
 8. **条件兜底触发测试（V1.1）**：构造 1 本 `always` 词典与 1 本 `fallback`（`examples_empty`）L3 词典；断言当 `always` 已返回例句时 L3 调用次数为 0，当 `always` 无例句时 L3 准确触发 1 次。
 9. **按需合并防覆盖测试（V1.1）**：手动修改 `CardProposal` 的 `selected_fields.definition` 后调用 `POST /api/proposals/{id}/enrich/{dict_id}`，断言候选池与 `raw_html_refs` 新增词条且人工修改的释义原封不动。
 10. **YAML 校验、保注释原子保存与热重载测试（V1.1）**：向 `PUT /api/config/raw` 提交语法错误与缺失必填字段的 YAML，断言返回 `422` 且磁盘 `config.local.yaml` 字节级未变；提交合法修改后断言原子落盘、内存配置热生效、`PUT /api/config` 保留注释与 `${ENV_VAR}` 且不清空 `dict_cache.db`。
+11. **声明式 `field_transforms` 与配置指纹自动缓存失效测试（V1.2）**：验证 `multi_match: join`、`regex_rules`（含非法正则 422 拦截）、`inherit_previous` 防空音标退化、多音标音频 1:1 配对、修改单本词典选择器不改 `parser_version` 即可失效该词典缓存且其余词典保持命中、`?reaggregate=true` 保护人工释义，以及 `example_sort_mode: interleave`。
+12. **队列删除安全边界、持久化按需撤回与 TTS 预览测试（V1.2）**：验证 `DELETE /api/proposals/{id}` 与 `DELETE /api/proposals?status=SKIPPED` 不删除 `synced_headwords` 且拒绝批量删 `SYNCED`；验证 `POST/DELETE /api/proposals/{id}/enrich/{dict_id}` 按模块独立持久化增删并正确同步 `triggered` 状态；验证 `POST /api/tts/preview` 合成并流式返回音频。
+13. **逃生舱配套资源代理、三级 Anki 模板预览与快照目录测试（V1.2）**：验证 `GET /api/dicts/{dict_id}/assets/{path}` 正常服务配套 CSS/JS、支持 MDD 回退并拦截路径穿越；验证 `/api/anki/preview-template` 按 YAML 配置 → AnkiConnect 实时拉取 → 内置 `AnkiLoom_Basic` 三级降级及 `/preview-fields` 实时渲染；验证 `POST /api/snapshot/export` 支持自定义 `export_dir` 与缺省回退。

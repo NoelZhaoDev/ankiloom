@@ -1,6 +1,6 @@
 # AnkiLoom 配置文件模板（复制为 config.local.yaml 后按需修改）
 # 零配置约定：不创建 config.local.yaml 时，系统也自带完整默认值（AnkiLoom::EN / JA 与 AnkiLoom_Basic）
-version: "1.1"
+version: "1.2"
 
 storage:
   # 可选默认进料路径；网页端也支持直接选择 .xlsx/.csv 文件或纯文本批量粘贴
