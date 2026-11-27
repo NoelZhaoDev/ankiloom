@@ -69,11 +69,15 @@ dictionaries:
     #    js_files: []                           # 留空时自动加载 assets_dir 下的全部 .js
     #    parser_version: "1.0.0"
     #    selectors:
+    #      entry_head: ".EntryHead"             # 可选：按词条头分块，防止多同形词头音标/音频错配
     #      ipa: ".PronCodes .PRON"
     #      word_audio: "a.speaker[href^='sound://']"
     #      sense_block: ".Sense"
     #      definition: ".DEF"
+    #      definition_translation: ".DEFCN"     # 可选：双解词典中文释义（自动拼为「译文 — 原文」）
     #      example_block: ".EXAMPLE"
+    #      example_text: ".EX_EN"               # 可选：例句原文子节点（缺省取 example_block 去音频/译文后的文本）
+    #      example_translation: ".EX_CN"        # 可选：例句译文子节点
     #      example_audio: "a.speaker.exafile[href^='sound://']"
     #    # 可选声明式字段合并与正则清洗原语（零代码适配多选择器、伪元素补全与子块音标继承）
     #    field_transforms:
@@ -114,6 +118,8 @@ dictionaries:
       examples: []
 
 # 下游输出端：AnkiConnect 与声明式模板映射（开箱自动建默认牌组与 AnkiLoom_Basic）
+# 对接已有自定义 Anki 模板时，可运行 `uv run ankiloom inspect-anki --model "<模板名>"` 查看精确字段名，
+# 并建议将 auto_provision 设为 false、仅在 fields 中映射需由 AnkiLoom 接管的核心字段。
 anki:
   connect_url: "http://127.0.0.1:8765"
   api_version: 6
