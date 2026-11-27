@@ -9,7 +9,13 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import type { CardProposal, RawHtmlEntry } from '../api/client'
+import {
+  api,
+  type AnkiPreviewTemplate,
+  type CardProposal,
+  type RawHtmlEntry,
+} from '../api/client'
+import { buildAnkiPreviewIframeDoc, renderAnkiMustache } from '../utils/mustachePreview'
 import { getSourceColorStyle } from '../utils/sourceColors'
 
 export type ReferenceTab = 'raw' | 'preview'
@@ -24,14 +30,20 @@ interface ReferencePaneProps {
   variant: 'docked' | 'drawer'
   open: boolean
   isDark: boolean
+  configRevision: number
   playingTarget: string | null
   orderedSourceIds: string[]
   onPlayWordAudio: () => void
   onReplayPrimary: () => void
+  onPlayVirtualUri: (uri: string, targetKey: string, fallbackText?: string) => void
   onClose: () => void
 }
 
-function wrapRawHtml(html: string, isDark: boolean): string {
+function escapeAttr(val: string): string {
+  return val.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
+}
+
+function wrapRawHtml(entry: RawHtmlEntry, isDark: boolean): string {
   const palette = isDark
     ? {
         bg: '#1c1917',
@@ -50,10 +62,27 @@ function wrapRawHtml(html: string, isDark: boolean): string {
         subtleBg: '#f5f5f4',
       }
 
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  const toAbs = (url: string) =>
+    url.startsWith('http://') || url.startsWith('https://') ? url : `${origin}${url}`
+
+  const baseTag = entry.asset_base_url
+    ? `<base href="${escapeAttr(toAbs(entry.asset_base_url))}" />`
+    : ''
+  const cssTags = (entry.css_urls ?? [])
+    .map((u) => `<link rel="stylesheet" href="${escapeAttr(toAbs(u))}" />`)
+    .join('\n')
+  const jsTags = (entry.js_urls ?? [])
+    .map((u) => `<script defer src="${escapeAttr(toAbs(u))}"></script>`)
+    .join('\n')
+
+  const dictIdJson = JSON.stringify(entry.dict_id)
+
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+${baseTag}
 <style>
   * { box-sizing: border-box; }
   body {
@@ -66,11 +95,7 @@ function wrapRawHtml(html: string, isDark: boolean): string {
     background: ${palette.bg};
     word-break: break-word;
   }
-  h1, h2, h3, h4 {
-    margin: 0.6em 0 0.35em;
-    line-height: 1.3;
-    color: ${palette.text};
-  }
+  h1, h2, h3, h4 { margin: 0.6em 0 0.35em; line-height: 1.3; }
   p, div { margin-bottom: 0.25em; }
   ul, ol { padding-left: 1.35em; margin: 0.35em 0; }
   li { margin-bottom: 0.25em; }
@@ -87,8 +112,23 @@ function wrapRawHtml(html: string, isDark: boolean): string {
     color: ${palette.muted};
   }
 </style>
+${cssTags}
 </head>
-<body>${html}</body>
+<body>
+${entry.html}
+${jsTags}
+<script>
+  document.addEventListener('click', function (ev) {
+    var link = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+    if (!link) return;
+    var href = link.getAttribute('href') || '';
+    if (href.toLowerCase().indexOf('sound://') === 0) {
+      ev.preventDefault();
+      window.parent.postMessage({ type: 'ankiloom:play-raw-sound', dictId: ${dictIdJson}, href: href }, '*');
+    }
+  });
+</script>
+</body>
 </html>`
 }
 
@@ -102,10 +142,12 @@ export function ReferencePane({
   variant,
   open,
   isDark,
+  configRevision,
   playingTarget,
   orderedSourceIds,
   onPlayWordAudio,
   onReplayPrimary,
+  onPlayVirtualUri,
   onClose,
 }: ReferencePaneProps) {
   const [collapsedDicts, setCollapsedDicts] = useState<Record<string, boolean>>({})
@@ -113,15 +155,101 @@ export function ReferencePane({
   const [backOpen, setBackOpen] = useState(true)
   const [previewNight, setPreviewNight] = useState(isDark)
 
-  // Keep Anki preview theme aligned when global dark mode toggles
+  // Custom / AnkiConnect / Builtin template resolution
+  const [previewTemplate, setPreviewTemplate] = useState<AnkiPreviewTemplate | null>(null)
+  const [renderedCustomFields, setRenderedCustomFields] = useState<Record<string, string> | null>(
+    null,
+  )
+
   useEffect(() => {
     setPreviewNight(isDark)
   }, [isDark])
 
-  // Reset dictionary fold states when switching proposals so entries are immediately visible
   useEffect(() => {
     setCollapsedDicts({})
   }, [proposal?.proposal_id])
+
+  // Listen to audio playback requests posted from sandboxed Raw HTML & Custom Anki preview iframes
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      const data = ev.data as
+        | { type?: string; dictId?: string; href?: string; uri?: string }
+        | null
+      if (!data || typeof data !== 'object') return
+      if (data.type === 'ankiloom:play-raw-sound' && data.dictId && data.href) {
+        const rel = data.href.replace(/^sound:\/\//i, '').replace(/^\/+/, '').replaceAll('\\', '/')
+        if (rel) {
+          onPlayVirtualUri(`mdd://${data.dictId}/${rel}`, `raw-${data.dictId}`)
+        }
+      } else if (data.type === 'ankiloom:play-preview-sound' && data.uri) {
+        onPlayVirtualUri(data.uri, 'preview-sound', proposal?.selected_fields.example_text)
+      }
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [onPlayVirtualUri, proposal?.selected_fields.example_text])
+
+  // Fetch preview template whenever language or config changes
+  useEffect(() => {
+    if (!open || !proposal) return
+    let cancelled = false
+    api
+      .getAnkiPreviewTemplate(proposal.lang)
+      .then((tpl) => {
+        if (!cancelled) setPreviewTemplate(tpl)
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewTemplate(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, proposal?.lang, configRevision])
+
+  // Render mapped fields via backend Jinja2 mapper when previewing a custom or AnkiConnect template
+  const isCustomTemplate =
+    previewTemplate !== null && previewTemplate.source !== 'builtin'
+
+  useEffect(() => {
+    if (!open || !proposal || activeTab !== 'preview' || !isCustomTemplate) {
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      api
+        .previewProposalFields(proposal.proposal_id, {
+          definition: definitionDraft,
+          ipa: proposal.selected_fields.ipa,
+          word_audio_uri: proposal.selected_fields.word_audio_uri,
+          example_text: proposal.selected_fields.example_text,
+          example_translation: proposal.selected_fields.example_translation,
+          example_audio_uri: proposal.selected_fields.example_audio_uri,
+        })
+        .then((res) => {
+          if (!cancelled) setRenderedCustomFields(res.fields)
+        })
+        .catch(() => {
+          if (!cancelled) setRenderedCustomFields(null)
+        })
+    }, 150)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    activeTab,
+    definitionDraft,
+    isCustomTemplate,
+    open,
+    proposal?.proposal_id,
+    proposal?.selected_fields.example_audio_uri,
+    proposal?.selected_fields.example_text,
+    proposal?.selected_fields.example_translation,
+    proposal?.selected_fields.ipa,
+    proposal?.selected_fields.word_audio_uri,
+    configRevision,
+  ])
 
   const entryKeys = useMemo(
     () => rawEntries.map((e) => `${e.dict_id}:${e.entry_key}`),
@@ -139,10 +267,6 @@ export function ReferencePane({
     setCollapsedDicts(nextMap)
   }
 
-  if (!open) {
-    return null
-  }
-
   const notesValue = (() => {
     if (!proposal) return ''
     const rawNotes = proposal.raw_row?.notes
@@ -158,6 +282,38 @@ export function ReferencePane({
   const exampleText = proposal?.selected_fields.example_text || ''
   const exampleTrans = proposal?.selected_fields.example_translation || ''
   const exampleAudioUri = proposal?.selected_fields.example_audio_uri || null
+
+  const fallbackFieldsMap = useMemo(
+    () => ({
+      Word: headword,
+      IPA: ipa,
+      WordAudio: wordAudioUri ? `[sound:${wordAudioUri}]` : '',
+      Meaning: definitionDraft,
+      Sentence: exampleText,
+      SentenceTrans: exampleTrans,
+      SentenceAudio: exampleAudioUri ? `[sound:${exampleAudioUri}]` : '',
+      Notes: notesValue,
+    }),
+    [definitionDraft, exampleAudioUri, exampleText, exampleTrans, headword, ipa, notesValue, wordAudioUri],
+  )
+
+  const customRenderedDocs = useMemo(() => {
+    if (!isCustomTemplate || !previewTemplate) return null
+    const fields = renderedCustomFields ?? fallbackFieldsMap
+    const { frontHtml, backHtml } = renderAnkiMustache(
+      previewTemplate.front,
+      previewTemplate.back,
+      fields,
+    )
+    return {
+      frontDoc: buildAnkiPreviewIframeDoc(frontHtml, previewTemplate.css, previewNight),
+      backDoc: buildAnkiPreviewIframeDoc(backHtml, previewTemplate.css, previewNight),
+    }
+  }, [fallbackFieldsMap, isCustomTemplate, previewNight, previewTemplate, renderedCustomFields])
+
+  if (!open) {
+    return null
+  }
 
   const renderFrontInner = () => (
     <>
@@ -180,6 +336,13 @@ export function ReferencePane({
       )}
     </>
   )
+
+  const templateSourceLabel =
+    previewTemplate?.source === 'config'
+      ? '自定义配置'
+      : previewTemplate?.source === 'anki'
+        ? 'Anki 模板'
+        : '内置模板'
 
   const panelContent = (
     <aside
@@ -269,6 +432,8 @@ export function ReferencePane({
                 const key = `${entry.dict_id}:${entry.entry_key}`
                 const isCollapsed = Boolean(collapsedDicts[key])
                 const colorStyle = getSourceColorStyle(entry.dict_id, orderedSourceIds)
+                const hasCss = (entry.css_urls?.length ?? 0) > 0
+                const hasJs = (entry.js_urls?.length ?? 0) > 0
 
                 return (
                   <div
@@ -282,7 +447,7 @@ export function ReferencePane({
                       }
                       className="w-full border-b border-stone-100 dark:border-stone-800 bg-stone-50/90 dark:bg-stone-900 px-3 py-2 flex items-center justify-between gap-2 hover:bg-stone-100/80 dark:hover:bg-stone-800/70 transition cursor-pointer"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         {isCollapsed ? (
                           <ChevronRight className="h-3.5 w-3.5 text-stone-400 shrink-0" />
                         ) : (
@@ -294,6 +459,16 @@ export function ReferencePane({
                         >
                           {entry.dict_id}
                         </span>
+                        {hasCss && (
+                          <span className="rounded bg-stone-200/70 dark:bg-stone-800 px-1 py-0.2 text-[9px] font-mono text-stone-600 dark:text-stone-400">
+                            CSS
+                          </span>
+                        )}
+                        {hasJs && (
+                          <span className="rounded bg-stone-200/70 dark:bg-stone-800 px-1 py-0.2 text-[9px] font-mono text-stone-600 dark:text-stone-400">
+                            JS
+                          </span>
+                        )}
                       </div>
                       <span className="text-[11px] font-mono text-stone-500 dark:text-stone-400 truncate">
                         {entry.entry_key}
@@ -303,9 +478,9 @@ export function ReferencePane({
                     {!isCollapsed && (
                       <iframe
                         title={`raw-${entry.dict_id}-${entry.entry_key}`}
-                        sandbox=""
-                        srcDoc={wrapRawHtml(entry.html, isDark)}
-                        className="w-full h-[360px] border-0 bg-stone-50 dark:bg-stone-900 block"
+                        sandbox="allow-scripts"
+                        srcDoc={wrapRawHtml(entry, isDark)}
+                        className="w-full h-[380px] border-0 bg-stone-50 dark:bg-stone-900 block"
                       />
                     )}
                   </div>
@@ -315,13 +490,13 @@ export function ReferencePane({
           </div>
         </div>
       ) : (
-        /* Tab 2: Live WYSIWYG AnkiLoom_Basic Preview */
+        /* Tab 2: Live WYSIWYG Anki Preview (Built-in or Custom / AnkiConnect Template) */
         <div className="flex-1 min-h-0 flex flex-col bg-stone-50/70 dark:bg-stone-950/60">
-          <div className="shrink-0 px-3 py-1.5 border-b border-stone-200/70 dark:border-stone-800/80 flex items-center justify-between text-[11px] text-stone-500 dark:text-stone-400">
-            <span className="font-mono text-[10px] text-stone-500 dark:text-stone-400">
-              AnkiLoom_Basic · 实时渲染
+          <div className="shrink-0 px-3 py-1.5 border-b border-stone-200/70 dark:border-stone-800/80 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400">
+            <span className="font-mono text-[10px] text-stone-500 dark:text-stone-400 truncate">
+              {previewTemplate?.note_type || 'AnkiLoom_Basic'} · {templateSourceLabel}
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setPreviewNight((v) => !v)}
@@ -377,19 +552,28 @@ export function ReferencePane({
                       正面（Front）
                     </span>
                     <span className="text-[10px] font-mono font-normal text-stone-400">
-                      Word / IPA / WordAudio
+                      {previewTemplate?.card_name || 'Recognition'}
                     </span>
                   </button>
 
                   {frontOpen && (
                     <div className="p-2.5 bg-stone-100/70 dark:bg-stone-950/70">
-                      <div
-                        className={`ankiloom-preview-card rounded-lg border border-stone-200/80 dark:border-stone-800 ${
-                          previewNight ? 'nightMode' : ''
-                        }`}
-                      >
-                        {renderFrontInner()}
-                      </div>
+                      {customRenderedDocs ? (
+                        <iframe
+                          title="anki-custom-preview-front"
+                          sandbox="allow-scripts"
+                          srcDoc={customRenderedDocs.frontDoc}
+                          className="w-full h-[180px] rounded-lg border border-stone-200/80 dark:border-stone-800 block"
+                        />
+                      ) : (
+                        <div
+                          className={`ankiloom-preview-card rounded-lg border border-stone-200/80 dark:border-stone-800 ${
+                            previewNight ? 'nightMode' : ''
+                          }`}
+                        >
+                          {renderFrontInner()}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -410,48 +594,57 @@ export function ReferencePane({
                       背面（Back）
                     </span>
                     <span className="text-[10px] font-mono font-normal text-stone-400">
-                      Meaning / Sentence / Notes
+                      {isCustomTemplate ? templateSourceLabel : 'Meaning / Sentence / Notes'}
                     </span>
                   </button>
 
                   {backOpen && (
                     <div className="p-2.5 bg-stone-100/70 dark:bg-stone-950/70">
-                      <div
-                        className={`ankiloom-preview-card rounded-lg border border-stone-200/80 dark:border-stone-800 ${
-                          previewNight ? 'nightMode' : ''
-                        }`}
-                      >
-                        {renderFrontInner()}
-                        <hr className="al-divider" />
-                        <div className="al-meaning whitespace-pre-wrap">
-                          {definitionDraft.trim() || (
-                            <span className="opacity-45 italic">（待补充释义）</span>
-                          )}
-                        </div>
-
-                        {exampleText.trim() && (
-                          <div className="al-sentence-box">
-                            <div className="al-sentence flex items-start justify-between gap-2">
-                              <span>{exampleText}</span>
-                              {exampleAudioUri && (
-                                <button
-                                  type="button"
-                                  onClick={onReplayPrimary}
-                                  title="试听例句发音 (Space)"
-                                  className="al-audio-pill shrink-0"
-                                >
-                                  <Volume2 className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                            {exampleTrans.trim() && (
-                              <div className="al-trans">{exampleTrans}</div>
+                      {customRenderedDocs ? (
+                        <iframe
+                          title="anki-custom-preview-back"
+                          sandbox="allow-scripts"
+                          srcDoc={customRenderedDocs.backDoc}
+                          className="w-full h-[320px] rounded-lg border border-stone-200/80 dark:border-stone-800 block"
+                        />
+                      ) : (
+                        <div
+                          className={`ankiloom-preview-card rounded-lg border border-stone-200/80 dark:border-stone-800 ${
+                            previewNight ? 'nightMode' : ''
+                          }`}
+                        >
+                          {renderFrontInner()}
+                          <hr className="al-divider" />
+                          <div className="al-meaning whitespace-pre-wrap">
+                            {definitionDraft.trim() || (
+                              <span className="opacity-45 italic">（待补充释义）</span>
                             )}
                           </div>
-                        )}
 
-                        {notesValue && <div className="al-notes">{notesValue}</div>}
-                      </div>
+                          {exampleText.trim() && (
+                            <div className="al-sentence-box">
+                              <div className="al-sentence flex items-start justify-between gap-2">
+                                <span>{exampleText}</span>
+                                {exampleAudioUri && (
+                                  <button
+                                    type="button"
+                                    onClick={onReplayPrimary}
+                                    title="试听例句发音 (Space)"
+                                    className="al-audio-pill shrink-0"
+                                  >
+                                    <Volume2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                              {exampleTrans.trim() && (
+                                <div className="al-trans">{exampleTrans}</div>
+                              )}
+                            </div>
+                          )}
+
+                          {notesValue && <div className="al-notes">{notesValue}</div>}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

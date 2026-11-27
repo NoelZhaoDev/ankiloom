@@ -291,8 +291,15 @@ class ConfigManager:
                     "raw_sqlite_path",
                     "parser_version",
                     "regex_preserve_audio",
+                    "assets_dir",
+                    "css_files",
+                    "js_files",
                 ):
-                    if field_key in src_in:
+                    if field_key in src_in and (
+                        field_key not in ("assets_dir", "css_files", "js_files")
+                        or src_in[field_key]
+                        or field_key in node
+                    ):
                         node[field_key] = src_in[field_key]
                 if "selectors" in src_in and isinstance(src_in["selectors"], Mapping):
                     if not isinstance(node.get("selectors"), CommentedMap):

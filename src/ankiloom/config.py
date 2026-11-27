@@ -209,6 +209,9 @@ class DictionarySourceConfig(BaseModel):
     selectors: dict[str, str] = Field(default_factory=dict)
     field_transforms: dict[str, FieldTransformConfig] = Field(default_factory=dict)
     regex_preserve_audio: str = r"sound://[^\"'\s]+"
+    assets_dir: str | None = None
+    css_files: list[str] = Field(default_factory=list)
+    js_files: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _default_label(self) -> DictionarySourceConfig:
@@ -345,6 +348,18 @@ class DictionariesConfig(RootModel[dict[str, LanguageDictionariesConfig]]):
         return lang.strip().lower() in self.root
 
 
+class AnkiPreviewConfig(BaseModel):
+    """Optional user-supplied Anki card template & CSS for WYSIWYG preview."""
+
+    card_name: str | None = None
+    front: str | None = None
+    back: str | None = None
+    css: str | None = None
+    front_file: str | None = None
+    back_file: str | None = None
+    css_file: str | None = None
+
+
 class AnkiMappingConfig(BaseModel):
     deck: str
     note_type: str = "AnkiLoom_Basic"
@@ -354,6 +369,7 @@ class AnkiMappingConfig(BaseModel):
     reloom_updatable_fields: list[str] = Field(
         default_factory=lambda: list(DEFAULT_RELOOM_UPDATABLE_FIELDS)
     )
+    preview: AnkiPreviewConfig | None = None
 
 
 def default_anki_mappings() -> dict[str, AnkiMappingConfig]:

@@ -19,6 +19,7 @@ import {
   type OnDemandModule,
 } from './components/ReviewStage'
 import { SettingsDrawer } from './components/SettingsDrawer'
+import { SnapshotModal } from './components/SnapshotModal'
 import { TopBar } from './components/TopBar'
 import { useHotkeys } from './hooks/useHotkeys'
 import { useTheme } from './hooks/useTheme'
@@ -60,6 +61,9 @@ export default function App() {
   // Layout panels & overlays (left rail collapsible even on wide >=1440px)
   const [intakeOpen, setIntakeOpen] = useState(false)
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false)
+  const [snapshotModalOpen, setSnapshotModalOpen] = useState(false)
+  const [snapshotExportDir, setSnapshotExportDir] = useState('./data/snapshots')
+  const [configRevision, setConfigRevision] = useState(0)
   const [leftPaneOpen, setLeftPaneOpen] = useState(() => viewportTier === 'wide')
   const [rightPaneOpen, setRightPaneOpen] = useState(() => viewportTier !== 'narrow')
   const [referenceTab, setReferenceTab] = useState<ReferenceTab>('raw')
@@ -147,6 +151,9 @@ export default function App() {
       const cfg = await api.getConfig()
       if (cfg.tts?.default_engine) setTtsEngine(cfg.tts.default_engine)
       if (cfg.tts?.voices) setTtsVoices(cfg.tts.voices)
+      if (cfg.storage?.snapshot_export_dir) {
+        setSnapshotExportDir(cfg.storage.snapshot_export_dir)
+      }
     } catch {
       // Non-fatal fallback to defaults
     }
@@ -657,17 +664,21 @@ export default function App() {
     }
   }, [refreshAnkiStatus, refreshQueue, showToast])
 
-  const handleExportSnapshot = useCallback(async () => {
-    setBusyAction('snapshot')
-    try {
-      const res = await api.exportSnapshot()
-      showToast(res.message || `快照已导出：${res.filename}`)
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '导出快照失败', 'warn')
-    } finally {
-      setBusyAction(null)
-    }
-  }, [showToast])
+  const handleExportSnapshot = useCallback(
+    async (customDir?: string) => {
+      setBusyAction('snapshot')
+      try {
+        const res = await api.exportSnapshot(customDir)
+        setSnapshotModalOpen(false)
+        showToast(res.message || `快照已导出：${res.filename}`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '导出快照失败', 'warn')
+      } finally {
+        setBusyAction(null)
+      }
+    },
+    [showToast],
+  )
 
   const handleResolveConflict = useCallback(
     async (action: 'recreate' | 'skip' | 'update_whitelist') => {
@@ -859,6 +870,7 @@ export default function App() {
   const handleConfigReloaded = useCallback(
     async (message: string) => {
       showToast(message)
+      setConfigRevision((v) => v + 1)
       await refreshAnkiStatus()
       await refreshTtsConfig()
       if (currentProposal) {
@@ -910,7 +922,7 @@ export default function App() {
 
   const hotkeyHandlers = useMemo(
     () => ({
-      disabled: intakeOpen || settingsDrawerOpen,
+      disabled: intakeOpen || settingsDrawerOpen || snapshotModalOpen,
       onSelectExample: (localIdx: number) => {
         if (!currentProposal) return
         const totalPages = Math.max(1, Math.ceil(displayedExamples.length / PAGE_SIZE))
@@ -931,6 +943,8 @@ export default function App() {
           setSettingsDrawerOpen(false)
         } else if (intakeOpen) {
           setIntakeOpen(false)
+        } else if (snapshotModalOpen) {
+          setSnapshotModalOpen(false)
         } else if (viewportTier !== 'wide' && leftPaneOpen) {
           setLeftPaneOpen(false)
         } else if (viewportTier === 'narrow' && rightPaneOpen) {
@@ -968,6 +982,7 @@ export default function App() {
       leftPaneOpen,
       rightPaneOpen,
       settingsDrawerOpen,
+      snapshotModalOpen,
       viewportTier,
     ],
   )
@@ -997,7 +1012,7 @@ export default function App() {
         onOpenIntake={() => setIntakeOpen(true)}
         onPullFlagged={handlePullFlagged}
         onPushAnki={handlePushAnki}
-        onExportSnapshot={handleExportSnapshot}
+        onExportSnapshot={() => setSnapshotModalOpen(true)}
         onOpenSettings={() => setSettingsDrawerOpen(true)}
       />
 
@@ -1073,13 +1088,25 @@ export default function App() {
           variant={viewportTier === 'narrow' ? 'drawer' : 'docked'}
           open={rightPaneOpen}
           isDark={isDark}
+          configRevision={configRevision}
           playingTarget={playingTarget}
           orderedSourceIds={orderedSourceIds}
           onPlayWordAudio={handlePlayWordAudio}
           onReplayPrimary={handleReplayPrimary}
+          onPlayVirtualUri={(uri, key, fallbackText) =>
+            playAudioUri(uri, key, fallbackText, currentProposal?.lang)
+          }
           onClose={() => setRightPaneOpen(false)}
         />
       </div>
+
+      <SnapshotModal
+        open={snapshotModalOpen}
+        defaultExportDir={snapshotExportDir}
+        busy={busyAction === 'snapshot'}
+        onClose={() => setSnapshotModalOpen(false)}
+        onConfirmExport={handleExportSnapshot}
+      />
 
       <IntakeModal
         open={intakeOpen}

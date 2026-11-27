@@ -64,6 +64,9 @@ dictionaries:
     #    tier: "L2_CSS"                         # L1_JSON | L2_CSS | L3_LLM
     #    trigger_mode: "always"                 # always | fallback | on_demand
     #    raw_sqlite_path: "./data/dicts/oald9.sqlite"
+    #    assets_dir: "./RealDict/OALD9"         # 可选：逃生舱加载同目录配套 .css / .js / 图片资源
+    #    css_files: []                          # 留空时自动加载 assets_dir 下的全部 .css
+    #    js_files: []                           # 留空时自动加载 assets_dir 下的全部 .js
     #    parser_version: "1.0.0"
     #    selectors:
     #      ipa: ".PronCodes .PRON"
@@ -141,6 +144,13 @@ anki:
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
+      # 可选自定义 Anki 实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
+      # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
+      # preview:
+      #   card_name: "Recognition"
+      #   front_file: "./templates/en_front.html"
+      #   back_file: "./templates/en_back.html"
+      #   css_file: "./templates/en_card.css"
     ja:
       deck: "AnkiLoom::JA"
       note_type: "AnkiLoom_Basic"

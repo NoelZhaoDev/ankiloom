@@ -127,6 +127,20 @@ export interface RawHtmlEntry {
   dict_id: string
   entry_key: string
   html: string
+  asset_base_url?: string
+  css_urls?: string[]
+  js_urls?: string[]
+}
+
+export interface AnkiPreviewTemplate {
+  lang: string
+  note_type: string
+  card_name: string
+  source: 'config' | 'anki' | 'builtin'
+  front: string
+  back: string
+  css: string
+  fields: Record<string, string>
 }
 
 export interface PushConflictItem {
@@ -192,6 +206,9 @@ export interface SanitizedLLMProvider {
 export interface SanitizedAppConfig {
   version: string
   config_path?: string
+  storage?: {
+    snapshot_export_dir?: string
+  }
   runtime: {
     default_lang: string
     prefetch_window: number
@@ -408,8 +425,39 @@ export const api = {
       }),
     }),
 
-  exportSnapshot: () =>
-    requestJson<SnapshotResult>('/api/snapshot/export', { method: 'POST' }),
+  getAnkiPreviewTemplate: (lang: string) =>
+    requestJson<AnkiPreviewTemplate>(`/api/anki/preview-template?lang=${encodeURIComponent(lang)}`),
+
+  previewProposalFields: (
+    proposalId: string,
+    overrides?: {
+      definition?: string
+      ipa?: string
+      word_audio_uri?: string | null
+      example_text?: string
+      example_translation?: string
+      example_audio_uri?: string | null
+    },
+  ) =>
+    requestJson<{ proposal_id: string; note_type: string; fields: Record<string, string> }>(
+      `/api/proposals/${proposalId}/preview-fields`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(overrides ?? {}),
+      },
+    ),
+
+  exportSnapshot: (exportDir?: string) =>
+    requestJson<SnapshotResult>('/api/snapshot/export', {
+      method: 'POST',
+      ...(exportDir !== undefined
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ export_dir: exportDir || null }),
+          }
+        : {}),
+    }),
 
   getConfig: () => requestJson<SanitizedAppConfig>('/api/config'),
 

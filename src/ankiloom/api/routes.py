@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 import sqlite3
 import time
 from pathlib import Path
@@ -13,9 +14,15 @@ from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
+from ankiloom.anki.provisioner import (
+    ANKILOOM_BASIC_CSS,
+    ANKILOOM_BASIC_MODEL,
+    ANKILOOM_BASIC_TEMPLATES,
+)
 from ankiloom.anki.sync_service import PushSummary
 from ankiloom.config_manager import ConfigValidationError
 from ankiloom.db.connection import open_sqlite_sync
+from ankiloom.dict_engine.raw_index import RawDictStore
 from ankiloom.llm.client import LLMFormatError, LLMRequestError
 from ankiloom.media.resolver import MediaNotFoundError
 from ankiloom.models import (
@@ -60,6 +67,20 @@ class TTSPreviewRequest(BaseModel):
     text: str = Field(min_length=1)
     lang: str = "en"
     voice: str | None = None
+
+
+class PreviewFieldsRequest(BaseModel):
+    definition: str | None = None
+    ipa: str | None = None
+    word_audio_uri: str | None = None
+    example_text: str | None = None
+    example_translation: str | None = None
+    example_audio_uri: str | None = None
+
+
+class SnapshotExportRequest(BaseModel):
+    export_dir: str | None = None
+    decks: list[str] | None = None
 
 
 class ProposalListResponse(BaseModel):
@@ -920,14 +941,220 @@ async def anki_resolve_conflict(body: ResolveConflictRequest, request: Request) 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/snapshot/export", response_model=SnapshotResult)
-async def snapshot_export(request: Request) -> SnapshotResult:
+def _read_optional_template_file(file_path: str | None, *, base_dir: Path | None) -> str | None:
+    if not file_path or not file_path.strip():
+        return None
+    raw_p = Path(file_path.strip()).expanduser()
+    candidates = [raw_p]
+    if not raw_p.is_absolute() and base_dir is not None:
+        candidates.insert(0, base_dir / raw_p)
+    for cand in candidates:
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8")
+    return None
+
+
+@router.get("/dicts/{dict_id}/assets/{asset_path:path}")
+async def get_dict_companion_asset(dict_id: str, asset_path: str, request: Request) -> Response:
+    """Serve read-only companion CSS/JS/image assets from a dictionary's assets_dir or MDD media."""
     container = _get_container(request)
+    source = container.config.dictionaries.get_source(dict_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Dictionary '{dict_id}' not found")
+
+    cleaned_rel = asset_path.replace("\\", "/").lstrip("/")
+    if not cleaned_rel or ".." in cleaned_rel.split("/"):
+        raise HTTPException(status_code=403, detail="Invalid asset path")
+
+    guessed_type, _ = mimetypes.guess_type(cleaned_rel)
+    if cleaned_rel.lower().endswith(".css"):
+        media_type = "text/css; charset=utf-8"
+    elif cleaned_rel.lower().endswith(".js"):
+        media_type = "application/javascript; charset=utf-8"
+    else:
+        media_type = guessed_type or "application/octet-stream"
+
+    if source.assets_dir:
+        base_dir = Path(source.assets_dir).expanduser().resolve()
+        if base_dir.is_dir():
+            target = (base_dir / cleaned_rel).resolve()
+            if not target.is_relative_to(base_dir):
+                raise HTTPException(status_code=403, detail="Path traversal rejected")
+            if target.is_file():
+                return Response(
+                    content=target.read_bytes(),
+                    media_type=media_type,
+                    headers={"Cache-Control": "public, max-age=3600"},
+                )
+
+    sqlite_path = Path(source.raw_sqlite_path)
+    if sqlite_path.is_file():
+        store = RawDictStore(sqlite_path, dict_id=source.id)
+        blob = await store.get_media(cleaned_rel)
+        if blob is not None:
+            return Response(
+                content=blob,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+
+    raise HTTPException(status_code=404, detail=f"Asset '{cleaned_rel}' not found for '{dict_id}'")
+
+
+@router.get("/anki/preview-template")
+async def get_anki_preview_template(
+    request: Request,
+    lang: Annotated[str, Query()] = "en",
+) -> dict[str, Any]:
+    """Resolve Anki card template & CSS for live preview:
+    1. YAML `anki.mappings.<lang>.preview` (inline or local file)
+    2. Live AnkiConnect `modelTemplates` + `modelStyling` when note_type != AnkiLoom_Basic
+    3. Built-in `AnkiLoom_Basic` fallback
+    """
+    container = _get_container(request)
+    mapping = container.config.anki.mapping_for_lang(lang)
+    base_dir = (
+        container.config_manager.write_path.parent
+        if container.config_manager.write_path is not None
+        else Path.cwd()
+    )
+
+    builtin_front = ANKILOOM_BASIC_TEMPLATES[0]["Front"]
+    builtin_back = ANKILOOM_BASIC_TEMPLATES[0]["Back"]
+    builtin_css = ANKILOOM_BASIC_CSS
+
+    # Priority 1: Explicit YAML preview config
+    preview_cfg = mapping.preview
+    if preview_cfg is not None:
+        cfg_front = preview_cfg.front or _read_optional_template_file(
+            preview_cfg.front_file, base_dir=base_dir
+        )
+        cfg_back = preview_cfg.back or _read_optional_template_file(
+            preview_cfg.back_file, base_dir=base_dir
+        )
+        cfg_css = preview_cfg.css or _read_optional_template_file(
+            preview_cfg.css_file, base_dir=base_dir
+        )
+        if cfg_front is not None or cfg_back is not None or cfg_css is not None:
+            return {
+                "lang": lang.strip().lower() or "en",
+                "note_type": mapping.note_type,
+                "card_name": preview_cfg.card_name or "Custom",
+                "source": "config",
+                "front": cfg_front if cfg_front is not None else builtin_front,
+                "back": cfg_back if cfg_back is not None else builtin_back,
+                "css": cfg_css if cfg_css is not None else builtin_css,
+                "fields": mapping.fields,
+            }
+
+    # Priority 2: Live AnkiConnect template fetch for non-builtin note types
+    if mapping.note_type and mapping.note_type != ANKILOOM_BASIC_MODEL:
+        try:
+            templates, styling = await asyncio.wait_for(
+                asyncio.gather(
+                    container.anki_client.model_templates(mapping.note_type),
+                    container.anki_client.model_styling(mapping.note_type),
+                ),
+                timeout=2.0,
+            )
+            if templates:
+                preferred_name = preview_cfg.card_name if preview_cfg else None
+                chosen_name = (
+                    preferred_name
+                    if (preferred_name and preferred_name in templates)
+                    else next(iter(templates))
+                )
+                chosen = templates[chosen_name]
+                front = chosen.get("Front") or chosen.get("qfmt") or builtin_front
+                back = chosen.get("Back") or chosen.get("afmt") or builtin_back
+                return {
+                    "lang": lang.strip().lower() or "en",
+                    "note_type": mapping.note_type,
+                    "card_name": chosen_name,
+                    "source": "anki",
+                    "front": front,
+                    "back": back,
+                    "css": styling or builtin_css,
+                    "fields": mapping.fields,
+                }
+        except (TimeoutError, AnkiOfflineError, AnkiRpcError):
+            pass
+
+    # Priority 3: Built-in AnkiLoom_Basic fallback
+    return {
+        "lang": lang.strip().lower() or "en",
+        "note_type": mapping.note_type or ANKILOOM_BASIC_MODEL,
+        "card_name": ANKILOOM_BASIC_TEMPLATES[0]["Name"],
+        "source": "builtin",
+        "front": builtin_front,
+        "back": builtin_back,
+        "css": builtin_css,
+        "fields": mapping.fields,
+    }
+
+
+@router.post("/proposals/{proposal_id}/preview-fields")
+async def preview_proposal_fields(
+    proposal_id: str,
+    request: Request,
+    body: Annotated[PreviewFieldsRequest | None, Body()] = None,
+) -> dict[str, Any]:
+    """Render Anki mapping fields via Jinja2 mapper for live WYSIWYG preview without uploading media."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    draft = proposal.model_copy(deep=True)
+    if body is not None:
+        if body.definition is not None:
+            draft.selected_fields.definition = body.definition
+        if body.ipa is not None:
+            draft.selected_fields.ipa = body.ipa
+        if body.word_audio_uri is not None:
+            draft.selected_fields.word_audio_uri = body.word_audio_uri or None
+        if body.example_text is not None:
+            draft.selected_fields.example_text = body.example_text
+        if body.example_translation is not None:
+            draft.selected_fields.example_translation = body.example_translation
+        if body.example_audio_uri is not None:
+            draft.selected_fields.example_audio_uri = body.example_audio_uri or None
+
+    media_preview_map: dict[str, str] = {}
+    if draft.selected_fields.word_audio_uri:
+        media_preview_map[draft.selected_fields.word_audio_uri] = (
+            draft.selected_fields.word_audio_uri
+        )
+    if draft.selected_fields.example_audio_uri:
+        media_preview_map[draft.selected_fields.example_audio_uri] = (
+            draft.selected_fields.example_audio_uri
+        )
+
+    mapping = container.config.anki.mapping_for_lang(draft.lang)
+    rendered = container.anki_sync.mapper.render_fields(
+        draft, mapping, media_filename_map=media_preview_map
+    )
+    return {"proposal_id": proposal_id, "note_type": mapping.note_type, "fields": rendered}
+
+
+@router.post("/snapshot/export", response_model=SnapshotResult)
+async def snapshot_export(
+    request: Request,
+    body: Annotated[SnapshotExportRequest | None, Body()] = None,
+) -> SnapshotResult:
+    container = _get_container(request)
+    custom_dir = body.export_dir.strip() if (body and body.export_dir) else None
+    custom_decks = body.decks if (body and body.decks) else None
     try:
-        return await container.snapshot_exporter.export_xlsx()
+        return await container.snapshot_exporter.export_xlsx(
+            decks=custom_decks,
+            export_dir=custom_dir,
+        )
     except AnkiOfflineError as exc:
         raise HTTPException(
             status_code=503, detail={"error_code": exc.error_code, "message": str(exc)}
         ) from exc
     except AnkiRpcError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"导出目录不可写：{exc}") from exc

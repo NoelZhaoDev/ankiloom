@@ -746,9 +746,35 @@ class DictionaryAggregator:
         self.sync_on_demand_options(proposal)
         return proposal
 
-    async def fetch_raw_html_entries(self, proposal: CardProposal) -> list[dict[str, str]]:
-        """Fetch unpolluted raw HTML from Raw Layer SQLite for the escape hatch drawer."""
-        results: list[dict[str, str]] = []
+    def _resolve_companion_assets(
+        self, source: DictionarySourceConfig
+    ) -> tuple[str, list[str], list[str]]:
+        """Discover companion CSS/JS asset URLs for a dictionary's raw HTML escape hatch."""
+        from urllib.parse import quote
+
+        base_url = f"/api/dicts/{quote(source.id, safe='')}/assets/"
+        css_files: list[str] = list(source.css_files)
+        js_files: list[str] = list(source.js_files)
+
+        if source.assets_dir:
+            assets_path = Path(source.assets_dir)
+            if assets_path.is_dir():
+                if not css_files:
+                    css_files = sorted(
+                        p.name for p in assets_path.iterdir() if p.is_file() and p.suffix.lower() == ".css"
+                    )
+                if not js_files:
+                    js_files = sorted(
+                        p.name for p in assets_path.iterdir() if p.is_file() and p.suffix.lower() == ".js"
+                    )
+
+        css_urls = [f"{base_url}{quote(name.lstrip('/'), safe='/')}" for name in css_files if name.strip()]
+        js_urls = [f"{base_url}{quote(name.lstrip('/'), safe='/')}" for name in js_files if name.strip()]
+        return base_url, css_urls, js_urls
+
+    async def fetch_raw_html_entries(self, proposal: CardProposal) -> list[dict[str, object]]:
+        """Fetch unpolluted raw HTML from Raw Layer SQLite + companion CSS/JS URLs for escape hatch."""
+        results: list[dict[str, object]] = []
         refs = proposal.raw_html_refs
         if not refs:
             for src in self.config.dictionaries.sources_for_lang(proposal.lang, enabled_only=True):
@@ -758,8 +784,16 @@ class DictionaryAggregator:
                 store = RawDictStore(sqlite_path, dict_id=src.id)
                 res = await store.lookup(proposal.selected_fields.headword)
                 if res.html and res.resolved_key:
+                    base_url, css_urls, js_urls = self._resolve_companion_assets(src)
                     results.append(
-                        {"dict_id": src.id, "entry_key": res.resolved_key, "html": res.html}
+                        {
+                            "dict_id": src.id,
+                            "entry_key": res.resolved_key,
+                            "html": res.html,
+                            "asset_base_url": base_url,
+                            "css_urls": css_urls,
+                            "js_urls": js_urls,
+                        }
                     )
             return results
 
@@ -772,11 +806,15 @@ class DictionaryAggregator:
             store = RawDictStore(src.raw_sqlite_path, dict_id=src.id)
             res = await store.lookup(ref.entry_key)
             if res.html:
+                base_url, css_urls, js_urls = self._resolve_companion_assets(src)
                 results.append(
                     {
                         "dict_id": src.id,
                         "entry_key": res.resolved_key or ref.entry_key,
                         "html": res.html,
+                        "asset_base_url": base_url,
+                        "css_urls": css_urls,
+                        "js_urls": js_urls,
                     }
                 )
         return results

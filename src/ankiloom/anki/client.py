@@ -81,6 +81,22 @@ class AnkiConnectClient:
     async def model_names(self) -> list[str]:
         return list(await self.invoke("modelNames") or [])
 
+    async def model_templates(self, model_name: str) -> dict[str, dict[str, str]]:
+        res = await self.invoke("modelTemplates", modelName=model_name)
+        if not isinstance(res, dict):
+            return {}
+        return {
+            str(name): {str(k): str(v) for k, v in tmpl.items()}
+            for name, tmpl in res.items()
+            if isinstance(tmpl, dict)
+        }
+
+    async def model_styling(self, model_name: str) -> str:
+        res = await self.invoke("modelStyling", modelName=model_name)
+        if isinstance(res, dict):
+            return str(res.get("css") or "")
+        return ""
+
     async def create_model(
         self,
         *,
