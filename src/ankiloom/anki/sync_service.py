@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -8,7 +9,7 @@ from pydantic import BaseModel, Field
 from ankiloom.anki.client import AnkiConnectClient, AnkiOfflineError, AnkiRpcError
 from ankiloom.anki.mapper import AnkiFieldMapper
 from ankiloom.anki.provisioner import AnkiProvisioner, ProvisionResult
-from ankiloom.config import AppConfig
+from ankiloom.config import AnkiMappingConfig, AppConfig
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.media.resolver import MediaNotFoundError, MediaResolver
 from ankiloom.models import (
@@ -40,8 +41,21 @@ class PushSummary(BaseModel):
     message: str = ""
 
 
+_SELECTED_FIELD_REF_RE = re.compile(r"\bselected_fields\.([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
 def _escape_anki_query(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _infer_anki_field_for_selected(
+    mapping: AnkiMappingConfig, attr_name: str, fallback: str
+) -> str:
+    """Resolve the Anki field name mapped to `selected_fields.<attr_name>`, falling back to default."""
+    for field_name, template_str in mapping.fields.items():
+        if attr_name in _SELECTED_FIELD_REF_RE.findall(template_str):
+            return field_name
+    return fallback
 
 
 class AnkiSyncService:
@@ -184,6 +198,13 @@ class AnkiSyncService:
                 summary.skipped_empty_count += 1
                 continue
 
+            ipa_field = _infer_anki_field_for_selected(mapping, "ipa", "IPA")
+            def_field = _infer_anki_field_for_selected(mapping, "definition", "Meaning")
+            ex_field = _infer_anki_field_for_selected(mapping, "example_text", "Sentence")
+            ex_trans_field = _infer_anki_field_for_selected(
+                mapping, "example_translation", "SentenceTrans"
+            )
+
             proposal = CardProposal(
                 mode=ProposalMode.RELOOM,
                 lang=lang,
@@ -192,10 +213,10 @@ class AnkiSyncService:
                 anki_card_ids=card_ids,
                 selected_fields=SelectedFields(
                     headword=headword,
-                    ipa=_field_val("IPA"),
-                    definition=_field_val("Meaning"),
-                    example_text=_field_val("Sentence"),
-                    example_translation=_field_val("SentenceTrans"),
+                    ipa=_field_val(ipa_field),
+                    definition=_field_val(def_field),
+                    example_text=_field_val(ex_field),
+                    example_translation=_field_val(ex_trans_field),
                 ),
             )
             to_create.append(proposal)

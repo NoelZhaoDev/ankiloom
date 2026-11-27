@@ -163,6 +163,23 @@ class MDictHeader:
     raw_attrs: dict[str, str]
 
 
+@dataclass(frozen=True)
+class MDictProbeInfo:
+    path: str
+    is_mdd: bool
+    size_bytes: int
+    version: float
+    encoding: str
+    encrypted: int
+    title: str
+    num_entries: int
+    compression: str
+    supported: bool
+    note: str
+    sample_keys: list[str]
+    extension_counts: dict[str, int]
+
+
 class _BaseMDictReader:
     def __init__(self, path: str | Path, *, is_mdd: bool = False) -> None:
         self.path = Path(path)
@@ -367,6 +384,98 @@ class _BaseMDictReader:
                     trim = consumed_until - buf_start_offset
                     del buf[:trim]
                     buf_start_offset = consumed_until
+
+    def probe(self, *, sample_limit: int = 8) -> MDictProbeInfo:
+        """Inspect header, entry count, first-block compression, and key stats without scanning records."""
+        size_bytes = self.path.stat().st_size
+        ext_counts: dict[str, int] = {}
+        sample_keys: list[str] = []
+        compression = "unknown"
+        num_entries = 0
+        supported = True
+        note = "OK"
+
+        try:
+            with self.path.open("rb") as fh:
+                fh.seek(self._key_section_offset)
+                key_list = self._read_key_list(fh)
+                num_entries = len(key_list)
+                sample_keys = [k for _, k in key_list[:sample_limit]]
+
+                if self.is_mdd:
+                    for _, raw_k in key_list:
+                        cleaned = raw_k.replace("\\", "/").strip().lower()
+                        suffix = Path(cleaned).suffix or "(none)"
+                        ext_counts[suffix] = ext_counts.get(suffix, 0) + 1
+
+                num_record_blocks = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+                _num_rec_entries = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+                _record_info_size = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+                _record_blocks_size = struct.unpack(
+                    self._number_format, _read_exact(fh, self._number_width, self.path)
+                )[0]
+
+                # Skip record block size table to peek at the first record block's 4-byte compression tag
+                if num_record_blocks > 0:
+                    fh.seek(num_record_blocks * self._number_width * 2, 1)
+                    tag = fh.read(4)
+                    if tag == b"\x00\x00\x00\x00":
+                        compression = "none"
+                    elif tag == b"\x02\x00\x00\x00":
+                        compression = "zlib"
+                    elif tag == b"\x01\x00\x00\x00":
+                        compression = "lzo"
+                        supported = False
+                        note = (
+                            "LZO compression detected; convert to zlib or install python-lzo "
+                            "before indexing."
+                        )
+                    else:
+                        compression = f"unknown({tag.hex()})"
+                        supported = False
+                        note = f"Unsupported record block compression tag: {tag.hex()}"
+                else:
+                    compression = "empty"
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "LZO" in msg:
+                compression = "lzo"
+            supported = False
+            note = msg
+        except Exception as exc:
+            supported = False
+            note = str(exc)
+
+        if supported and self.header.version >= 3.0:
+            supported = False
+            note = f"MDict v{self.header.version} is not supported (only v1.2 / v2.0)."
+        elif supported and (self.header.encrypted & 1):
+            supported = False
+            note = "DRM/record-encrypted MDict (Encrypted=1) is not supported."
+
+        return MDictProbeInfo(
+            path=str(self.path),
+            is_mdd=self.is_mdd,
+            size_bytes=size_bytes,
+            version=self.header.version,
+            encoding=self.header.encoding,
+            encrypted=self.header.encrypted,
+            title=self.header.title,
+            num_entries=num_entries,
+            compression=compression,
+            supported=supported,
+            note=note,
+            sample_keys=sample_keys,
+            extension_counts=dict(
+                sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
+        )
 
 
 class MDXReader(_BaseMDictReader):

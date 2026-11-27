@@ -62,6 +62,27 @@ class FakeAnkiServer:
         if action == "modelNames":
             return httpx.Response(200, json={"result": sorted(self.models.keys()), "error": None})
 
+        if action == "modelFieldNames":
+            name = params["modelName"]
+            info = self.models.get(name, {})
+            fields = info.get("inOrderFields") or [
+                "Word",
+                "IPA",
+                "WordAudio",
+                "Meaning",
+                "Sentence",
+                "SentenceTrans",
+                "SentenceAudio",
+                "Notes",
+            ]
+            return httpx.Response(200, json={"result": fields, "error": None})
+
+        if action == "modelTemplates":
+            name = params["modelName"]
+            info = self.models.get(name, {})
+            templates = info.get("templates") or {"Recognition": {"Front": "{{Word}}", "Back": "{{Meaning}}"}}
+            return httpx.Response(200, json={"result": templates, "error": None})
+
         if action == "createModel":
             name = params["modelName"]
             if name in self.models:
@@ -545,3 +566,102 @@ async def test_deleted_anki_card_can_be_reimported_online_while_offline_enforces
     assert fb.imported_count == 0
     assert fb.skipped_duplicate_count == 1
     assert "Anki 离线" in fb.message
+
+
+@pytest.mark.asyncio
+async def test_custom_template_reloom_infers_mapped_fields_and_preserves_unmanaged(
+    tmp_path: Path,
+) -> None:
+    """Custom Anki Note Types prefill existing mapped fields on Re-loom and never touch private fields."""
+    from ankiloom.config import AnkiConfig, AnkiMappingConfig
+
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        ),
+        anki=AnkiConfig(
+            auto_provision=False,
+            mappings={
+                "en": AnkiMappingConfig(
+                    deck="MyVocab::English",
+                    note_type="MyCustomMining",
+                    dedup_field="Expression",
+                    tags=["ankiloom", "lang::en"],
+                    fields={
+                        "Expression": "{{ selected_fields.headword }}",
+                        "Reading": "{{ selected_fields.ipa }}",
+                        "Glossary": "{{ selected_fields.definition }}",
+                        "Context": "{{ selected_fields.example_text }}",
+                        "ContextTrans": "{{ selected_fields.example_translation }}",
+                    },
+                    reloom_updatable_fields=["Reading", "Glossary", "Context", "ContextTrans"],
+                )
+            },
+        ),
+    )
+    repo = WorkbenchRepo(cfg.storage.sqlite_state_db)
+    await repo.init_db()
+
+    server = FakeAnkiServer(decks=["MyVocab::English"], models=["MyCustomMining"])
+    # Existing card in user's custom 8-field template (including 3 private user fields)
+    server.notes[2001] = {
+        "noteId": 2001,
+        "modelName": "MyCustomMining",
+        "tags": ["lang::en", "book::dune"],
+        "fields": {
+            "Expression": {"value": "ephemeral", "order": 0},
+            "Reading": {"value": "/ɪˈfem.ər.əl/", "order": 1},
+            "Glossary": {"value": "old definition", "order": 2},
+            "Context": {"value": "old sentence", "order": 3},
+            "ContextTrans": {"value": "旧译文", "order": 4},
+            "Mnemonic": {"value": "MY HANDWRITTEN MNEMONIC", "order": 5},
+            "Screenshot": {"value": '<img src="ep01.jpg">', "order": 6},
+            "PersonalNotes": {"value": "NEVER OVERWRITE ME", "order": 7},
+        },
+        "cards": [6001],
+    }
+    server.cards[6001] = {
+        "cardId": 6001,
+        "note": 2001,
+        "deckName": "MyVocab::English",
+        "flags": 2,
+    }
+
+    client = _make_anki_client(cfg, server)
+    tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir)
+    media = MediaResolver(cfg, tts)
+    sync = AnkiSyncService(cfg, repo, media, client=client)
+
+    pulled = await sync.pull_flagged_for_reloom()
+    assert pulled.imported_count == 1
+    prop = await repo.get_proposal(pulled.proposal_ids[0])
+    assert prop is not None
+    assert prop.mode == ProposalMode.RELOOM
+    assert prop.selected_fields.headword == "ephemeral"
+    assert prop.selected_fields.ipa == "/ɪˈfem.ər.əl/"
+    assert prop.selected_fields.definition == "old definition"
+    assert prop.selected_fields.example_text == "old sentence"
+    assert prop.selected_fields.example_translation == "旧译文"
+
+    # Update definition/example and push back
+    prop.selected_fields.definition = "adj. 短暂的，转瞬即逝的"
+    prop.selected_fields.example_text = "Fame in the digital age is often ephemeral."
+    prop.selected_fields.example_translation = "数字时代的名气往往转瞬即逝。"
+    prop.status = ProposalStatus.APPROVED
+    await repo.update_proposal(prop)
+
+    push_res = await sync.push_approved()
+    assert push_res.pushed_count == 1
+
+    # Verify ONLY whitelisted fields updated; private user fields & Expression remain intact
+    updated_fields = server.notes[2001]["fields"]
+    assert updated_fields["Glossary"]["value"] == "adj. 短暂的，转瞬即逝的"
+    assert updated_fields["Context"]["value"] == "Fame in the digital age is often ephemeral."
+    assert updated_fields["Mnemonic"]["value"] == "MY HANDWRITTEN MNEMONIC"
+    assert updated_fields["Screenshot"]["value"] == '<img src="ep01.jpg">'
+    assert updated_fields["PersonalNotes"]["value"] == "NEVER OVERWRITE ME"
+    assert server.cards[6001]["flags"] == 0
+

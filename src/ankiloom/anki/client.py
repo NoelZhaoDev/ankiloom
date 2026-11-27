@@ -81,6 +81,9 @@ class AnkiConnectClient:
     async def model_names(self) -> list[str]:
         return list(await self.invoke("modelNames") or [])
 
+    async def model_field_names(self, model_name: str) -> list[str]:
+        return list(await self.invoke("modelFieldNames", modelName=model_name) or [])
+
     async def model_templates(self, model_name: str) -> dict[str, dict[str, str]]:
         res = await self.invoke("modelTemplates", modelName=model_name)
         if not isinstance(res, dict):
