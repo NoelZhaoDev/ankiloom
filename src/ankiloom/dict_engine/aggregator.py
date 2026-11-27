@@ -16,6 +16,7 @@ from ankiloom.llm.client import LLMClient
 from ankiloom.models import (
     CandidatePool,
     CardProposal,
+    DefinitionCandidate,
     ExampleCandidate,
     OnDemandDictInfo,
     OnDemandEnrichResult,
@@ -320,18 +321,30 @@ class DictionaryAggregator:
                     seen_prons.add(dedup_key)
                     pronunciations.append(p)
 
-        # Definitions: union ordered by definition priority
+        # Definitions: union ordered by definition priority (with per-source provenance)
         definitions: list[str] = []
+        definition_items: list[DefinitionCandidate] = []
         seen_defs: set[str] = set()
+        source_by_id = {s.id: s for s in enabled_sources}
         for sid in def_order:
             entry = parsed_by_id.get(sid)
             if not entry:
                 continue
+            src_cfg = source_by_id.get(sid)
+            src_label = src_cfg.label if src_cfg else sid
             for d in entry.definitions:
                 cleaned = d.strip()
                 if cleaned and cleaned not in seen_defs:
                     seen_defs.add(cleaned)
                     definitions.append(cleaned)
+                    definition_items.append(
+                        DefinitionCandidate(
+                            text=cleaned,
+                            source=sid,
+                            source_dict=sid,
+                            source_label=src_label,
+                        )
+                    )
 
         # Examples: union + normalized dedup (prefer audio_uri, then higher priority) + priority/audio sort
         ex_rank = {sid: idx for idx, sid in enumerate(ex_order)}
@@ -429,6 +442,14 @@ class DictionaryAggregator:
                     seen_prons.add(dedup_key)
                     pronunciations.append(existing_p)
 
+        for existing_d in proposal.candidates.definition_items:
+            if existing_d.source_dict in existing_on_demand_ids:
+                cleaned = existing_d.text.strip()
+                if cleaned and cleaned not in seen_defs:
+                    seen_defs.add(cleaned)
+                    definitions.append(cleaned)
+                    definition_items.append(existing_d)
+
         for existing_ref in proposal.raw_html_refs:
             if existing_ref.dict_id in existing_on_demand_ids and not any(
                 r.dict_id == existing_ref.dict_id and r.entry_key == existing_ref.entry_key
@@ -440,6 +461,7 @@ class DictionaryAggregator:
             pronunciations=pronunciations,
             examples=examples,
             definitions=definitions,
+            definition_items=definition_items,
         )
         proposal.raw_html_refs = raw_html_refs
 
@@ -492,6 +514,11 @@ class DictionaryAggregator:
             lang, triggered_ids=already_triggered
         )
 
+        preserved_on_demand_fields = {
+            k: list(v)
+            for k, v in proposal.parser_trace.on_demand_fields.items()
+            if k in existing_on_demand_ids and v
+        }
         proposal.parser_trace = ParserTrace(
             tier_used=tiers_used[0] if tiers_used else None,
             cache_hit=any_cache_hit and all_cache_hits and bool(parsed_by_id) and not pending_l3_dicts,
@@ -499,6 +526,7 @@ class DictionaryAggregator:
             open_raw_html=open_raw_html,
             sources_used=sources_used,
             pending_l3_dicts=pending_l3_dicts,
+            on_demand_fields=preserved_on_demand_fields,
         )
 
         if proposal.status == ProposalStatus.PENDING:
@@ -506,12 +534,26 @@ class DictionaryAggregator:
         return proposal
 
     async def enrich_on_demand(
-        self, proposal: CardProposal, dict_id: str
+        self,
+        proposal: CardProposal,
+        dict_id: str,
+        *,
+        fields: list[str] | None = None,
     ) -> OnDemandEnrichResult:
         """Manually trigger a single dictionary (typically on_demand) and incrementally merge.
 
         IRON RULE (Spec V1.1 §2 & §4): NEVER modify or overwrite proposal.selected_fields.
+        Supports optional granular `fields` subset: pronunciations | definitions | examples.
         """
+        valid_fields = {"pronunciations", "definitions", "examples"}
+        if fields:
+            selected_fields_set = {f.strip().lower() for f in fields if f.strip()}
+            unknown = selected_fields_set - valid_fields
+            if unknown:
+                raise ValueError(f"Unsupported on-demand fields: {sorted(unknown)}")
+        else:
+            selected_fields_set = set(valid_fields)
+
         lang = proposal.lang.strip().lower()
         source = self.config.dictionaries.get_source(dict_id, lang=lang)
         if source is None:
@@ -542,58 +584,69 @@ class DictionaryAggregator:
                 proposal.parser_trace.open_raw_html = True
 
             # Merge pronunciations without clobbering existing ones
-            seen_prons = {
-                (p.value.strip(), p.audio_uri) for p in proposal.candidates.pronunciations
-            }
-            for p in entry.pronunciations:
-                key = (p.value.strip(), p.audio_uri)
-                if key not in seen_prons:
-                    seen_prons.add(key)
-                    proposal.candidates.pronunciations.append(p)
-                    added_prons.append(p)
+            if "pronunciations" in selected_fields_set:
+                seen_prons = {
+                    (p.value.strip(), p.audio_uri) for p in proposal.candidates.pronunciations
+                }
+                for p in entry.pronunciations:
+                    key = (p.value.strip(), p.audio_uri)
+                    if key not in seen_prons:
+                        seen_prons.add(key)
+                        proposal.candidates.pronunciations.append(p)
+                        added_prons.append(p)
 
-            # Merge definitions
-            seen_defs = {d.strip() for d in proposal.candidates.definitions}
-            for d in entry.definitions:
-                cleaned = d.strip()
-                if cleaned and cleaned not in seen_defs:
-                    seen_defs.add(cleaned)
-                    proposal.candidates.definitions.append(cleaned)
-                    added_defs.append(cleaned)
+            # Merge definitions (with per-source provenance)
+            if "definitions" in selected_fields_set:
+                seen_defs = {d.strip() for d in proposal.candidates.definitions}
+                for d in entry.definitions:
+                    cleaned = d.strip()
+                    if cleaned and cleaned not in seen_defs:
+                        seen_defs.add(cleaned)
+                        proposal.candidates.definitions.append(cleaned)
+                        proposal.candidates.definition_items.append(
+                            DefinitionCandidate(
+                                text=cleaned,
+                                source=source.id,
+                                source_dict=source.id,
+                                source_label=source.label,
+                            )
+                        )
+                        added_defs.append(cleaned)
 
             # Merge examples with normalized dedup (upgrade existing audio-less duplicate if new has audio)
-            existing_by_norm: dict[str, int] = {
-                normalize_example_text(ex.text): idx
-                for idx, ex in enumerate(proposal.candidates.examples)
-            }
-            existing_ids = {ex.id for ex in proposal.candidates.examples}
-            next_seq = len(proposal.candidates.examples) + 1
-            for ex in entry.examples:
-                norm_key = normalize_example_text(ex.text)
-                if not norm_key:
-                    continue
-                if norm_key in existing_by_norm:
-                    idx = existing_by_norm[norm_key]
-                    prev = proposal.candidates.examples[idx]
-                    if ex.audio_uri and not prev.audio_uri:
-                        upgraded = ex.model_copy(
-                            update={
-                                "id": prev.id,
-                                "translation": ex.translation or prev.translation,
-                            }
-                        )
-                        proposal.candidates.examples[idx] = upgraded
-                        added_exs.append(upgraded)
-                    continue
-                while f"ex_{next_seq}" in existing_ids:
+            if "examples" in selected_fields_set:
+                existing_by_norm: dict[str, int] = {
+                    normalize_example_text(ex.text): idx
+                    for idx, ex in enumerate(proposal.candidates.examples)
+                }
+                existing_ids = {ex.id for ex in proposal.candidates.examples}
+                next_seq = len(proposal.candidates.examples) + 1
+                for ex in entry.examples:
+                    norm_key = normalize_example_text(ex.text)
+                    if not norm_key:
+                        continue
+                    if norm_key in existing_by_norm:
+                        idx = existing_by_norm[norm_key]
+                        prev = proposal.candidates.examples[idx]
+                        if ex.audio_uri and not prev.audio_uri:
+                            upgraded = ex.model_copy(
+                                update={
+                                    "id": prev.id,
+                                    "translation": ex.translation or prev.translation,
+                                }
+                            )
+                            proposal.candidates.examples[idx] = upgraded
+                            added_exs.append(upgraded)
+                        continue
+                    while f"ex_{next_seq}" in existing_ids:
+                        next_seq += 1
+                    new_id = f"ex_{next_seq}"
+                    existing_ids.add(new_id)
                     next_seq += 1
-                new_id = f"ex_{next_seq}"
-                existing_ids.add(new_id)
-                next_seq += 1
-                new_ex = ex.model_copy(update={"id": new_id})
-                proposal.candidates.examples.append(new_ex)
-                existing_by_norm[norm_key] = len(proposal.candidates.examples) - 1
-                added_exs.append(new_ex)
+                    new_ex = ex.model_copy(update={"id": new_id})
+                    proposal.candidates.examples.append(new_ex)
+                    existing_by_norm[norm_key] = len(proposal.candidates.examples) - 1
+                    added_exs.append(new_ex)
 
             # Append raw_html_ref if not already present
             if entry.raw_html_ref is not None and not any(
@@ -605,6 +658,11 @@ class DictionaryAggregator:
 
         if source.id not in proposal.parser_trace.sources_used:
             proposal.parser_trace.sources_used.append(source.id)
+
+        existing_active = set(proposal.parser_trace.on_demand_fields.get(source.id, []))
+        proposal.parser_trace.on_demand_fields[source.id] = sorted(
+            existing_active | selected_fields_set
+        )
 
         self.sync_on_demand_options(proposal)
         if proposal.status == ProposalStatus.PENDING:
@@ -619,6 +677,74 @@ class DictionaryAggregator:
             added_examples=added_exs,
             added_count=len(added_prons) + len(added_defs) + len(added_exs),
         )
+
+    def remove_on_demand(
+        self,
+        proposal: CardProposal,
+        dict_id: str,
+        *,
+        fields: list[str] | None = None,
+    ) -> CardProposal:
+        """Persistently remove candidates contributed by an on_demand dictionary (all or subset of fields)."""
+        valid_fields = {"pronunciations", "definitions", "examples"}
+        if fields:
+            remove_set = {f.strip().lower() for f in fields if f.strip()}
+            unknown = remove_set - valid_fields
+            if unknown:
+                raise ValueError(f"Unsupported on-demand fields: {sorted(unknown)}")
+        else:
+            remove_set = set(valid_fields)
+
+        if "pronunciations" in remove_set:
+            proposal.candidates.pronunciations = [
+                p for p in proposal.candidates.pronunciations if p.source_dict != dict_id
+            ]
+
+        if "definitions" in remove_set:
+            removed_texts = {
+                d.text.strip()
+                for d in proposal.candidates.definition_items
+                if d.source_dict == dict_id
+            }
+            proposal.candidates.definition_items = [
+                d for d in proposal.candidates.definition_items if d.source_dict != dict_id
+            ]
+            if removed_texts:
+                still_present = {d.text.strip() for d in proposal.candidates.definition_items}
+                proposal.candidates.definitions = [
+                    d
+                    for d in proposal.candidates.definitions
+                    if d.strip() not in removed_texts or d.strip() in still_present
+                ]
+
+        if "examples" in remove_set:
+            proposal.candidates.examples = [
+                ex for ex in proposal.candidates.examples if ex.source_dict != dict_id
+            ]
+
+        prev_active = set(
+            proposal.parser_trace.on_demand_fields.get(
+                dict_id, list(valid_fields) if dict_id in proposal.parser_trace.sources_used else []
+            )
+        )
+        remaining = sorted(prev_active - remove_set)
+        if remaining:
+            proposal.parser_trace.on_demand_fields[dict_id] = remaining
+        else:
+            proposal.parser_trace.on_demand_fields.pop(dict_id, None)
+            proposal.parser_trace.sources_used = [
+                sid for sid in proposal.parser_trace.sources_used if sid != dict_id
+            ]
+            proposal.raw_html_refs = [
+                ref for ref in proposal.raw_html_refs if ref.dict_id != dict_id
+            ]
+            # Also clear triggered flag before syncing from sources_used
+            for opt in proposal.available_on_demand_dicts:
+                if opt.id == dict_id:
+                    opt.triggered = False
+
+        self.sync_on_demand_options(proposal)
+        return proposal
 
     async def fetch_raw_html_entries(self, proposal: CardProposal) -> list[dict[str, str]]:
         """Fetch unpolluted raw HTML from Raw Layer SQLite for the escape hatch drawer."""

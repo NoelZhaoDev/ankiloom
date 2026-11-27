@@ -66,6 +66,7 @@ interface ReviewStageProps {
   onEnrichOnDemand: (dictId: string, scope?: OnDemandModule | 'all') => void
   onPreviewCustomTts: (text: string, voice: string) => void
   onApplyCustomExample: (payload: {
+    candidateId?: string
     text: string
     translation: string
     voice: string
@@ -227,6 +228,8 @@ export function ReviewStage({
       const voice = editVoice || voiceOptions[0] || ttsDefaultVoice || 'en-GB-SoniaNeural'
       const audioUri = buildClientTtsUri(ttsEngine, voice, trimmed)
       await onApplyCustomExample({
+        candidateId:
+          editingExampleKey && editingExampleKey !== '__custom__' ? editingExampleKey : undefined,
         text: trimmed,
         translation: editTranslation.trim(),
         voice,
@@ -428,51 +431,63 @@ export function ReviewStage({
 
             <div className="flex flex-wrap items-center gap-2">
               {displayedPronunciations.length > 0 ? (
-                displayedPronunciations.slice(0, 12).map((pron, idx) => {
-                  const isSelected =
-                    pron.value === proposal.selected_fields.ipa &&
-                    (pron.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null)
-                  const sourceId = pron.source_dict || pron.source
-                  const sourceBadge = pron.source_label || sourceId
-                  const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
-
-                  return (
-                    <button
-                      key={`${sourceId}-${idx}`}
-                      type="button"
-                      onClick={() => onSelectPronunciation(pron)}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
-                        isSelected
-                          ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
-                          : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
-                      }`}
-                    >
-                      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
-                      {pron.variant && (
-                        <span
-                          className={`text-[10px] font-mono uppercase ${
-                            isSelected
-                              ? 'text-stone-300 dark:text-stone-600'
-                              : 'text-stone-400 dark:text-stone-500'
-                          }`}
-                        >
-                          {pron.variant}
-                        </span>
-                      )}
-                      <span className="font-mono">{pron.value || '(发音)'}</span>
-                      {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
-                      {sourceBadge && (
-                        <span
-                          className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
-                            isSelected ? colorStyle.selectedBadge : colorStyle.badge
-                          }`}
-                        >
-                          {sourceBadge}
-                        </span>
-                      )}
-                    </button>
+                (() => {
+                  const visibleProns = displayedPronunciations.slice(0, 12)
+                  const hasExactMatch = visibleProns.some(
+                    (p) =>
+                      p.value === proposal.selected_fields.ipa &&
+                      (p.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null),
                   )
-                })
+                  return visibleProns.map((pron, idx) => {
+                    const isSelected = hasExactMatch
+                      ? pron.value === proposal.selected_fields.ipa &&
+                        (pron.audio_uri ?? null) ===
+                          (proposal.selected_fields.word_audio_uri ?? null)
+                      : Boolean(pron.value) &&
+                        pron.value === proposal.selected_fields.ipa &&
+                        !pron.audio_uri
+                    const sourceId = pron.source_dict || pron.source
+                    const sourceBadge = pron.source_label || sourceId
+                    const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
+
+                    return (
+                      <button
+                        key={`${sourceId}-${idx}`}
+                        type="button"
+                        onClick={() => onSelectPronunciation(pron)}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                          isSelected
+                            ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
+                            : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
+                        }`}
+                      >
+                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
+                        {pron.variant && (
+                          <span
+                            className={`text-[10px] font-mono uppercase ${
+                              isSelected
+                                ? 'text-stone-300 dark:text-stone-600'
+                                : 'text-stone-400 dark:text-stone-500'
+                            }`}
+                          >
+                            {pron.variant}
+                          </span>
+                        )}
+                        <span className="font-mono">{pron.value || '(发音)'}</span>
+                        {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
+                        {sourceBadge && (
+                          <span
+                            className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                              isSelected ? colorStyle.selectedBadge : colorStyle.badge
+                            }`}
+                          >
+                            {sourceBadge}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })
+                })()
               ) : (
                 <span className="text-xs font-mono text-stone-400 dark:text-stone-500">
                   {proposal.selected_fields.ipa || '暂无音标候选'}

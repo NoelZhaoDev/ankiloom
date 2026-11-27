@@ -7,7 +7,6 @@ import {
   type CardProposal,
   type ExampleCandidate,
   type IntakeSummary,
-  type OnDemandEnrichResult,
   type PronunciationCandidate,
   type RawHtmlEntry,
 } from './api/client'
@@ -58,24 +57,20 @@ export default function App() {
   const [examplePage, setExamplePage] = useState(0)
   const [exampleSortMode, setExampleSortMode] = useState<ExampleSortMode>('mixed')
 
-  // Layout panels & overlays
+  // Layout panels & overlays (left rail collapsible even on wide >=1440px)
   const [intakeOpen, setIntakeOpen] = useState(false)
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false)
-  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false)
+  const [leftPaneOpen, setLeftPaneOpen] = useState(() => viewportTier === 'wide')
   const [rightPaneOpen, setRightPaneOpen] = useState(() => viewportTier !== 'narrow')
   const [referenceTab, setReferenceTab] = useState<ReferenceTab>('raw')
   const [rawEntries, setRawEntries] = useState<RawHtmlEntry[]>([])
   const [rawLoading, setRawLoading] = useState(false)
 
-  // TTS runtime config for client-side example TTS voice testing
+  // TTS runtime config for example TTS voice testing
   const [ttsEngine, setTtsEngine] = useState('edge_tts')
   const [ttsVoices, setTtsVoices] = useState<Record<string, string>>({})
 
-  // Client-side per-module on_demand toggle & rollback state (without mutating backend API contracts)
-  const [onDemandModulesByProposal, setOnDemandModulesByProposal] = useState<
-    Record<string, Record<string, OnDemandDictModuleState>>
-  >({})
-  const onDemandCacheRef = useRef<Record<string, Record<string, OnDemandEnrichResult>>>({})
+  // Rollback snapshots for reversing selected_fields when user toggles off an on_demand module
   const onDemandRollbackRef = useRef<Record<string, Record<string, OnDemandRollbackSnapshot>>>({})
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -109,12 +104,13 @@ export default function App() {
   // Synchronize default panel open/close when crossing responsive breakpoints
   useEffect(() => {
     if (viewportTier === 'wide') {
-      setQueueDrawerOpen(false)
+      setLeftPaneOpen(true)
       setRightPaneOpen(true)
     } else if (viewportTier === 'medium') {
+      setLeftPaneOpen(false)
       setRightPaneOpen(true)
     } else {
-      setQueueDrawerOpen(false)
+      setLeftPaneOpen(false)
       setRightPaneOpen(false)
     }
   }, [viewportTier])
@@ -310,40 +306,39 @@ export default function App() {
     return ids
   }, [currentProposal])
 
-  // Current proposal's per-dict on-demand module toggles
+  // Persistent per-dict on-demand module toggles backed directly by backend parser_trace.on_demand_fields
   const currentOnDemandState = useMemo(() => {
     if (!currentProposal) return {}
-    const overrides = onDemandModulesByProposal[currentProposal.proposal_id] ?? {}
+    const persistedMap = currentProposal.parser_trace.on_demand_fields ?? {}
     const merged: Record<string, OnDemandDictModuleState> = {}
     for (const opt of currentProposal.available_on_demand_dicts ?? []) {
-      merged[opt.id] = overrides[opt.id] ?? {
-        pronunciations: opt.triggered,
-        definitions: opt.triggered,
-        examples: opt.triggered,
+      const fields = persistedMap[opt.id]
+      if (Array.isArray(fields)) {
+        merged[opt.id] = {
+          pronunciations: fields.includes('pronunciations'),
+          definitions: fields.includes('definitions'),
+          examples: fields.includes('examples'),
+        }
+      } else {
+        merged[opt.id] = {
+          pronunciations: opt.triggered,
+          definitions: opt.triggered,
+          examples: opt.triggered,
+        }
       }
     }
     return merged
-  }, [currentProposal, onDemandModulesByProposal])
+  }, [currentProposal])
 
-  // Candidates filtered by per-module on-demand toggles + interleaved example sorting
   const displayedPronunciations = useMemo(() => {
     if (!currentProposal) return []
-    return currentProposal.candidates.pronunciations.filter((p) => {
-      const sid = p.source_dict || p.source
-      const state = currentOnDemandState[sid]
-      return state ? state.pronunciations : true
-    })
-  }, [currentOnDemandState, currentProposal])
+    return currentProposal.candidates.pronunciations
+  }, [currentProposal])
 
   const displayedExamples = useMemo(() => {
     if (!currentProposal) return []
-    const filtered = currentProposal.candidates.examples.filter((ex) => {
-      const sid = ex.source_dict || ex.source
-      const state = currentOnDemandState[sid]
-      return state ? state.examples : true
-    })
-    return orderExamples(filtered, exampleSortMode)
-  }, [currentOnDemandState, currentProposal, exampleSortMode])
+    return orderExamples(currentProposal.candidates.examples, exampleSortMode)
+  }, [currentProposal, exampleSortMode])
 
   const handleDefinitionBlur = useCallback(async () => {
     if (!currentProposal) return
@@ -359,11 +354,13 @@ export default function App() {
     async (pron: PronunciationCandidate) => {
       if (!currentProposal) return
       try {
-        const updated = await patchCurrent({
-          ipa: pron.value,
-          word_audio_uri: pron.audio_uri,
-        })
-        if (updated?.selected_fields.word_audio_uri) {
+        // If candidate has no audio_uri (e.g. text-only IPA), only update ipa so existing word audio is preserved
+        const patch: Parameters<typeof api.patchProposal>[1] =
+          pron.audio_uri !== null
+            ? { ipa: pron.value, word_audio_uri: pron.audio_uri }
+            : { ipa: pron.value }
+        const updated = await patchCurrent(patch)
+        if (pron.audio_uri && updated?.selected_fields.word_audio_uri) {
           playAudioUri(
             updated.selected_fields.word_audio_uri,
             'word',
@@ -408,16 +405,26 @@ export default function App() {
   )
 
   const handlePreviewCustomTts = useCallback(
-    (text: string, voice: string) => {
+    async (text: string, voice: string) => {
       if (!currentProposal || !text.trim()) return
-      const uri = buildClientTtsUri(ttsEngine, voice, text)
-      playAudioUri(uri, 'tts-preview', text.trim(), currentProposal.lang)
+      try {
+        const res = await api.previewTts({
+          text: text.trim(),
+          lang: currentProposal.lang,
+          voice,
+        })
+        playAudioUri(res.audio_uri, 'tts-preview', text.trim(), currentProposal.lang)
+      } catch {
+        const fallbackUri = buildClientTtsUri(ttsEngine, voice, text)
+        playAudioUri(fallbackUri, 'tts-preview', text.trim(), currentProposal.lang)
+      }
     },
     [currentProposal, playAudioUri, ttsEngine],
   )
 
   const handleApplyCustomExample = useCallback(
     async (payload: {
+      candidateId?: string
       text: string
       translation: string
       voice: string
@@ -425,15 +432,27 @@ export default function App() {
     }) => {
       if (!currentProposal) return
       try {
+        let finalAudioUri = payload.audioUri
+        try {
+          const synth = await api.previewTts({
+            text: payload.text,
+            lang: currentProposal.lang,
+            voice: payload.voice,
+          })
+          finalAudioUri = synth.audio_uri
+        } catch {
+          // Fallback to deterministic client URI if preview endpoint is unavailable
+        }
         const updated = await patchCurrent({
           example_text: payload.text,
           example_translation: payload.translation,
-          example_audio_uri: payload.audioUri,
+          example_audio_uri: finalAudioUri,
+          update_candidate_id: payload.candidateId,
         })
         if (updated?.selected_fields.example_audio_uri) {
           playAudioUri(
             updated.selected_fields.example_audio_uri,
-            'example',
+            payload.candidateId || 'example',
             payload.text,
             currentProposal.lang,
           )
@@ -483,34 +502,31 @@ export default function App() {
   }, [currentProposal, generatingExamples, showToast])
 
   // Update proposal status in-place and advance to next reviewable word in the batch
-  const advanceToNextReviewable = useCallback(
-    (updatedProposal: CardProposal) => {
-      setQueue((prev) => {
-        const nextQueue = prev.map((item) =>
-          item.proposal_id === updatedProposal.proposal_id ? updatedProposal : item,
-        )
-        const idx = nextQueue.findIndex((item) => item.proposal_id === updatedProposal.proposal_id)
-        let nextTarget: CardProposal | undefined
-        for (let i = idx + 1; i < nextQueue.length; i += 1) {
+  const advanceToNextReviewable = useCallback((updatedProposal: CardProposal) => {
+    setQueue((prev) => {
+      const nextQueue = prev.map((item) =>
+        item.proposal_id === updatedProposal.proposal_id ? updatedProposal : item,
+      )
+      const idx = nextQueue.findIndex((item) => item.proposal_id === updatedProposal.proposal_id)
+      let nextTarget: CardProposal | undefined
+      for (let i = idx + 1; i < nextQueue.length; i += 1) {
+        if (isReviewableStatus(nextQueue[i].status)) {
+          nextTarget = nextQueue[i]
+          break
+        }
+      }
+      if (!nextTarget) {
+        for (let i = 0; i < idx; i += 1) {
           if (isReviewableStatus(nextQueue[i].status)) {
             nextTarget = nextQueue[i]
             break
           }
         }
-        if (!nextTarget) {
-          for (let i = 0; i < idx; i += 1) {
-            if (isReviewableStatus(nextQueue[i].status)) {
-              nextTarget = nextQueue[i]
-              break
-            }
-          }
-        }
-        setActiveProposalId(nextTarget ? nextTarget.proposal_id : null)
-        return nextQueue
-      })
-    },
-    [],
-  )
+      }
+      setActiveProposalId(nextTarget ? nextTarget.proposal_id : null)
+      return nextQueue
+    })
+  }, [])
 
   const handleApprove = useCallback(async () => {
     if (!currentProposal) return
@@ -542,6 +558,47 @@ export default function App() {
       showToast(err instanceof Error ? err.message : '跳过失败', 'error')
     }
   }, [advanceToNextReviewable, currentProposal, showToast])
+
+  const handleDeleteProposal = useCallback(
+    async (proposalId: string) => {
+      try {
+        await api.deleteProposal(proposalId)
+        setQueue((prev) => {
+          const idx = prev.findIndex((p) => p.proposal_id === proposalId)
+          const next = prev.filter((p) => p.proposal_id !== proposalId)
+          setActiveProposalId((curr) => {
+            if (curr !== proposalId) return curr
+            if (next.length === 0) return null
+            const candidate = next[Math.min(Math.max(0, idx), next.length - 1)]
+            return candidate?.proposal_id ?? null
+          })
+          return next
+        })
+        showToast('已从队列移出该词条')
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '删除词条失败', 'error')
+      }
+    },
+    [showToast],
+  )
+
+  const handleClearSkipped = useCallback(async () => {
+    try {
+      const res = await api.clearProposalsByStatus('SKIPPED')
+      setQueue((prev) => {
+        const next = prev.filter((p) => p.status !== 'SKIPPED')
+        setActiveProposalId((curr) => {
+          if (curr && next.some((p) => p.proposal_id === curr)) return curr
+          const firstReviewable = next.find((p) => isReviewableStatus(p.status))
+          return firstReviewable ? firstReviewable.proposal_id : null
+        })
+        return next
+      })
+      showToast(`已清理 ${res.deleted_count} 条已跳过词条`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清理已跳过词条失败', 'error')
+    }
+  }, [showToast])
 
   const handleJumpProposal = useCallback(
     (delta: -1 | 1) => {
@@ -626,7 +683,7 @@ export default function App() {
     [currentProposal, refreshQueue, showToast],
   )
 
-  // Reversible per-module On-Demand enrichment (reuses existing POST /enrich/{dict_id} + PATCH)
+  // Persistent per-module On-Demand enrichment & rollback via POST / DELETE /enrich/{dict_id}
   const handleEnrichOnDemand = useCallback(
     async (dictId: string, scope: OnDemandModule | 'all' = 'all') => {
       if (!currentProposal || enrichingDictId) return
@@ -647,11 +704,6 @@ export default function App() {
           ? prevMod.pronunciations || prevMod.definitions || prevMod.examples
           : prevMod[scope]
 
-      const nextMod: OnDemandDictModuleState = { ...prevMod }
-      for (const m of targetModules) {
-        nextMod[m] = !isCurrentlyOn
-      }
-
       if (!onDemandRollbackRef.current[pid]) {
         onDemandRollbackRef.current[pid] = {}
       }
@@ -660,117 +712,107 @@ export default function App() {
       }
       const snap = onDemandRollbackRef.current[pid][dictId]
 
-      // --- Case 1: Toggling OFF (Rollback) ---
-      if (isCurrentlyOn) {
-        setOnDemandModulesByProposal((prev) => ({
-          ...prev,
-          [pid]: {
-            ...(prev[pid] ?? {}),
-            [dictId]: nextMod,
-          },
-        }))
-
-        const patchPayload: Parameters<typeof api.patchProposal>[1] = {}
-        let nextDefDraft: string | null = null
-
-        if (targetModules.includes('pronunciations')) {
-          const selectedFromDict = currentProposal.candidates.pronunciations.some(
-            (p) =>
-              (p.source_dict || p.source) === dictId &&
-              p.value === currentProposal.selected_fields.ipa &&
-              (p.audio_uri ?? null) === (currentProposal.selected_fields.word_audio_uri ?? null),
-          )
-          if (selectedFromDict && snap.ipa !== undefined) {
-            patchPayload.ipa = snap.ipa
-            patchPayload.word_audio_uri = snap.word_audio_uri ?? ''
-          }
-        }
-
-        if (targetModules.includes('definitions') && snap.appendedDefinitionBlock) {
-          if (definitionDraft.includes(snap.appendedDefinitionBlock)) {
-            nextDefDraft = definitionDraft
-              .replace(`\n${snap.appendedDefinitionBlock}`, '')
-              .replace(snap.appendedDefinitionBlock, '')
-              .trim()
-          } else if (snap.definitionBefore !== undefined) {
-            nextDefDraft = snap.definitionBefore
-          }
-          if (nextDefDraft !== null) {
-            setDefinitionDraft(nextDefDraft)
-            patchPayload.definition = nextDefDraft
-          }
-        }
-
-        if (targetModules.includes('examples')) {
-          const selectedExFromDict = currentProposal.candidates.examples.some(
-            (ex) =>
-              (ex.source_dict || ex.source) === dictId &&
-              ex.text === currentProposal.selected_fields.example_text,
-          )
-          if (selectedExFromDict && snap.example_text !== undefined) {
-            patchPayload.example_text = snap.example_text
-            patchPayload.example_translation = snap.example_translation ?? ''
-            patchPayload.example_audio_uri = snap.example_audio_uri ?? ''
-          }
-        }
-
-        if (Object.keys(patchPayload).length > 0) {
-          try {
-            await patchCurrent(patchPayload)
-          } catch {
-            // Non-fatal rollback sync
-          }
-        }
-
-        const scopeText =
-          scope === 'all'
-            ? '全部模块'
-            : scope === 'pronunciations'
-              ? '发音'
-              : scope === 'definitions'
-                ? '释义'
-                : '例句'
-        showToast(`已取消「${dictLabel}」的${scopeText}补充并回退`)
-        return
-      }
-
-      // --- Case 2: Toggling ON (Fetch once if needed, snapshot for rollback, enable requested module) ---
-      if (targetModules.includes('pronunciations') && snap.ipa === undefined) {
-        snap.ipa = currentProposal.selected_fields.ipa
-        snap.word_audio_uri = currentProposal.selected_fields.word_audio_uri
-      }
-      if (targetModules.includes('examples') && snap.example_text === undefined) {
-        snap.example_text = currentProposal.selected_fields.example_text
-        snap.example_translation = currentProposal.selected_fields.example_translation
-        snap.example_audio_uri = currentProposal.selected_fields.example_audio_uri
-      }
-
       setEnrichingDictId(dictId)
       try {
-        let enrichRes = onDemandCacheRef.current[pid]?.[dictId]
-        if (!enrichRes) {
-          enrichRes = await api.enrichProposalWithDict(pid, dictId)
-          if (!onDemandCacheRef.current[pid]) {
-            onDemandCacheRef.current[pid] = {}
-          }
-          onDemandCacheRef.current[pid][dictId] = enrichRes
-          setQueue((prev) =>
-            prev.map((item) =>
-              item.proposal_id === enrichRes!.proposal.proposal_id ? enrichRes!.proposal : item,
-            ),
+        if (isCurrentlyOn) {
+          // Persistent DELETE rollback
+          const updated = await api.removeProposalOnDemandDict(
+            pid,
+            dictId,
+            scope === 'all' ? undefined : targetModules,
           )
+          setQueue((prev) => prev.map((item) => (item.proposal_id === pid ? updated : item)))
+
+          const patchPayload: Parameters<typeof api.patchProposal>[1] = {}
+          if (targetModules.includes('pronunciations')) {
+            const selectedFromDict = currentProposal.candidates.pronunciations.some(
+              (p) =>
+                (p.source_dict || p.source) === dictId &&
+                p.value === currentProposal.selected_fields.ipa &&
+                (p.audio_uri ?? null) === (currentProposal.selected_fields.word_audio_uri ?? null),
+            )
+            if (selectedFromDict && snap.ipa !== undefined) {
+              patchPayload.ipa = snap.ipa
+              patchPayload.word_audio_uri = snap.word_audio_uri ?? ''
+            }
+          }
+
+          if (targetModules.includes('definitions') && snap.appendedDefinitionBlock) {
+            let nextDefDraft: string | null = null
+            if (definitionDraft.includes(snap.appendedDefinitionBlock)) {
+              nextDefDraft = definitionDraft
+                .replace(`\n${snap.appendedDefinitionBlock}`, '')
+                .replace(snap.appendedDefinitionBlock, '')
+                .trim()
+            } else if (snap.definitionBefore !== undefined) {
+              nextDefDraft = snap.definitionBefore
+            }
+            if (nextDefDraft !== null) {
+              setDefinitionDraft(nextDefDraft)
+              patchPayload.definition = nextDefDraft
+            }
+          }
+
+          if (targetModules.includes('examples')) {
+            const selectedExFromDict = currentProposal.candidates.examples.some(
+              (ex) =>
+                (ex.source_dict || ex.source) === dictId &&
+                ex.text === currentProposal.selected_fields.example_text,
+            )
+            if (selectedExFromDict && snap.example_text !== undefined) {
+              patchPayload.example_text = snap.example_text
+              patchPayload.example_translation = snap.example_translation ?? ''
+              patchPayload.example_audio_uri = snap.example_audio_uri ?? ''
+            }
+          }
+
+          if (Object.keys(patchPayload).length > 0) {
+            try {
+              await patchCurrent(patchPayload)
+            } catch {
+              // Non-fatal rollback sync
+            }
+          }
           if (rightPaneOpen) {
             void refreshRawHtmlFor(pid)
           }
+
+          const scopeText =
+            scope === 'all'
+              ? '全部模块'
+              : scope === 'pronunciations'
+                ? '发音'
+                : scope === 'definitions'
+                  ? '释义'
+                  : '例句'
+          showToast(`已取消「${dictLabel}」的${scopeText}补充并回退`)
+          return
         }
 
-        setOnDemandModulesByProposal((prev) => ({
-          ...prev,
-          [pid]: {
-            ...(prev[pid] ?? {}),
-            [dictId]: nextMod,
-          },
-        }))
+        // Snapshot before toggling ON
+        if (targetModules.includes('pronunciations') && snap.ipa === undefined) {
+          snap.ipa = currentProposal.selected_fields.ipa
+          snap.word_audio_uri = currentProposal.selected_fields.word_audio_uri
+        }
+        if (targetModules.includes('examples') && snap.example_text === undefined) {
+          snap.example_text = currentProposal.selected_fields.example_text
+          snap.example_translation = currentProposal.selected_fields.example_translation
+          snap.example_audio_uri = currentProposal.selected_fields.example_audio_uri
+        }
+
+        const enrichRes = await api.enrichProposalWithDict(
+          pid,
+          dictId,
+          scope === 'all' ? undefined : targetModules,
+        )
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.proposal_id === enrichRes.proposal.proposal_id ? enrichRes.proposal : item,
+          ),
+        )
+        if (rightPaneOpen) {
+          void refreshRawHtmlFor(pid)
+        }
 
         if (targetModules.includes('definitions') && enrichRes.added_definitions.length > 0) {
           const block = `[${enrichRes.dict_label}] ${enrichRes.added_definitions
@@ -789,15 +831,12 @@ export default function App() {
           }
         }
 
-        const matchedCount =
-          (targetModules.includes('pronunciations') ? enrichRes.added_pronunciations.length : 0) +
-          (targetModules.includes('definitions') ? enrichRes.added_definitions.length : 0) +
-          (targetModules.includes('examples') ? enrichRes.added_examples.length : 0)
-
-        if (matchedCount > 0) {
-          showToast(`已从「${enrichRes.dict_label}」补充 ${matchedCount} 条候选（再次点击可回退）`)
+        if (enrichRes.added_count > 0) {
+          showToast(
+            `已从「${enrichRes.dict_label}」补充 ${enrichRes.added_count} 条候选（再次点击可持久化撤回）`,
+          )
         } else {
-          showToast(`已开启「${enrichRes.dict_label}」对应模块视图`)
+          showToast(`「${enrichRes.dict_label}」未查到新的补充候选`, 'warn')
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : '按需词典补充失败', 'error')
@@ -883,11 +922,7 @@ export default function App() {
       onReplayWord: handlePlayWordAudio,
       onToggleRawHtml: handleToggleRawHtml,
       onFocusAnkiPreview: handleFocusAnkiPreview,
-      onToggleQueueRail: () => {
-        if (viewportTier !== 'wide') {
-          setQueueDrawerOpen((v) => !v)
-        }
-      },
+      onToggleQueueRail: () => setLeftPaneOpen((v) => !v),
       onGenerateExamples: handleGenerateExamples,
       onApprove: handleApprove,
       onSkip: handleSkip,
@@ -896,8 +931,8 @@ export default function App() {
           setSettingsDrawerOpen(false)
         } else if (intakeOpen) {
           setIntakeOpen(false)
-        } else if (queueDrawerOpen) {
-          setQueueDrawerOpen(false)
+        } else if (viewportTier !== 'wide' && leftPaneOpen) {
+          setLeftPaneOpen(false)
         } else if (viewportTier === 'narrow' && rightPaneOpen) {
           setRightPaneOpen(false)
         } else if (
@@ -930,7 +965,7 @@ export default function App() {
       handleSkip,
       handleToggleRawHtml,
       intakeOpen,
-      queueDrawerOpen,
+      leftPaneOpen,
       rightPaneOpen,
       settingsDrawerOpen,
       viewportTier,
@@ -953,10 +988,10 @@ export default function App() {
         ankiStatus={ankiStatus}
         busyAction={busyAction}
         viewportTier={viewportTier}
-        queueDrawerOpen={queueDrawerOpen}
+        queueDrawerOpen={leftPaneOpen}
         rightPaneOpen={rightPaneOpen}
         isDark={isDark}
-        onToggleQueueDrawer={() => setQueueDrawerOpen((v) => !v)}
+        onToggleQueueDrawer={() => setLeftPaneOpen((v) => !v)}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
         onToggleTheme={toggleTheme}
         onOpenIntake={() => setIntakeOpen(true)}
@@ -968,14 +1003,16 @@ export default function App() {
 
       {/* Responsive 3-Column Full-Viewport Workspace (Independent Scroll per Column) */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        {/* Left Column: Queue Rail (Docked >=1440px, Slide-Over Drawer <1440px) */}
+        {/* Left Column: Queue Rail (Docked & Collapsible >=1440px, Slide-Over Drawer <1440px) */}
         <QueueRail
           items={queue}
           activeProposalId={activeProposalId}
           variant={viewportTier === 'wide' ? 'docked' : 'drawer'}
-          open={viewportTier === 'wide' || queueDrawerOpen}
+          open={leftPaneOpen}
           onSelect={(pid) => setActiveProposalId(pid)}
-          onClose={() => setQueueDrawerOpen(false)}
+          onDeleteItem={(pid) => void handleDeleteProposal(pid)}
+          onClearSkipped={() => void handleClearSkipped()}
+          onClose={() => setLeftPaneOpen(false)}
         />
 
         {/* Center Column: Core Assembly Workbench */}
@@ -1015,7 +1052,7 @@ export default function App() {
           }}
           onGenerateExamples={handleGenerateExamples}
           onEnrichOnDemand={handleEnrichOnDemand}
-          onPreviewCustomTts={handlePreviewCustomTts}
+          onPreviewCustomTts={(text, voice) => void handlePreviewCustomTts(text, voice)}
           onApplyCustomExample={handleApplyCustomExample}
           onToggleRightPane={handleToggleRawHtml}
           onApprove={handleApprove}

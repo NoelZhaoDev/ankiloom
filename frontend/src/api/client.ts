@@ -41,6 +41,13 @@ export interface SelectedFields {
   extra: Record<string, unknown>
 }
 
+export interface DefinitionCandidate {
+  text: string
+  source: string
+  source_dict?: string
+  source_label?: string
+}
+
 export interface ParserTrace {
   tier_used: string | null
   cache_hit: boolean
@@ -48,6 +55,7 @@ export interface ParserTrace {
   open_raw_html: boolean
   sources_used?: string[]
   pending_l3_dicts?: string[]
+  on_demand_fields?: Record<string, string[]>
 }
 
 export interface CardProposal {
@@ -65,6 +73,7 @@ export interface CardProposal {
     pronunciations: PronunciationCandidate[]
     examples: ExampleCandidate[]
     definitions: string[]
+    definition_items?: DefinitionCandidate[]
   }
   raw_html_refs: { dict_id: string; entry_key: string }[]
   available_on_demand_dicts?: OnDemandDictInfo[]
@@ -285,11 +294,45 @@ export const api = {
   reaggregateProposal: (id: string) =>
     requestJson<CardProposal>(`/api/proposals/${id}/reaggregate`, { method: 'POST' }),
 
-  enrichProposalWithDict: (proposalId: string, dictId: string) =>
+  deleteProposal: (id: string) =>
+    requestJson<{ deleted: boolean; proposal_id: string }>(`/api/proposals/${id}`, {
+      method: 'DELETE',
+    }),
+
+  clearProposalsByStatus: (status: ProposalStatus) =>
+    requestJson<{ deleted_count: number; status: string }>(
+      `/api/proposals?status=${encodeURIComponent(status)}`,
+      { method: 'DELETE' },
+    ),
+
+  enrichProposalWithDict: (proposalId: string, dictId: string, fields?: string[]) =>
     requestJson<OnDemandEnrichResult>(
       `/api/proposals/${proposalId}/enrich/${encodeURIComponent(dictId)}`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        ...(fields
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ fields }),
+            }
+          : {}),
+      },
     ),
+
+  removeProposalOnDemandDict: (proposalId: string, dictId: string, fields?: string[]) => {
+    const qs = fields && fields.length > 0 ? `?fields=${encodeURIComponent(fields.join(','))}` : ''
+    return requestJson<CardProposal>(
+      `/api/proposals/${proposalId}/enrich/${encodeURIComponent(dictId)}${qs}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  previewTts: (payload: { text: string; lang: string; voice?: string }) =>
+    requestJson<{ audio_uri: string; voice: string; stream_url: string }>('/api/tts/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 
   getRawHtml: (id: string) =>
     requestJson<{ proposal_id: string; entries: RawHtmlEntry[] }>(`/api/proposals/${id}/raw-html`),
@@ -304,6 +347,7 @@ export const api = {
       example_text?: string
       example_translation?: string
       example_audio_uri?: string | null
+      update_candidate_id?: string
     },
   ) =>
     requestJson<CardProposal>(`/api/proposals/${id}`, {

@@ -95,10 +95,29 @@ class ExampleCandidate(BaseModel):
         return self
 
 
+class DefinitionCandidate(BaseModel):
+    text: str
+    source: str = ""
+    source_dict: str = ""
+    source_label: str = ""
+
+    @model_validator(mode="after")
+    def _sync_source_fields(self) -> DefinitionCandidate:
+        dict_id = (self.source_dict or self.source).strip()
+        self.source_dict = dict_id
+        self.source = dict_id
+        if not self.source_label.strip():
+            self.source_label = dict_id
+        else:
+            self.source_label = self.source_label.strip()
+        return self
+
+
 class CandidatePool(BaseModel):
     pronunciations: list[PronunciationCandidate] = Field(default_factory=list)
     examples: list[ExampleCandidate] = Field(default_factory=list)
     definitions: list[str] = Field(default_factory=list)
+    definition_items: list[DefinitionCandidate] = Field(default_factory=list)
 
 
 class SelectedFields(BaseModel):
@@ -131,6 +150,7 @@ class ParserTrace(BaseModel):
     open_raw_html: bool = False
     sources_used: list[str] = Field(default_factory=list)
     pending_l3_dicts: list[str] = Field(default_factory=list)
+    on_demand_fields: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class CardProposal(BaseModel):

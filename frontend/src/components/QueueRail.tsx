@@ -1,5 +1,13 @@
-import { useEffect, useMemo, useRef } from 'react'
-import { Flag, ListChecks, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Eye,
+  EyeOff,
+  Flag,
+  ListChecks,
+  PanelLeftClose,
+  Trash2,
+  X,
+} from 'lucide-react'
 import type { CardProposal, ProposalStatus } from '../api/client'
 
 interface QueueRailProps {
@@ -8,7 +16,9 @@ interface QueueRailProps {
   variant: 'docked' | 'drawer'
   open: boolean
   onSelect: (proposalId: string) => void
-  onClose?: () => void
+  onDeleteItem: (proposalId: string) => void
+  onClearSkipped: () => void
+  onClose: () => void
 }
 
 function statusMeta(status: ProposalStatus): {
@@ -62,9 +72,12 @@ export function QueueRail({
   variant,
   open,
   onSelect,
+  onDeleteItem,
+  onClearSkipped,
   onClose,
 }: QueueRailProps) {
-  const activeItemRef = useRef<HTMLButtonElement | null>(null)
+  const [hideSkipped, setHideSkipped] = useState(false)
+  const activeItemRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     activeItemRef.current?.scrollIntoView({ block: 'nearest' })
@@ -86,7 +99,12 @@ export function QueueRail({
     return { pending, enriched, approved, skipped, errored, total: items.length }
   }, [items])
 
-  if (variant === 'drawer' && !open) {
+  const visibleItems = useMemo(
+    () => (hideSkipped ? items.filter((item) => item.status !== 'SKIPPED') : items),
+    [hideSkipped, items],
+  )
+
+  if (!open) {
     return null
   }
 
@@ -102,7 +120,7 @@ export function QueueRail({
           : 'relative z-30 w-[296px] max-w-[86vw] h-full border-r border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 shadow-2xl flex flex-col min-h-0'
       }
     >
-      {/* Header + Progress Summary */}
+      {/* Header + Collapse + Progress Summary */}
       <div className="shrink-0 border-b border-stone-200 dark:border-stone-800 px-3.5 py-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -114,16 +132,19 @@ export function QueueRail({
               {stats.total}
             </span>
           </div>
-          {variant === 'drawer' && onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              title="关闭队列 (Esc / Q)"
-              className="rounded p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 cursor-pointer"
-            >
+          <button
+            type="button"
+            onClick={onClose}
+            title="收起队列轨道 (Q)"
+            aria-label="收起队列轨道"
+            className="rounded p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 transition cursor-pointer shrink-0"
+          >
+            {variant === 'docked' ? (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            ) : (
               <X className="h-3.5 w-3.5" />
-            </button>
-          )}
+            )}
+          </button>
         </div>
 
         {/* Multi-segment progress bar */}
@@ -163,32 +184,49 @@ export function QueueRail({
             </span>
           )}
         </div>
+
+        {/* Queue Management Actions (Filter & Archive/Clear Skipped) */}
+        {stats.skipped > 0 && (
+          <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setHideSkipped((v) => !v)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-stone-500 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200 transition cursor-pointer"
+            >
+              {hideSkipped ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+              {hideSkipped ? `显示跳过 (${stats.skipped})` : '隐藏已跳过'}
+            </button>
+            <button
+              type="button"
+              onClick={onClearSkipped}
+              title="从本地队列永久清除全部已跳过词条（不影响 Anki）"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" />
+              清理跳过
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Scrollable Queue List */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
-        {items.length === 0 ? (
+        {visibleItems.length === 0 ? (
           <div className="py-10 px-3 text-center text-xs text-stone-400 dark:text-stone-500">
-            当前批次暂无词条
+            {items.length > 0 ? '已隐藏全部跳过词条' : '当前批次暂无词条'}
           </div>
         ) : (
-          items.map((item, idx) => {
+          visibleItems.map((item) => {
+            const origIdx = items.findIndex((x) => x.proposal_id === item.proposal_id)
             const isActive = item.proposal_id === activeProposalId
             const meta = statusMeta(item.status)
             const isDoneState = item.status === 'APPROVED' || item.status === 'SKIPPED'
 
             return (
-              <button
+              <div
                 key={item.proposal_id}
                 ref={isActive ? activeItemRef : null}
-                type="button"
-                onClick={() => {
-                  onSelect(item.proposal_id)
-                  if (variant === 'drawer' && onClose) {
-                    onClose()
-                  }
-                }}
-                className={`w-full text-left rounded-lg px-2.5 py-2 transition flex items-start gap-2 cursor-pointer border ${
+                className={`group rounded-lg transition flex items-start border ${
                   isActive
                     ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-200 dark:bg-stone-100 dark:text-stone-950 shadow-2xs'
                     : isDoneState
@@ -196,58 +234,83 @@ export function QueueRail({
                       : 'border-transparent hover:bg-stone-100/90 text-stone-800 dark:hover:bg-stone-800/80 dark:text-stone-100'
                 }`}
               >
-                <span
-                  title={meta.label}
-                  className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${meta.dotClass}`}
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span
-                      className={`text-xs font-semibold truncate ${
-                        item.status === 'SKIPPED' && !isActive ? 'line-through opacity-75' : ''
-                      }`}
-                    >
-                      {item.selected_fields.headword}
-                    </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {item.mode === 'reloom' && (
-                        <Flag
-                          className={`h-2.5 w-2.5 ${
-                            isActive ? 'text-amber-300 dark:text-amber-600' : 'text-amber-500'
-                          }`}
-                        />
-                      )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelect(item.proposal_id)
+                    if (variant === 'drawer') {
+                      onClose()
+                    }
+                  }}
+                  className="flex-1 min-w-0 text-left px-2.5 py-2 flex items-start gap-2 cursor-pointer"
+                >
+                  <span
+                    title={meta.label}
+                    className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${meta.dotClass}`}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5">
                       <span
-                        className={`text-[10px] font-mono tabular-nums ${
+                        className={`text-xs font-semibold truncate ${
+                          item.status === 'SKIPPED' && !isActive ? 'line-through opacity-75' : ''
+                        }`}
+                      >
+                        {item.selected_fields.headword}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {item.mode === 'reloom' && (
+                          <Flag
+                            className={`h-2.5 w-2.5 ${
+                              isActive ? 'text-amber-300 dark:text-amber-600' : 'text-amber-500'
+                            }`}
+                          />
+                        )}
+                        <span
+                          className={`text-[10px] font-mono tabular-nums ${
+                            isActive
+                              ? 'text-stone-300 dark:text-stone-600'
+                              : 'text-stone-400 dark:text-stone-500'
+                          }`}
+                        >
+                          #{origIdx + 1}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between gap-1.5">
+                      <span
+                        className={`text-[10px] truncate ${
                           isActive
                             ? 'text-stone-300 dark:text-stone-600'
                             : 'text-stone-400 dark:text-stone-500'
                         }`}
                       >
-                        #{idx + 1}
+                        {item.context_hint || item.selected_fields.ipa || item.lang.toUpperCase()}
+                      </span>
+                      <span
+                        className={`text-[10px] shrink-0 font-medium ${
+                          isActive ? 'text-stone-200 dark:text-stone-700' : meta.textClass
+                        }`}
+                      >
+                        {meta.label}
                       </span>
                     </div>
                   </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-1.5">
-                    <span
-                      className={`text-[10px] truncate ${
-                        isActive
-                          ? 'text-stone-300 dark:text-stone-600'
-                          : 'text-stone-400 dark:text-stone-500'
-                      }`}
-                    >
-                      {item.context_hint || item.selected_fields.ipa || item.lang.toUpperCase()}
-                    </span>
-                    <span
-                      className={`text-[10px] shrink-0 font-medium ${
-                        isActive ? 'text-stone-200 dark:text-stone-700' : meta.textClass
-                      }`}
-                    >
-                      {meta.label}
-                    </span>
-                  </div>
-                </div>
-              </button>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onDeleteItem(item.proposal_id)}
+                  title={`从队列删除「${item.selected_fields.headword}」`}
+                  aria-label={`删除 ${item.selected_fields.headword}`}
+                  className={`mt-1.5 mr-1.5 rounded p-1 opacity-0 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0 ${
+                    isActive
+                      ? 'text-stone-300 hover:bg-white/15 hover:text-white dark:text-stone-500 dark:hover:bg-stone-900/15 dark:hover:text-stone-950'
+                      : 'text-stone-400 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/70 dark:hover:text-rose-300'
+                  }`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
             )
           })
         )}
@@ -260,12 +323,10 @@ export function QueueRail({
           <span className="kbd-cap mr-1">↓</span>
           秒回切词
         </span>
-        {variant === 'drawer' && (
-          <span>
-            <span className="kbd-cap mr-1">Q</span>
-            收起
-          </span>
-        )}
+        <span>
+          <span className="kbd-cap mr-1">Q</span>
+          折叠
+        </span>
       </div>
     </aside>
   )

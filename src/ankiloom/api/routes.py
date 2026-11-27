@@ -6,8 +6,9 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -47,7 +48,18 @@ class ProposalUpdateRequest(BaseModel):
     example_text: str | None = None
     example_translation: str | None = None
     example_audio_uri: str | None = None
+    update_candidate_id: str | None = None
     extra: dict[str, Any] | None = None
+
+
+class OnDemandEnrichRequest(BaseModel):
+    fields: list[str] | None = None
+
+
+class TTSPreviewRequest(BaseModel):
+    text: str = Field(min_length=1)
+    lang: str = "en"
+    voice: str | None = None
 
 
 class ProposalListResponse(BaseModel):
@@ -514,9 +526,37 @@ async def enrich_proposal_full(proposal_id: str, request: Request) -> CardPropos
     return updated
 
 
+@router.delete("/proposals")
+async def clear_proposals_by_status(
+    request: Request,
+    status: Annotated[ProposalStatus, Query(description="Batch-delete proposals matching status")],
+) -> dict[str, Any]:
+    """Batch-delete queue proposals by status (e.g. SKIPPED) without affecting synced_headwords."""
+    if status == ProposalStatus.SYNCED:
+        raise HTTPException(
+            status_code=400, detail="Cannot batch-delete SYNCED history records via queue cleanup"
+        )
+    container = _get_container(request)
+    deleted_count = await container.workbench_repo.delete_proposals_by_status(status)
+    return {"deleted_count": deleted_count, "status": status.value}
+
+
+@router.delete("/proposals/{proposal_id}")
+async def delete_proposal(proposal_id: str, request: Request) -> dict[str, Any]:
+    """Remove a single proposal from the workbench queue without touching Anki or synced_headwords."""
+    container = _get_container(request)
+    deleted = await container.workbench_repo.delete_proposal(proposal_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    return {"deleted": True, "proposal_id": proposal_id}
+
+
 @router.post("/proposals/{proposal_id}/enrich/{dict_id}", response_model=OnDemandEnrichResult)
 async def enrich_proposal_with_dict(
-    proposal_id: str, dict_id: str, request: Request
+    proposal_id: str,
+    dict_id: str,
+    request: Request,
+    body: Annotated[OnDemandEnrichRequest | None, Body()] = None,
 ) -> OnDemandEnrichResult:
     """Trigger a single on_demand dictionary and merge incrementally without touching selected_fields."""
     container = _get_container(request)
@@ -525,7 +565,9 @@ async def enrich_proposal_with_dict(
         raise HTTPException(status_code=404, detail="Proposal not found")
 
     try:
-        result = await container.aggregator.enrich_on_demand(proposal, dict_id)
+        result = await container.aggregator.enrich_on_demand(
+            proposal, dict_id, fields=body.fields if body else None
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -535,6 +577,30 @@ async def enrich_proposal_with_dict(
     result.proposal = updated
     container.event_bus.publish(updated)
     return result
+
+
+@router.delete("/proposals/{proposal_id}/enrich/{dict_id}", response_model=CardProposal)
+async def remove_proposal_on_demand_dict(
+    proposal_id: str,
+    dict_id: str,
+    request: Request,
+    fields: Annotated[str | None, Query(description="Comma-separated modules to remove")] = None,
+) -> CardProposal:
+    """Persistently remove candidates contributed by an on_demand dictionary (all or subset)."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    parsed_fields = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
+    try:
+        proposal = container.aggregator.remove_on_demand(proposal, dict_id, fields=parsed_fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    updated = await container.workbench_repo.update_proposal(proposal)
+    container.event_bus.publish(updated)
+    return updated
 
 
 @router.get("/proposals/{proposal_id}/raw-html")
@@ -591,6 +657,16 @@ async def update_proposal_selection(
             proposal.selected_fields.example_translation = body.example_translation
         if body.example_audio_uri is not None:
             proposal.selected_fields.example_audio_uri = body.example_audio_uri or None
+        if body.update_candidate_id:
+            for cand in proposal.candidates.examples:
+                if cand.id == body.update_candidate_id:
+                    if body.example_text is not None:
+                        cand.text = body.example_text
+                    if body.example_translation is not None:
+                        cand.translation = body.example_translation
+                    if body.example_audio_uri is not None:
+                        cand.audio_uri = body.example_audio_uri or None
+                    break
 
     container.aggregator.sync_on_demand_options(proposal)
     return await container.workbench_repo.update_proposal(proposal)
@@ -719,6 +795,30 @@ async def stream_proposal_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/tts/preview")
+async def preview_tts(body: TTSPreviewRequest, request: Request) -> dict[str, Any]:
+    """Synthesize & cache TTS audio for arbitrary edited text + voice, returning deterministic URI."""
+    container = _get_container(request)
+    if not container.config.tts.enabled:
+        raise HTTPException(status_code=503, detail="TTS synthesis is disabled in configuration")
+    cleaned = body.text.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="TTS text cannot be empty")
+    resolved_voice = container.tts_service.resolve_voice(body.lang, body.voice)
+    try:
+        uri, _ = await container.tts_service.synthesize_for_text(
+            cleaned, lang=body.lang, voice=resolved_voice
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"TTS 合成失败：{exc}") from exc
+    stream_qs = urlencode({"uri": uri, "fallback_text": cleaned, "lang": body.lang})
+    return {
+        "audio_uri": uri,
+        "voice": resolved_voice,
+        "stream_url": f"/api/media/stream?{stream_qs}",
+    }
 
 
 @router.get("/media/stream")

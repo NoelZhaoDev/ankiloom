@@ -69,7 +69,7 @@ export function TopBar({
         ? `AnkiConnect 已连接 (${ankiStatus.connect_url})`
         : ankiStatus.message || 'AnkiConnect 离线 (E-ANKI-OFF)'
 
-  const showQueueToggle = viewportTier !== 'wide'
+  const showQueueToggle = viewportTier !== 'wide' || !queueDrawerOpen
 
   return (
     <header className="h-12 shrink-0 border-b border-stone-200 dark:border-stone-800 bg-white/95 dark:bg-stone-900/95 px-2.5 sm:px-4 backdrop-blur flex items-center justify-between gap-2 min-w-0">

@@ -280,6 +280,26 @@ class WorkbenchRepo:
             )
             await conn.commit()
 
+    async def delete_proposal(self, proposal_id: str) -> bool:
+        """Delete a single proposal from workbench queue without touching synced_headwords."""
+        async with open_sqlite_async(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM proposals WHERE proposal_id = ?",
+                (proposal_id,),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def delete_proposals_by_status(self, status: ProposalStatus) -> int:
+        """Batch-delete proposals by status (e.g. SKIPPED) without touching synced_headwords."""
+        async with open_sqlite_async(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM proposals WHERE status = ?",
+                (status.value,),
+            )
+            await conn.commit()
+            return cursor.rowcount
+
     async def get_active_reloom_note_ids(self) -> set[int]:
         async with open_sqlite_async(self.db_path) as conn:
             async with conn.execute(
