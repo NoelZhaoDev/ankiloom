@@ -450,16 +450,26 @@ async def list_proposals(
 
 
 @router.get("/proposals/{proposal_id}", response_model=CardProposal)
-async def get_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
-    """Fast path (P0): read deterministic L1/L2 + cache immediately, schedule P1 N+3 prefetch."""
+async def get_proposal_fast(
+    proposal_id: str,
+    request: Request,
+    reaggregate: Annotated[bool, Query()] = False,
+) -> CardProposal:
+    """Fast path (P0): read deterministic L1/L2 + cache immediately, schedule P1 N+3 prefetch.
+
+    When `reaggregate=true` (e.g. right after config hot-reload), re-runs fast L1/L2 + cache
+    aggregation under current config without clobbering existing user-edited selected_fields.
+    """
     container = _get_container(request)
     proposal = await container.workbench_repo.get_proposal(proposal_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
 
-    if proposal.status == ProposalStatus.PENDING:
+    if proposal.status == ProposalStatus.PENDING or reaggregate:
         proposal = await container.aggregator.enrich_proposal(proposal, allow_slow_l3=False)
         proposal = await container.workbench_repo.update_proposal(proposal)
+        if reaggregate:
+            container.event_bus.publish(proposal)
     else:
         container.aggregator.sync_on_demand_options(proposal)
 
@@ -474,6 +484,20 @@ async def get_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
 
     await container.scheduler.schedule_window_around(proposal_id)
     return proposal
+
+
+@router.post("/proposals/{proposal_id}/reaggregate", response_model=CardProposal)
+async def reaggregate_proposal_fast(proposal_id: str, request: Request) -> CardProposal:
+    """Re-aggregate an existing proposal under latest hot-reloaded config without blocking on L3."""
+    container = _get_container(request)
+    proposal = await container.workbench_repo.get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    proposal = await container.aggregator.enrich_proposal(proposal, allow_slow_l3=False)
+    updated = await container.workbench_repo.update_proposal(proposal)
+    container.event_bus.publish(updated)
+    return updated
 
 
 @router.post("/proposals/{proposal_id}/enrich", response_model=CardProposal)

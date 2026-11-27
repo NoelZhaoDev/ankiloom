@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -173,6 +175,28 @@ class TTSConfig(BaseModel):
     auto_generate_on_select: bool = True
 
 
+class RegexReplaceRule(BaseModel):
+    pattern: str = Field(min_length=1)
+    replace: str = ""
+
+    @model_validator(mode="after")
+    def _validate_regex(self) -> RegexReplaceRule:
+        try:
+            re.compile(self.pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern '{self.pattern}': {exc}") from exc
+        return self
+
+
+class FieldTransformConfig(BaseModel):
+    """Declarative YAML extraction & text-cleaning primitives (zero dict hardcoding)."""
+
+    multi_match: Literal["split", "join"] = "split"
+    join_with: str = " "
+    inherit_previous: bool = False
+    regex_rules: list[RegexReplaceRule] = Field(default_factory=list)
+
+
 class DictionarySourceConfig(BaseModel):
     id: str = Field(min_length=1)
     label: str = ""
@@ -183,6 +207,7 @@ class DictionarySourceConfig(BaseModel):
     raw_sqlite_path: str = Field(min_length=1)
     parser_version: str = "1.0.0"
     selectors: dict[str, str] = Field(default_factory=dict)
+    field_transforms: dict[str, FieldTransformConfig] = Field(default_factory=dict)
     regex_preserve_audio: str = r"sound://[^\"'\s]+"
 
     @model_validator(mode="after")
@@ -193,6 +218,26 @@ class DictionarySourceConfig(BaseModel):
         else:
             self.label = self.label.strip()
         return self
+
+    def effective_cache_version(self) -> str:
+        """Derive cache key version from parser_version + parse-affecting config fields.
+
+        Allows editing selectors / field_transforms / regex_preserve_audio in YAML to
+        invalidate ONLY the changed dictionary's cached entries without wiping dict_cache.db.
+        """
+        fingerprint_payload = {
+            "tier": self.tier,
+            "selectors": self.selectors,
+            "field_transforms": {
+                k: v.model_dump(mode="json")
+                for k, v in sorted(self.field_transforms.items())
+            },
+            "regex_preserve_audio": self.regex_preserve_audio,
+        }
+        digest = hashlib.sha256(
+            json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:10]
+        return f"{self.parser_version}#{digest}"
 
 
 class FieldPriorityConfig(BaseModel):
@@ -209,6 +254,7 @@ class FieldPriorityConfig(BaseModel):
 class LanguageDictionariesConfig(BaseModel):
     sources: list[DictionarySourceConfig] = Field(default_factory=list)
     field_priority: FieldPriorityConfig = Field(default_factory=FieldPriorityConfig)
+    example_sort_mode: Literal["by_priority", "interleave"] = "by_priority"
 
     @model_validator(mode="after")
     def _validate_unique_ids(self) -> LanguageDictionariesConfig:

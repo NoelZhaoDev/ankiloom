@@ -126,7 +126,8 @@ class DictionaryAggregator:
         allow_slow_l3: bool = True,
     ) -> _SourceParseOutcome:
         """Query single source via cache first, then Raw SQLite + tier parser."""
-        cached = await self.cache_repo.get(source.id, headword, source.parser_version)
+        cache_ver = source.effective_cache_version()
+        cached = await self.cache_repo.get(source.id, headword, cache_ver)
         if cached is not None:
             entry = _stamp_source_metadata(ParsedDictEntry.model_validate(cached), source)
             return _SourceParseOutcome(source=source, entry=entry, cache_hit=True)
@@ -162,7 +163,7 @@ class DictionaryAggregator:
             await self.cache_repo.set(
                 source.id,
                 headword,
-                source.parser_version,
+                cache_ver,
                 source.tier,
                 stamped.model_dump(mode="json"),
             )
@@ -381,6 +382,26 @@ class DictionaryAggregator:
             deduped_map.values(),
             key=lambda item: (item[0], 0 if item[2].audio_uri else 1, item[1]),
         )
+
+        # Optional per-language round-robin interleaving across dictionaries
+        lang_group = self.config.dictionaries.group_for_lang(lang)
+        if lang_group.example_sort_mode == "interleave" and len(sorted_items) > 1:
+            buckets: dict[int, list[tuple[int, int, ExampleCandidate]]] = {}
+            for item in sorted_items:
+                buckets.setdefault(item[0], []).append(item)
+            ordered_buckets = [buckets[rank_k] for rank_k in sorted(buckets)]
+            interleaved_items: list[tuple[int, int, ExampleCandidate]] = []
+            round_idx = 0
+            while True:
+                added_any = False
+                for bucket in ordered_buckets:
+                    if round_idx < len(bucket):
+                        interleaved_items.append(bucket[round_idx])
+                        added_any = True
+                if not added_any:
+                    break
+                round_idx += 1
+            sorted_items = interleaved_items
 
         examples: list[ExampleCandidate] = []
         seen_norm_examples: set[str] = set()

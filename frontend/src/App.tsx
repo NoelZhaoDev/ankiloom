@@ -824,16 +824,21 @@ export default function App() {
       await refreshTtsConfig()
       if (currentProposal) {
         try {
-          const refreshed = await api.getProposal(currentProposal.proposal_id)
+          const refreshed = await api.getProposal(currentProposal.proposal_id, {
+            reaggregate: true,
+          })
           setQueue((prev) =>
             prev.map((item) => (item.proposal_id === refreshed.proposal_id ? refreshed : item)),
           )
+          if (rightPaneOpen) {
+            void refreshRawHtmlFor(refreshed.proposal_id)
+          }
         } catch {
           // Non-fatal
         }
       }
     },
-    [currentProposal, refreshAnkiStatus, refreshTtsConfig, showToast],
+    [currentProposal, refreshAnkiStatus, refreshRawHtmlFor, refreshTtsConfig, rightPaneOpen, showToast],
   )
 
   const handleToggleRawHtml = useCallback(() => {

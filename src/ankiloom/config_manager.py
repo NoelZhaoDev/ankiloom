@@ -303,9 +303,18 @@ class ConfigManager:
                             del sel_map[k]
                     for k, v in src_in["selectors"].items():
                         sel_map[k] = v
+                if "field_transforms" in src_in and isinstance(
+                    src_in["field_transforms"], Mapping
+                ):
+                    # Preserve existing YAML field_transforms unless explicitly non-empty or already present
+                    if src_in["field_transforms"] or "field_transforms" in node:
+                        node["field_transforms"] = src_in["field_transforms"]
 
                 new_sources_seq.append(node)
             existing_group["sources"] = new_sources_seq
+
+            if "example_sort_mode" in group_in and group_in["example_sort_mode"]:
+                existing_group["example_sort_mode"] = group_in["example_sort_mode"]
 
             if "field_priority" in group_in and isinstance(group_in["field_priority"], Mapping):
                 fp_map = existing_group.get("field_priority")

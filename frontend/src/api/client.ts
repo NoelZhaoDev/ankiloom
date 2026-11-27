@@ -277,7 +277,13 @@ export const api = {
     return requestJson<ProposalListResponse>(`/api/proposals${suffix}`)
   },
 
-  getProposal: (id: string) => requestJson<CardProposal>(`/api/proposals/${id}`),
+  getProposal: (id: string, opts?: { reaggregate?: boolean }) => {
+    const suffix = opts?.reaggregate ? '?reaggregate=true' : ''
+    return requestJson<CardProposal>(`/api/proposals/${id}${suffix}`)
+  },
+
+  reaggregateProposal: (id: string) =>
+    requestJson<CardProposal>(`/api/proposals/${id}/reaggregate`, { method: 'POST' }),
 
   enrichProposalWithDict: (proposalId: string, dictId: string) =>
     requestJson<OnDemandEnrichResult>(
