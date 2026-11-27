@@ -150,7 +150,7 @@ parser_trace:
 | 当前状态 | 触发事件 | 前置条件（Guard） | 系统动作 | 目标状态 | 失败回滚策略 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 外部进料 | `INTAKE_IMPORT` | `headword` 非空；**Anki 在线时**未命中「本地活跃队列（`PENDING`/`ENRICHED`/`APPROVED`）∪ Anki 实时 `findNotes`」（已在 Anki 删除的旧卡允许重导）；**Anki 离线时**须用户显式确认降级（`allow_offline_fallback=true`），方改用本地历史（含 `synced_headwords` 与 `SYNCED`）强行拦重 | 创建 `mode="create"` 提案写入 `workbench.db` | `PENDING` | 已存在词头自动跳过并汇总计数；Anki 离线且未确认降级时返回 `503 E-ANKI-OFF` 提醒先开启 Anki |
-| Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
+| Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，并按 `anki.mappings.<lang>.fields` 自动反推自定义模板字段名预填已有音标/释义/例句（兼容默认字段回退），创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
 | `PENDING` | `RUN_ENRICH` | 存在对应 `lang` 的启用词源 | 按语种分组执行四步多源调度（`always` 并行池 → `fallback` 条件兜底 → 暴露 `on_demand` 清单），并集去重与字段级择优后按单词典配置指纹缓存至 `dict_cache.db` | `ENRICHED` | 无词典命中或个别索引缺失时记录告警，仍置 `ENRICHED` 允许手填或 AI 造句 |
 | 任意活跃态 | `REAGGREGATE` | 配置热重载或显式触发 | 按最新配置重跑快路径聚合，更新候选池与按需列表，**严禁覆盖用户已手改的 `selected_fields`**，并广播 SSE | 保持原状态（`PENDING` 升 `ENRICHED`） | 不破坏已有 `selected_fields` |
 | `ENRICHED` 等 | `ON_DEMAND_ENRICH` | 指定 `dict_id` 归属当前 `lang` 且 `enabled == true` | 单独解析该词典并按可选 `fields`（`pronunciations`/`definitions`/`examples`）增量追加候选与 `raw_html_refs`，持久化记录至 `on_demand_fields`，**严禁覆盖 `selected_fields`**，广播 SSE | 保持原状态 | 索引缺失或未命中时返回空新增列表并记录告警，不影响已有候选与表单 |
@@ -167,7 +167,7 @@ parser_trace:
 
 ### 5.1 词典架构：无损原始索引 + 声明式配置封板 + 配置指纹缓存
 
-1. **Raw Layer（只读索引层）**：通过 CLI 预处理脚本将 `.mdx`/`.mdd` 转为本地只读 SQLite KV 库（保留原始 HTML、记录 `@@@LINK=` 跳转、索引音频 BLOB），**不做全量 HTML 清洗**。
+1. **Raw Layer（只读索引层）**：通过 CLI 预处理命令 `ankiloom index` 将 `.mdx`/`.mdd`（流式低内存，支持多卷 `.mdd` 选择性挂载）或 L1 `.jsonl`/`.ndjson` 转为本地只读 SQLite KV 库（保留原始 HTML、记录 `@@@LINK=` 跳转、索引音频 BLOB），**不做全量 HTML 清洗**。
 2. **Canonical Layer（三层降本提取 + 声明式 YAML 通用原语）**：
    * **L1（标准 JSON）**：直读 Kaikki（Wiktionary JSONL）、Yomitan 词典包等原生结构化词源。
    * **L2（配置驱动 CSS + `field_transforms` 封板）**：主力版权 MDX 通过 YAML CSS 选择器提取音标、释义、例句及绑定音频；**严禁在解析器代码中为特定词典编写特判补丁**，所有词典 DOM 怪癖（如日语多选择器合并、伪元素 `/` 符号补全、多词性子块音标继承）均由用户通过 `field_transforms` 通用原语在 `config.local.yaml` 中自助声明：
@@ -352,6 +352,19 @@ anki:
 | `GET /api/config/raw` & `PUT /api/config/raw` | 抽屉 Tab 2 原始 YAML 校验保存（V1.1） | 执行 `ruamel.yaml` 语法解析 + Pydantic Schema 强校验（含 `field_transforms.regex_rules` 正则编译校验）；失败返回 `422`（`E-CFG-YAML | E-CFG-SCHEMA`）绝不写盘，成功原子落盘并热重载 |
 | `POST /api/health/check` | 一键连通性自检（V1.1） | 并发探测（单项 3s 超时）AnkiConnect、TTS、各 LLM Provider 与各启用词典 SQLite 可读性 |
 
+### 5.5 CLI 诊断工具链与 AI 适配闭环契约（V1.2+）
+
+为降低配置驱动门槛并同时服务普通网页对话用户与 AI Coding Agent，CLI 提供以下只读探测、保结构瘦身与确定性验收接口（均通过 `uv run ankiloom <cmd>` 执行）：
+
+| CLI 子命令 | 用途 | 核心契约与边界 |
+| :--- | :--- | :--- |
+| `inspect-dict <path> [--json]` | 建库前词典兼容性预检 | 仅读头信息、键索引与首个记录块压缩标志（绝不全量解压记录块），输出 MDict 版本/编码/加密/压缩（拦截 LZO/DRM）、多卷 `.mdd` 扩展名分布（识别纯图大卷并建议 `--mdd`）及 `ffmpeg` 需求；亦支持 `.jsonl` 与已建 `.sqlite` |
+| `index <mdx\|jsonl> --out <sqlite> [--mdd ... \| --no-mdd]` | 构建只读 Raw Layer 索引 | 自动识别 `.jsonl`/`.ndjson` 走 `build_l1_json_sqlite`，`.mdx`/`.mdd` 走流式 `build_raw_sqlite` |
+| `dump-raw <sqlite> <headword> [--compact] [--max-chars 4500] [-o <path>]` | 导出纯净原始 HTML | 唯一可信的选择器编写输入源；`--compact` 剥离 `<script>`/`<style>`/base64 并折叠同签名重复兄弟节点（保留首个含 `sound://` 节点），100% 保留标签/类名/`sound://` 结构 |
+| `ai-brief <sqlite> --id <id> --lang <lang> [--label ...] [--role ...] [--word ...] [-o ./data/ai_brief_<id>.txt]` | 一键生成网页 AI 提示词包 | 全库跨步抽样（过滤缩写，`ja`/`zh`/`ko` 优先 CJK/假名，偏好含 `sound://` 的 1.5–14 KB 词条）+ DOM 瘦身 + 内置 1-Shot 范例与严格 YAML 输出模板，输出 ~10–12 KB 文件至 `.gitignore` 保护的 `./data/` |
+| `test-parse <dict_id> <words...> [-c cfg] [--lang] [--json]` | 确定性解析与音频验收 | 运行真实 `RawDictStore` + `L1`/`L2` 解析器，按 `entry_head`/`sense_block`/`example_block` 层次作用域统计 `selector_hits`（准确兼容 `:scope >`），并逐条校验 `mdd://` 音频在 SQLite `media` 表中的真实存在性（`mdd_exists`） |
+| `inspect-anki [-c cfg] [--model <NoteType>] [--json]` | 只读探查本机 Anki 结构 | 经 AnkiConnect 拉取 `deckNames`、`modelNames`、`modelFieldNames` 与 `modelTemplates` 模板名（标注首字段），用于自定义模板局部接管配置与 AI 映射输入 |
+
 ---
 
 ## 6. 极简单屏三栏响应式工作台、主题切换与键盘流契约（V1.2 UI）
@@ -461,3 +474,4 @@ Agent 交付各里程碑时必须提供可执行的自动化测试（`uv run pyt
 11. **声明式 `field_transforms` 与配置指纹自动缓存失效测试（V1.2）**：验证 `multi_match: join`、`regex_rules`（含非法正则 422 拦截）、`inherit_previous` 防空音标退化、多音标音频 1:1 配对、修改单本词典选择器不改 `parser_version` 即可失效该词典缓存且其余词典保持命中、`?reaggregate=true` 保护人工释义，以及 `example_sort_mode: interleave`。
 12. **队列删除安全边界、持久化按需撤回与 TTS 预览测试（V1.2）**：验证 `DELETE /api/proposals/{id}` 与 `DELETE /api/proposals?status=SKIPPED` 不删除 `synced_headwords` 且拒绝批量删 `SYNCED`；验证 `POST/DELETE /api/proposals/{id}/enrich/{dict_id}` 按模块独立持久化增删并正确同步 `triggered` 状态；验证 `POST /api/tts/preview` 合成并流式返回音频。
 13. **逃生舱配套资源代理、三级 Anki 模板预览与快照目录测试（V1.2）**：验证 `GET /api/dicts/{dict_id}/assets/{path}` 正常服务配套 CSS/JS、支持 MDD 回退并拦截路径穿越；验证 `/api/anki/preview-template` 按 YAML 配置 → AnkiConnect 实时拉取 → 内置 `AnkiLoom_Basic` 三级降级及 `/preview-fields` 实时渲染；验证 `POST /api/snapshot/export` 支持自定义 `export_dir` 与缺省回退。
+14. **CLI 诊断闭环、保结构 DOM 瘦身与自定义模板 Re-loom 测试（V1.2+）**：验证 `inspect-dict`（`.mdx`/`.mdd`/`.jsonl`/`.sqlite`）、`index` 自动支持 `.jsonl`、`dump-raw --compact` 折叠重复兄弟节点且保留 `sound://`、`ai-brief` 全库跨步抽样（含日语 CJK 优先）与 1-Shot 提示词生成、`test-parse --json` 分层 `selector_hits` 与 `mdd_exists` 校验、`inspect-anki`（Mock AnkiConnect），以及自定义多字段 Anki 模板 Re-loom 自动反填映射字段且严格保护私有字段零覆盖。
