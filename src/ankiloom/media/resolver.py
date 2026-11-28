@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 FfmpegDetectorFn = Callable[[], str | None]
 TranscoderFn = Callable[[bytes, str], Awaitable[bytes]]
+AnkiMediaFetcherFn = Callable[[str], Awaitable[bytes | None]]
 
 
 def detect_ffmpeg() -> str | None:
@@ -107,7 +108,7 @@ class MediaResolutionResult:
 
 
 class MediaResolver:
-    """Resolves virtual URIs (mdd://, tts://, local://) into audio bytes without unpacking .mdd."""
+    """Resolves virtual URIs (mdd://, tts://, local://, anki://) into audio bytes without unpacking .mdd."""
 
     def __init__(
         self,
@@ -116,11 +117,13 @@ class MediaResolver:
         *,
         ffmpeg_detector: FfmpegDetectorFn | None = None,
         transcoder: TranscoderFn | None = None,
+        anki_media_fetcher: AnkiMediaFetcherFn | None = None,
     ) -> None:
         self.config = config
         self.tts_service = tts_service
         self._detect_ffmpeg = ffmpeg_detector or detect_ffmpeg
         self._transcoder = transcoder or _default_ffmpeg_transcode_to_mp3
+        self._anki_media_fetcher = anki_media_fetcher
         self.transcode_cache_dir = Path(config.storage.tts_cache_dir) / "transcoded"
 
     def is_ffmpeg_available(self) -> bool:
@@ -140,6 +143,8 @@ class MediaResolver:
             return await self._resolve_tts(cleaned_uri, fallback_text=fallback_text)
         if cleaned_uri.startswith("local://"):
             return await self._resolve_local(cleaned_uri)
+        if cleaned_uri.startswith("anki://"):
+            return await self._resolve_anki(cleaned_uri)
         raise MediaNotFoundError(f"Unsupported media URI scheme: {cleaned_uri}")
 
     async def _fallback_to_tts(
@@ -334,5 +339,25 @@ class MediaResolver:
             data=data,
             content_type=content_type,
             anki_filename=anki_media_filename(uri, data, ext=ext),
+            resolved_uri=uri,
+        )
+
+    async def _resolve_anki(self, uri: str) -> MediaResolutionResult:
+        filename = uri[len("anki://") :].strip()
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+            raise MediaNotFoundError(f"Invalid Anki media filename: {uri}")
+        if self._anki_media_fetcher is None:
+            raise MediaNotFoundError(f"Anki media fetcher unavailable for {uri}")
+        try:
+            data = await self._anki_media_fetcher(filename)
+        except Exception as exc:
+            raise MediaNotFoundError(f"Failed to retrieve Anki media '{filename}': {exc}") from exc
+        if not data:
+            raise MediaNotFoundError(f"Anki media file not found: {filename}")
+        _, content_type = detect_audio_format(data)
+        return MediaResolutionResult(
+            data=data,
+            content_type=content_type,
+            anki_filename=filename,
             resolved_uri=uri,
         )

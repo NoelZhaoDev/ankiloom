@@ -10,7 +10,7 @@ from ankiloom.config import AppConfig
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.dict_engine.aggregator import DictionaryAggregator
 from ankiloom.media.tts import TTSService
-from ankiloom.models import ProposalStatus
+from ankiloom.models import ProposalMode, ProposalStatus
 from ankiloom.scheduler.sse import ProposalEventBus
 
 logger = logging.getLogger(__name__)
@@ -108,16 +108,19 @@ class PrefetchScheduler:
         idx = ids.index(current_proposal_id)
         scheduled_p1: list[str] = []
 
-        # P1: N+1 .. N+prefetch_window (dict aggregation + first-example TTS)
+        # P1: N+1 .. N+prefetch_window (dict aggregation + first-example TTS for CREATE proposals)
         for next_p in proposals[idx + 1 : idx + 1 + window]:
-            if next_p.status == ProposalStatus.PENDING or (
-                next_p.selected_fields.example_text and not next_p.selected_fields.example_audio_uri
-            ):
+            needs_tts = (
+                next_p.mode != ProposalMode.RELOOM
+                and bool(next_p.selected_fields.example_text)
+                and not next_p.selected_fields.example_audio_uri
+            )
+            if next_p.status == ProposalStatus.PENDING or needs_tts:
                 if self.enqueue(
                     next_p.proposal_id,
                     priority=PrefetchPriority.P1_WINDOW,
                     allow_slow_l3=True,
-                    presynthesize_first_tts=True,
+                    presynthesize_first_tts=(next_p.mode != ProposalMode.RELOOM),
                 ):
                     scheduled_p1.append(next_p.proposal_id)
 
@@ -153,8 +156,10 @@ class PrefetchScheduler:
                 changed = True
 
             # P1 window pre-synthesizes first example TTS so switching words is <20ms
+            # Never auto-overwrite Re-loom cards' existing/empty example audio in background
             if (
                 job.presynthesize_first_tts
+                and proposal.mode != ProposalMode.RELOOM
                 and self.config.tts.enabled
                 and self.config.tts.auto_generate_on_select
                 and proposal.selected_fields.example_text.strip()

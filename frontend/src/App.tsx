@@ -455,6 +455,67 @@ export default function App() {
     playAudioUri(uri, 'word', currentProposal.selected_fields.headword, currentProposal.lang)
   }, [currentProposal, playAudioUri, showToast])
 
+  const handleRestoreReloomPronunciation = useCallback(async () => {
+    if (!currentProposal || currentProposal.mode !== 'reloom') return
+    const orig = currentProposal.selected_fields.extra?.reloom_original as
+      | { ipa?: string; word_audio_uri?: string | null }
+      | undefined
+    if (!orig) return
+    try {
+      const patch: Parameters<typeof api.patchProposal>[1] = {
+        word_audio_uri: orig.word_audio_uri ?? '',
+      }
+      if (typeof orig.ipa === 'string' && orig.ipa.trim()) {
+        patch.ipa = orig.ipa
+      }
+      const updated = await patchCurrent(patch)
+      if (updated) {
+        setIpaDraft(updated.selected_fields.ipa)
+      }
+      if (orig.word_audio_uri) {
+        playAudioUri(
+          orig.word_audio_uri,
+          'word',
+          currentProposal.selected_fields.headword,
+          currentProposal.lang,
+        )
+      }
+      showToast('已恢复原卡单词发音（保持原样）')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '恢复原卡发音失败', 'error')
+    }
+  }, [currentProposal, patchCurrent, playAudioUri, showToast])
+
+  const handleRestoreReloomExample = useCallback(async () => {
+    if (!currentProposal || currentProposal.mode !== 'reloom') return
+    const orig = currentProposal.selected_fields.extra?.reloom_original as
+      | {
+          example_text?: string
+          example_translation?: string
+          example_audio_uri?: string | null
+        }
+      | undefined
+    if (!orig) return
+    try {
+      const updated = await patchCurrent({
+        example_text: orig.example_text ?? '',
+        example_translation: orig.example_translation ?? '',
+        example_audio_uri: orig.example_audio_uri ?? '',
+      })
+      if (updated?.selected_fields.example_audio_uri) {
+        playAudioUri(
+          updated.selected_fields.example_audio_uri,
+          'reloom-original-example',
+          updated.selected_fields.example_text,
+          updated.lang,
+        )
+      }
+      showToast('已恢复原卡例句与原音频（保持原样）')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '恢复原卡例句失败', 'error')
+    }
+  }, [currentProposal, patchCurrent, playAudioUri, showToast])
+
   const handleSelectExample = useCallback(
     async (ex: ExampleCandidate) => {
       if (!currentProposal) return
@@ -1153,6 +1214,8 @@ export default function App() {
           onApplyStructuredDefinition={handleApplyStructuredDefinition}
           onSelectPronunciation={handleSelectPronunciation}
           onPlayWordAudio={handlePlayWordAudio}
+          onRestoreReloomPronunciation={() => void handleRestoreReloomPronunciation()}
+          onRestoreReloomExample={() => void handleRestoreReloomExample()}
           onSelectExample={handleSelectExample}
           onReplayPrimary={handleReplayPrimary}
           onExamplePageChange={setExamplePage}

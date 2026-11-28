@@ -71,6 +71,8 @@ interface ReviewStageProps {
   onApplyStructuredDefinition: (val: string) => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
   onPlayWordAudio: () => void
+  onRestoreReloomPronunciation: () => void
+  onRestoreReloomExample: () => void
   onSelectExample: (ex: ExampleCandidate) => void
   onReplayPrimary: () => void
   onExamplePageChange: (page: number) => void
@@ -134,6 +136,8 @@ export function ReviewStage({
   onApplyStructuredDefinition,
   onSelectPronunciation,
   onPlayWordAudio,
+  onRestoreReloomPronunciation,
+  onRestoreReloomExample,
   onSelectExample,
   onReplayPrimary,
   onExamplePageChange,
@@ -235,11 +239,51 @@ export function ReviewStage({
   }
   const voiceOptions = getVoiceOptionsForLang(proposal.lang, ttsDefaultVoice)
 
+  const rawReloomOriginal =
+    proposal.mode === 'reloom' &&
+    proposal.selected_fields.extra &&
+    typeof proposal.selected_fields.extra === 'object'
+      ? (proposal.selected_fields.extra.reloom_original as
+          | {
+              ipa?: string
+              word_audio_uri?: string | null
+              definition?: string
+              example_text?: string
+              example_translation?: string
+              example_audio_uri?: string | null
+            }
+          | undefined)
+      : undefined
+  const reloomOriginal =
+    rawReloomOriginal && typeof rawReloomOriginal === 'object' ? rawReloomOriginal : null
+
+  const origPronIpa = reloomOriginal?.ipa?.trim() || ''
+  const origWordAudioUri = reloomOriginal?.word_audio_uri ?? null
+  const hasOriginalPron = Boolean(reloomOriginal && (origWordAudioUri || origPronIpa))
+  const isOriginalPronSelected =
+    hasOriginalPron &&
+    (origWordAudioUri
+      ? proposal.selected_fields.word_audio_uri === origWordAudioUri
+      : proposal.selected_fields.ipa.trim() === origPronIpa &&
+        !proposal.selected_fields.word_audio_uri)
+
+  const origExText = reloomOriginal?.example_text?.trim() || ''
+  const origExTrans = reloomOriginal?.example_translation?.trim() || ''
+  const origExAudio = reloomOriginal?.example_audio_uri ?? null
+  const hasOriginalExample = Boolean(reloomOriginal && (origExText || origExAudio))
+  const isUsingOriginalExample =
+    hasOriginalExample &&
+    proposal.selected_fields.example_text.trim() === origExText &&
+    proposal.selected_fields.example_translation.trim() === origExTrans &&
+    (proposal.selected_fields.example_audio_uri ?? null) === origExAudio
+
   const selectedMatchesAnyCandidate = displayedExamples.some(
     (e) => e.text === proposal.selected_fields.example_text,
   )
   const hasCustomAppliedExample =
-    Boolean(proposal.selected_fields.example_text.trim()) && !selectedMatchesAnyCandidate
+    !isUsingOriginalExample &&
+    Boolean(proposal.selected_fields.example_text.trim()) &&
+    !selectedMatchesAnyCandidate
 
   const openEditorFor = (key: string, initialText: string, initialTranslation: string) => {
     if (editingExampleKey === key) {
@@ -513,6 +557,36 @@ export function ReviewStage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {hasOriginalPron && (
+                <button
+                  type="button"
+                  onClick={onRestoreReloomPronunciation}
+                  title={
+                    origWordAudioUri
+                      ? '保持或恢复原 Anki 卡片的音标与单词发音并试听'
+                      : '恢复原 Anki 卡片的音标（原卡无单词音频）'
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                    isOriginalPronSelected
+                      ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
+                      : 'border-amber-300 dark:border-amber-700/80 bg-amber-50/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-950/70'
+                  }`}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full shrink-0 bg-amber-500" />
+                  <span className="font-mono">{origPronIpa || '原卡发音'}</span>
+                  {origWordAudioUri && <Volume2 className="h-3 w-3 opacity-75" />}
+                  <span
+                    className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                      isOriginalPronSelected
+                        ? 'border-amber-400/50 bg-amber-400/20 text-amber-200 dark:border-amber-700/40 dark:bg-amber-200 dark:text-amber-900'
+                        : 'border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200'
+                    }`}
+                  >
+                    {isOriginalPronSelected ? '原卡 · 保持原样' : '原卡'}
+                  </span>
+                </button>
+              )}
+
               {displayedPronunciations.length > 0 ? (
                 (() => {
                   // Group identical (source_dict, ipa value) entries sharing UK/US audios into one clean pill
@@ -667,11 +741,11 @@ export function ReviewStage({
                     )
                   })
                 })()
-              ) : (
+              ) : !hasOriginalPron ? (
                 <span className="text-xs font-mono text-stone-400 dark:text-stone-500">
                   {ipaDraft || '暂无音标候选，可直接在上方输入框手填'}
                 </span>
-              )}
+              ) : null}
             </div>
           </div>
         </section>
@@ -891,6 +965,145 @@ export function ReviewStage({
             </div>
           </div>
 
+          {/* Re-loom Original Anki Example Card (Keep Original or Restore with One Click) */}
+          {hasOriginalExample && (
+            <div
+              className={`rounded-xl border p-3 space-y-2 transition ${
+                isUsingOriginalExample
+                  ? 'border-amber-400 dark:border-amber-600 bg-amber-50/75 dark:bg-amber-950/35 ring-2 ring-amber-400/20'
+                  : 'border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-900/60'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded-full px-2 py-0.2 text-[10px] font-medium ${
+                        isUsingOriginalExample
+                          ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-stone-950'
+                          : 'bg-stone-200 dark:bg-stone-800 text-stone-700 dark:text-stone-300'
+                      }`}
+                    >
+                      {isUsingOriginalExample ? '原卡例句 · 保持原样' : '原卡例句（已切为新例句）'}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.2 text-[10px] font-medium ${
+                        origExAudio
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/80'
+                          : 'bg-stone-100 text-stone-500 border border-stone-200 dark:bg-stone-800 dark:text-stone-400 dark:border-stone-700'
+                      }`}
+                    >
+                      <Volume2 className="h-2.5 w-2.5" />
+                      {origExAudio ? '原卡音频' : '原卡无音频'}
+                    </span>
+                  </div>
+                  {origExText && (
+                    <p className="text-sm font-medium text-stone-900 dark:text-stone-100 leading-snug break-words">
+                      {origExText}
+                    </p>
+                  )}
+                  {origExTrans && (
+                    <p className="text-xs text-stone-600 dark:text-stone-300 leading-snug break-words">
+                      {origExTrans}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isUsingOriginalExample ? (
+                    <>
+                      {origExAudio && (
+                        <button
+                          type="button"
+                          onClick={onReplayPrimary}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/50 cursor-pointer"
+                        >
+                          <Volume2 className="h-3 w-3" />
+                          重播原音
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openEditorFor('__custom__', origExText, origExTrans)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        修改 / 转 TTS
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onRestoreReloomExample}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-950/60 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      恢复原卡例句
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isUsingOriginalExample && editingExampleKey === '__custom__' && (
+                <div className="pt-2 border-t border-amber-200/80 dark:border-amber-800/80 space-y-2">
+                  <textarea
+                    rows={2}
+                    value={editSentence}
+                    onChange={(e) => setEditSentence(e.target.value)}
+                    placeholder="编辑自定义例句内容..."
+                    className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={editTranslation}
+                    onChange={(e) => setEditTranslation(e.target.value)}
+                    placeholder="可选：编辑中文释义/译文..."
+                    className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <select
+                      value={editVoice}
+                      onChange={(e) => setEditVoice(e.target.value)}
+                      className="rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-mono text-stone-700 dark:text-stone-200"
+                    >
+                      {voiceOptions.map((v) => (
+                        <option key={v} value={v}>
+                          {formatVoiceOptionLabel(v, proposal.lang)}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!editSentence.trim()}
+                        onClick={() => onPreviewCustomTts(editSentence, editVoice)}
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-300 dark:border-sky-700 bg-white dark:bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Volume2 className="h-3 w-3" />
+                        试听 TTS
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!editSentence.trim() || applyingCustom}
+                        onClick={() => void handleApplyEdit()}
+                        className="inline-flex items-center gap-1 rounded-md bg-stone-900 dark:bg-stone-100 px-2.5 py-1 text-[11px] font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="h-3 w-3" />
+                        {applyingCustom ? '应用中...' : '应用到卡片'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingExampleKey(null)}
+                        className="rounded-md p-1 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Custom Applied Example Summary (when edited text differs from candidates) */}
           {hasCustomAppliedExample && (
             <div className="rounded-xl border border-sky-300 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 p-3 space-y-2">
@@ -898,7 +1111,12 @@ export function ReviewStage({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-1.5">
                     <span className="rounded-full bg-sky-600 text-white px-2 py-0.2 text-[10px] font-medium">
-                      当前自定义例句（TTS）
+                      {proposal.selected_fields.example_audio_uri?.startsWith('anki://')
+                        ? '当前例句（原卡音频）'
+                        : proposal.selected_fields.example_audio_uri?.startsWith('mdd://') ||
+                            proposal.selected_fields.example_audio_uri?.startsWith('local://')
+                          ? '当前例句（原生音频）'
+                          : '当前自定义例句（TTS）'}
                     </span>
                   </div>
                   <p className="text-sm font-medium text-stone-900 dark:text-stone-100 leading-snug">
@@ -1004,7 +1222,8 @@ export function ReviewStage({
           ) : (
             <div className="space-y-2">
               {visibleExamples.map((ex, idx) => {
-                const isSelected = proposal.selected_fields.example_text === ex.text
+                const isSelected =
+                  !isUsingOriginalExample && proposal.selected_fields.example_text === ex.text
                 const isNativeAudio =
                   Boolean(ex.audio_uri) &&
                   (ex.audio_uri!.startsWith('mdd://') || ex.audio_uri!.startsWith('local://'))

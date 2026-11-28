@@ -138,6 +138,16 @@ class AnkiConnectClient:
         res = await self.invoke("storeMediaFile", filename=filename, data=encoded)
         return str(res or filename)
 
+    async def retrieve_media_file(self, filename: str) -> bytes | None:
+        """Fetch raw bytes of an existing file from Anki's collection.media via AnkiConnect."""
+        res = await self.invoke("retrieveMediaFile", filename=filename)
+        if not res or not isinstance(res, str):
+            return None
+        try:
+            return base64.b64decode(res)
+        except Exception as exc:
+            raise AnkiRpcError("retrieveMediaFile", f"Invalid base64 payload: {exc}") from exc
+
     async def add_note(
         self,
         *,

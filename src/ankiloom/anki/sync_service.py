@@ -42,6 +42,10 @@ class PushSummary(BaseModel):
 
 
 _SELECTED_FIELD_REF_RE = re.compile(r"\bselected_fields\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_ANKI_SOUND_TAG_RE = re.compile(r"\[sound:([^\]]+)\]")
+_JINJA_EXPR_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+_JINJA_BLOCK_RE = re.compile(r"\{%.*?%\}", re.DOTALL)
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 
 def _escape_anki_query(value: str) -> str:
@@ -56,6 +60,84 @@ def _infer_anki_field_for_selected(
         if attr_name in _SELECTED_FIELD_REF_RE.findall(template_str):
             return field_name
     return fallback
+
+
+def _extract_first_anki_sound_uri(raw_val: str) -> str | None:
+    match = _ANKI_SOUND_TAG_RE.search(raw_val)
+    if not match:
+        return None
+    filename = match.group(1).strip()
+    return f"anki://{filename}" if filename else None
+
+
+def _strip_anki_sound_tags(raw_val: str) -> str:
+    return _ANKI_SOUND_TAG_RE.sub("", raw_val).strip()
+
+
+def _split_combined_example_field(raw_val: str, template_str: str) -> tuple[str, str]:
+    """Split a single Anki field that renders both example_text and example_translation.
+
+    Prevents Re-loom pull from copying the entire combined field into BOTH attributes,
+    which would otherwise duplicate the example and translation on re-render.
+    """
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return "", ""
+
+    text_span: tuple[int, int] | None = None
+    trans_span: tuple[int, int] | None = None
+    for expr_match in _JINJA_EXPR_RE.finditer(template_str):
+        refs = _SELECTED_FIELD_REF_RE.findall(expr_match.group(0))
+        if "example_text" in refs and text_span is None:
+            text_span = expr_match.span()
+        if "example_translation" in refs and trans_span is None:
+            trans_span = expr_match.span()
+
+    if text_span is None or trans_span is None:
+        return cleaned, ""
+
+    text_first = text_span[0] <= trans_span[0]
+    first_span, second_span = (text_span, trans_span) if text_first else (trans_span, text_span)
+
+    between_raw = template_str[first_span[1] : second_span[0]]
+    after_raw = template_str[second_span[1] :]
+    sep_prefix = _JINJA_BLOCK_RE.sub("", between_raw)
+    sep_suffix = _JINJA_BLOCK_RE.sub("", after_raw).strip()
+
+    def _strip_suffix(val: str) -> str:
+        s = val.strip()
+        if sep_suffix and s.endswith(sep_suffix):
+            return s[: -len(sep_suffix)].strip()
+        return s
+
+    part_a: str | None = None
+    part_b: str | None = None
+
+    if sep_prefix:
+        if _BR_TAG_RE.search(sep_prefix):
+            sep_norm = sep_prefix.strip()
+            pattern_parts = [re.escape(chunk) for chunk in _BR_TAG_RE.split(sep_norm)]
+            sep_regex = re.compile(r"<br\s*/?>".join(pattern_parts), re.IGNORECASE)
+            parts = sep_regex.split(cleaned, maxsplit=1)
+            if len(parts) == 2:
+                part_a = parts[0].strip()
+                part_b = _strip_suffix(parts[1])
+        else:
+            sep_candidates = [sep_prefix]
+            stripped_sep = sep_prefix.strip()
+            if stripped_sep and stripped_sep != sep_prefix:
+                sep_candidates.append(stripped_sep)
+            for cand in sep_candidates:
+                if cand in cleaned:
+                    left, right = cleaned.split(cand, 1)
+                    part_a = left.strip()
+                    part_b = _strip_suffix(right)
+                    break
+
+    if part_a is None or part_b is None:
+        return (cleaned, "") if text_first else ("", cleaned)
+
+    return (part_a, part_b) if text_first else (part_b, part_a)
 
 
 class AnkiSyncService:
@@ -222,11 +304,46 @@ class AnkiSyncService:
                 continue
 
             ipa_field = _infer_anki_field_for_selected(mapping, "ipa", "IPA")
+            word_audio_field = _infer_anki_field_for_selected(
+                mapping, "word_audio_uri", "WordAudio"
+            )
             def_field = _infer_anki_field_for_selected(mapping, "definition", "Meaning")
             ex_field = _infer_anki_field_for_selected(mapping, "example_text", "Sentence")
             ex_trans_field = _infer_anki_field_for_selected(
                 mapping, "example_translation", "SentenceTrans"
             )
+            ex_audio_field = _infer_anki_field_for_selected(
+                mapping, "example_audio_uri", "SentenceAudio"
+            )
+
+            raw_ipa = _field_val(ipa_field)
+            raw_word_audio = _field_val(word_audio_field)
+            raw_def = _field_val(def_field)
+            raw_ex_audio = _field_val(ex_audio_field)
+
+            word_audio_uri = _extract_first_anki_sound_uri(raw_word_audio)
+            example_audio_uri = _extract_first_anki_sound_uri(raw_ex_audio)
+            ipa_val = _strip_anki_sound_tags(raw_ipa) if ipa_field == word_audio_field else raw_ipa
+
+            if ex_field == ex_trans_field:
+                raw_ex_combined = _field_val(ex_field)
+                if ex_field == ex_audio_field:
+                    raw_ex_combined = _strip_anki_sound_tags(raw_ex_combined)
+                ex_template = mapping.fields.get(ex_field, "")
+                ex_text, ex_trans = _split_combined_example_field(raw_ex_combined, ex_template)
+            else:
+                raw_ex = _field_val(ex_field)
+                ex_text = _strip_anki_sound_tags(raw_ex) if ex_field == ex_audio_field else raw_ex
+                ex_trans = _field_val(ex_trans_field)
+
+            reloom_original: dict[str, Any] = {
+                "ipa": ipa_val,
+                "word_audio_uri": word_audio_uri,
+                "definition": raw_def,
+                "example_text": ex_text,
+                "example_translation": ex_trans,
+                "example_audio_uri": example_audio_uri,
+            }
 
             proposal = CardProposal(
                 mode=ProposalMode.RELOOM,
@@ -236,10 +353,13 @@ class AnkiSyncService:
                 anki_card_ids=card_ids,
                 selected_fields=SelectedFields(
                     headword=headword,
-                    ipa=_field_val(ipa_field),
-                    definition=_field_val(def_field),
-                    example_text=_field_val(ex_field),
-                    example_translation=_field_val(ex_trans_field),
+                    ipa=ipa_val,
+                    word_audio_uri=word_audio_uri,
+                    definition=raw_def,
+                    example_text=ex_text,
+                    example_translation=ex_trans,
+                    example_audio_uri=example_audio_uri,
+                    extra={"reloom_original": reloom_original},
                 ),
             )
             to_create.append(proposal)
@@ -263,6 +383,12 @@ class AnkiSyncService:
         ]
         for uri, fallback_text in media_pairs:
             if not uri or uri in filename_map:
+                continue
+            cleaned_uri = uri.strip()
+            if cleaned_uri.startswith("anki://"):
+                existing_name = cleaned_uri[len("anki://") :].strip()
+                if existing_name:
+                    filename_map[uri] = existing_name
                 continue
             try:
                 resolved = await self.media_resolver.resolve(

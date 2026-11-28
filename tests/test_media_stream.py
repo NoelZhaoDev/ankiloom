@@ -249,3 +249,32 @@ async def test_adts_aac_transcode_with_ffmpeg_and_passthrough_without(tmp_path: 
     assert aac_mp3_2.data == FAKE_TRANSCODED_MP3
     assert aac_mp3_2.transcoded is True
     assert transcode_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anki_uri_media_resolution_and_validation(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        storage=StorageConfig(
+            tts_cache_dir=str(tmp_path / "tts_cache"),
+            local_media_dir=str(tmp_path / "local_media"),
+        )
+    )
+    tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=_mock_tts_synthesizer)
+    stored = {"orig_audio.mp3": FAKE_MP3_WORD}
+
+    async def fake_anki_fetcher(filename: str) -> bytes | None:
+        return stored.get(filename)
+
+    resolver = MediaResolver(cfg, tts, anki_media_fetcher=fake_anki_fetcher)
+
+    res = await resolver.resolve("anki://orig_audio.mp3", fallback_text="record", lang="en")
+    assert res.data == FAKE_MP3_WORD
+    assert res.content_type == "audio/mpeg"
+    assert res.anki_filename == "orig_audio.mp3"
+    assert res.fallback_used is False
+
+    with pytest.raises(MediaNotFoundError):
+        await resolver.resolve("anki://missing.mp3", fallback_text="record", lang="en")
+
+    with pytest.raises(MediaNotFoundError):
+        await resolver.resolve("anki://../escape.mp3")

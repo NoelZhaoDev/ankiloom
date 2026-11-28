@@ -91,8 +91,12 @@ def build_container(
     resolved_llm = llm_client or LLMClient(config.llm)
     aggregator = DictionaryAggregator(config, cache_repo, llm_client=resolved_llm)
     resolved_tts = tts_service or TTSService(config.tts, config.storage.tts_cache_dir)
-    resolved_media = media_resolver or MediaResolver(config, resolved_tts)
     resolved_anki_client = anki_client or AnkiConnectClient(config.anki)
+    resolved_media = media_resolver or MediaResolver(
+        config,
+        resolved_tts,
+        anki_media_fetcher=resolved_anki_client.retrieve_media_file,
+    )
     anki_sync = AnkiSyncService(
         config,
         workbench_repo,

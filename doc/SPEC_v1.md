@@ -144,6 +144,7 @@ parser_trace:
 | `mdd://{dict_id}/{resource_path}` | 对应词典 SQLite 中的 MDD BLOB | `ankiloom_mdd_{md5前12位}.mp3`（`.spx`/`.aac` 按需转码，无 `ffmpeg` 时 `.aac` 保留 `.aac`） |
 | `tts://{engine}/{voice}/{text_hash}` | 本地 TTS 缓存目录（未命中时即时合成） | `ankiloom_tts_{md5前12位}.mp3` |
 | `local://{relative_path}` | 本地指定音频文件 | `ankiloom_loc_{md5前12位}.mp3` |
+| `anki://{filename}` | Anki `collection.media` 现有音频（经 AnkiConnect `retrieveMediaFile` 流式试听，缺失不降级 TTS） | 原样透传 `{filename}`（不重复调用 `storeMediaFile`） |
 
 ---
 
@@ -154,12 +155,12 @@ parser_trace:
 | 当前状态 | 触发事件 | 前置条件（Guard） | 系统动作 | 目标状态 | 失败回滚策略 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 外部进料 | `INTAKE_IMPORT` | `headword` 非空；**Anki 在线时**未命中「本地活跃队列（`PENDING`/`ENRICHED`/`APPROVED`）∪ Anki 实时 `findNotes`」（已在 Anki 删除的旧卡允许重导）；**Anki 离线时**须用户显式确认降级（`allow_offline_fallback=true`），方改用本地历史（含 `synced_headwords` 与 `SYNCED`）强行拦重 | 创建 `mode="create"` 提案写入 `workbench.db` | `PENDING` | 已存在词头自动跳过并汇总计数；Anki 离线且未确认降级时返回 `503 E-ANKI-OFF` 提醒先开启 Anki |
-| Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，并按 `anki.mappings.<lang>.fields` 自动反推自定义模板字段名预填已有音标/释义/例句（兼容默认字段回退），创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
+| Anki 旗标卡 | `PULL_FLAGGED` | AnkiConnect 在线，检索到带 `reloom_flag` 的卡片 | 读取词头与 `anki_note_id`，按 `anki.mappings.<lang>.fields` 反推字段名预填音标、释义、例句与原卡音频（`[sound:...]` → `anki://...`）；若例句与译文合并在同一字段则按模板分隔符拆分防复制追加，并记录 `extra.reloom_original` 快照，创建 `mode="reloom"` 提案 | `PENDING` | Anki 离线时提示 `E-ANKI-OFF` |
 | `PENDING` | `RUN_ENRICH` | 存在对应 `lang` 的启用词源 | 按语种分组执行四步多源调度（`always` 并行池 → `fallback` 条件兜底 → 暴露 `on_demand` 清单），并集去重与字段级择优后按单词典配置指纹缓存至 `dict_cache.db` | `ENRICHED` | 无词典命中或个别索引缺失时记录告警，仍置 `ENRICHED` 允许手填或 AI 造句 |
 | 任意活跃态 | `REAGGREGATE` | 配置热重载或显式触发 | 按最新配置重跑快路径聚合，更新候选池与按需列表，**严禁覆盖用户已手改的 `selected_fields`**，并广播 SSE | 保持原状态（`PENDING` 升 `ENRICHED`） | 不破坏已有 `selected_fields` |
 | `ENRICHED` 等 | `ON_DEMAND_ENRICH` | 指定 `dict_id` 归属当前 `lang` 且 `enabled == true` | 单独解析该词典并按可选 `fields`（`pronunciations`/`definitions`/`examples`）增量追加候选与 `raw_html_refs`，持久化记录至 `on_demand_fields`，**严禁覆盖 `selected_fields`**，广播 SSE | 保持原状态 | 索引缺失或未命中时返回空新增列表并记录告警，不影响已有候选与表单 |
 | `ENRICHED` 等 | `ON_DEMAND_REMOVE` | 提案存在该 `dict_id` 的按需补充数据 | 按可选 `fields` 持久化移除该词典贡献的对应模块候选；若所有模块均已移除则同步清理 `sources_used` / `raw_html_refs` 并重置 `triggered=false`，广播 SSE | 保持原状态 | 无副作用 |
-| `ENRICHED` / 回看态 | `USER_APPROVE` | 必填映射字段非空；若选中无原生音频例句且开启 TTS，需合成就绪 | 锁定 `selected_fields` 与媒体 URI | `APPROVED` | 停留在原状态，前端高亮缺失项 |
+| `ENRICHED` / 回看态 | `USER_APPROVE` | 必填映射字段非空；若选中无原生音频例句且开启 TTS，需合成就绪（`reloom` 未改动原卡例句时不强行覆盖为 TTS） | 锁定 `selected_fields` 与媒体 URI | `APPROVED` | 停留在原状态，前端高亮缺失项 |
 | `ENRICHED` / 回看态 | `USER_SKIP` | 无 | 标记跳过（可随时从左栏队列轨道点回重审） | `SKIPPED` | 无副作用 |
 | 非 `SYNCED` 态 | `QUEUE_DELETE / CLEAR_SKIPPED` | 单条删除或批量清理 `SKIPPED`（严禁批量删除 `SYNCED`） | 仅从 `proposals` 表移除队列项，**绝不触碰 `synced_headwords` 或 Anki** | 已移出队列 | 404/400 返回，不影响其余队列 |
 | `APPROVED` | `PUSH_ANKI` | AnkiConnect 在线且目标卡组/模板存在 | 1. 哈希上传媒体；2. `create` 调 `addNote`；`reloom` 仅将 `reloom_updatable_fields` 传入 `updateNoteFields` 并自动清除返工旗标 | `SYNCED` | 保持 `APPROVED` 留存本地队列等待补推；记录失败原因 |
@@ -394,11 +395,11 @@ anki:
    * 展示当前批次全部非 `SYNCED` 词条、多段进度条与状态圆点（`预热中` / `待审` / `已过` / `跳过` / `异常`）。
    * 支持点击或按 `↑` / `↓` 秒回任意词条（含已过/已跳过状态）微调重审；提供宽屏折叠按钮、「隐藏已跳过 / 显示已跳过」、一键「清理跳过」及单条悬停删除按钮。
 3. **中栏：核心装配台（Review Stage）**：
-   * 词头 + 紧凑**行内 IPA 微调框** + **双主题高对比度彩色来源徽标**的聚合音标/口音胶囊（同词典共用同一 IPA 的英/美音频合并为单枚带 `UK/US 🔊` 按钮胶囊，点击 IPA 文本仅切音标、点击口音按钮切音并试听，兼容无音频纯文本音标）+ 单词发音播放。
+   * 词头 + 紧凑**行内 IPA 微调框** + **双主题高对比度彩色来源徽标**的聚合音标/口音胶囊（同词典共用同一 IPA 的英/美音频合并为单枚带 `UK/US 🔊` 按钮胶囊，点击 IPA 文本仅切音标、点击口音按钮切音并试听，兼容无音频纯文本音标；`reloom` 模式首位展示「原卡 · 保持原样」胶囊，支持试听原卡音频与一键切回）+ 单词发音播放。
    * **醒目可回退按需补充栏**：置于词头卡片下方，仅针对词典实际设为 `on_demand` 的模块（`on_demand_available_fields`）展示一键总开关与「音 / 释 / 例」独立开关，点击一次持久化补充，再次点击持久化撤回且不误删混合模式词典的 `always` 模块。
    * **加高释义微调框 + 默认折叠结构化义项装配器（V1.3）**：`textarea`（`rows={5}`，支持垂直拖拽调整）上方提供**默认折叠**的「结构化义项候选」条；展开后按词典来源、词性（POS）筛选，支持「双解 / 仅译文 / 仅原释」三态切换、勾选组装、拖拽排序与单条插入，单视图上限 12 条（超量截断并引导至右侧原词典逃生舱）。
    * **轻量一词多卡与拆新卡（V1.3）**：词头操作栏提供「拆新卡」按钮，默认复用缓存将同词头新卡插入队列紧随当前词后；当 Anki 已有同词头卡片（`warn` 模式）或本批存在多张同词头卡时，审卡区与队列轨道同步展示轻量计数提示与多卡角标。
-   * 编号 `1` 到 `5` 的候选例句卡片：支持默认多词典「混合排序」与「按词典分组」一键切换；多页翻页按钮显式展示 `[` / `]` 键帽（同时支持 `←` / `→` 方向键）；对非原生音频例句提供内联「编辑 / 试听 TTS」面板，可修改句文/译文并切换 TTS 音色即时合成试听与应用。
+   * 编号 `1` 到 `5` 的候选例句卡片：支持默认多词典「混合排序」与「按词典分组」一键切换；多页翻页按钮显式展示 `[` / `]` 键帽（同时支持 `←` / `→` 方向键）；`reloom` 模式顶部展示「原卡例句 · 保持原样」卡片（区分原卡音频/无音频），切选新例句后仍可一键「恢复原卡例句」；对非原生音频例句提供内联「编辑 / 试听 TTS」面板，可修改句文/译文并切换 TTS 音色即时合成试听与应用。
 4. **右栏：常驻参考与预览（Reference & Preview Pane）**：
    * **Tab 1：原词典排版** — 多词典来源渲染为独立可折叠手风琴卡片（支持「全部展开/折叠」），沙箱 `<iframe>`（`sandbox="allow-scripts"`）加载配套 CSS/JS 与深浅阅读基线样式，并经 `postMessage` 支持点击 `sound://` 试听原词典发音。
    * **Tab 2：Anki 实景预览** — 可折叠的**正面（Front）**与**背面（Back）**实时卡片预览，支持「日间卡面 / 夜间卡面」切换与卡片内音频试听；自动展示用户自定义配置模板、AnkiConnect 拉取模板或内置 `AnkiLoom_Basic`。

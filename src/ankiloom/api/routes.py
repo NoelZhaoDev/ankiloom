@@ -561,6 +561,9 @@ async def clone_proposal(
     reset_selection = True if body is None else body.reset_selection
     explicit_hint = body.context_hint if body is not None else None
 
+    cloned_extra = {
+        k: v for k, v in source.selected_fields.extra.items() if k != "reloom_original"
+    }
     if reset_selection:
         cloned_selected = SelectedFields(
             headword=source.selected_fields.headword,
@@ -570,11 +573,13 @@ async def clone_proposal(
             example_text="",
             example_translation="",
             example_audio_uri=None,
-            extra=dict(source.selected_fields.extra),
+            extra=cloned_extra,
         )
         cloned_hint = explicit_hint if explicit_hint is not None else None
     else:
-        cloned_selected = source.selected_fields.model_copy(deep=True)
+        cloned_selected = source.selected_fields.model_copy(
+            deep=True, update={"extra": cloned_extra}
+        )
         cloned_hint = explicit_hint if explicit_hint is not None else source.context_hint
 
     existing_cnt = source.existing_anki_count
@@ -795,9 +800,23 @@ async def approve_proposal(proposal_id: str, request: Request) -> CardProposal:
             },
         )
 
+    reloom_orig = (
+        proposal.selected_fields.extra.get("reloom_original")
+        if proposal.mode == ProposalMode.RELOOM
+        and isinstance(proposal.selected_fields.extra, dict)
+        else None
+    )
+    is_untouched_reloom_no_audio = (
+        isinstance(reloom_orig, dict)
+        and reloom_orig.get("example_audio_uri") is None
+        and str(reloom_orig.get("example_text") or "").strip()
+        == proposal.selected_fields.example_text.strip()
+    )
+
     if (
         proposal.selected_fields.example_text.strip()
         and not proposal.selected_fields.example_audio_uri
+        and not is_untouched_reloom_no_audio
         and container.config.tts.enabled
         and container.config.tts.auto_generate_on_select
     ):

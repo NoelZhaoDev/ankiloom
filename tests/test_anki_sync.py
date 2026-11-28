@@ -94,6 +94,10 @@ class FakeAnkiServer:
             self.media[params["filename"]] = params["data"]
             return httpx.Response(200, json={"result": params["filename"], "error": None})
 
+        if action == "retrieveMediaFile":
+            data = self.media.get(params["filename"])
+            return httpx.Response(200, json={"result": data if data is not None else False, "error": None})
+
         if action == "addNote":
             note = params["note"]
             first_val = next(iter(note["fields"].values()), "")
@@ -664,4 +668,226 @@ async def test_custom_template_reloom_infers_mapped_fields_and_preserves_unmanag
     assert updated_fields["Screenshot"]["value"] == '<img src="ep01.jpg">'
     assert updated_fields["PersonalNotes"]["value"] == "NEVER OVERWRITE ME"
     assert server.cards[6001]["flags"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reloom_combined_example_field_does_not_duplicate_and_preserves_original_audio(
+    tmp_path: Path, synthetic_mdict_files: tuple[Path, Path]
+) -> None:
+    """Re-loom cards with combined example+translation templates and existing audio must:
+    1. Split combined example/translation cleanly (no duplication on round-trip push).
+    2. Preserve original Anki word & example audio as anki:// URIs without dict/TTS overwrite.
+    3. Allow explicit override when user picks a new dictionary pronunciation or example.
+    """
+    import base64
+
+    from ankiloom.anki.sync_service import _split_combined_example_field
+    from ankiloom.config import AnkiConfig, AnkiMappingConfig
+    from ankiloom.db.cache_repo import DictCacheRepo
+    from ankiloom.dict_engine.aggregator import DictionaryAggregator
+    from ankiloom.scheduler.queue import PrefetchPriority, PrefetchScheduler, _PrefetchJob
+    from ankiloom.scheduler.sse import ProposalEventBus
+    from tests.conftest import FAKE_MP3_WORD
+
+    # Unit checks for _split_combined_example_field across template variants
+    br_tpl = (
+        "{{ selected_fields.example_text }}"
+        "{% if selected_fields.example_translation %}<br>{{ selected_fields.example_translation }}{% endif %}"
+    )
+    assert _split_combined_example_field("Hello world.<br>你好世界。", br_tpl) == (
+        "Hello world.",
+        "你好世界。",
+    )
+    assert _split_combined_example_field("Hello world.<br />你好世界。", br_tpl) == (
+        "Hello world.",
+        "你好世界。",
+    )
+    assert _split_combined_example_field("Only English sentence.", br_tpl) == (
+        "Only English sentence.",
+        "",
+    )
+    div_tpl = (
+        "{{ selected_fields.example_text }}"
+        '{% if selected_fields.example_translation %}<br><div class="cn">{{ selected_fields.example_translation }}</div>{% endif %}'
+    )
+    assert _split_combined_example_field(
+        'Line one.<br/><div class="cn">中文翻译</div>', div_tpl
+    ) == ("Line one.", "中文翻译")
+
+    mdx_path, _ = synthetic_mdict_files
+    dict_sqlite = tmp_path / "mini.sqlite"
+    build_raw_sqlite(mdx_path, dict_sqlite)
+
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache.db"),
+            tts_cache_dir=str(tmp_path / "tts"),
+            local_media_dir=str(tmp_path / "media"),
+        ),
+        dictionaries=DictionariesConfig(
+            {
+                "en": LanguageDictionariesConfig(
+                    sources=[
+                        DictionarySourceConfig(
+                            id="mini",
+                            tier="L2_CSS",
+                            raw_sqlite_path=str(dict_sqlite),
+                            selectors={
+                                "ipa": ".PronCodes .PRON",
+                                "word_audio": "a.speaker[href^='sound://']",
+                                "sense_block": ".Sense",
+                                "definition": ".DEF",
+                                "example_block": ".EXAMPLE",
+                                "example_text": ".ex-text",
+                                "example_translation": ".ex-trans",
+                                "example_audio": "a.speaker.exafile[href^='sound://']",
+                            },
+                        )
+                    ]
+                )
+            }
+        ),
+        anki=AnkiConfig(
+            auto_provision=False,
+            mappings={
+                "en": AnkiMappingConfig(
+                    deck="英语",
+                    note_type="eng",
+                    dedup_field="id",
+                    headword_field="lemma",
+                    dedup_mode="warn",
+                    tags=["ankiloom", "lang::en"],
+                    fields={
+                        "id": "{{ proposal.proposal_id }}",
+                        "lemma": "{{ selected_fields.headword }}",
+                        "IPA": "{{ selected_fields.ipa }}",
+                        "aud_w": "{{ selected_fields.word_audio_uri | to_anki_sound }}",
+                        "sense": "{{ selected_fields.definition }}",
+                        "example": br_tpl,
+                        "aud_e": "{{ selected_fields.example_audio_uri | to_anki_sound }}",
+                        "notes": "{{ raw_row.notes or proposal.context_hint or '' }}",
+                    },
+                    reloom_updatable_fields=["IPA", "aud_w", "sense", "example", "aud_e"],
+                )
+            },
+        ),
+    )
+
+    repo = WorkbenchRepo(cfg.storage.sqlite_state_db)
+    cache = DictCacheRepo(cfg.storage.sqlite_dict_cache_db)
+    await repo.init_db()
+    await cache.init_db()
+
+    server = FakeAnkiServer(decks=["英语"], models=["eng"])
+    server.media["orig_word.mp3"] = base64.b64encode(FAKE_MP3_WORD).decode("ascii")
+    server.media["orig_ex.mp3"] = base64.b64encode(FAKE_MP3_WORD).decode("ascii")
+    server.notes[3001] = {
+        "noteId": 3001,
+        "modelName": "eng",
+        "tags": ["ankiloom", "lang::en"],
+        "fields": {
+            "id": {"value": "existing-uid-1", "order": 0},
+            "lemma": {"value": "record", "order": 1},
+            "IPA": {"value": "/ˈrek.ɔːd/", "order": 2},
+            "aud_w": {"value": "[sound:orig_word.mp3]", "order": 3},
+            "sense": {"value": "old definition", "order": 4},
+            "example": {"value": "She broke the world record.<br>她打破了世界纪录。", "order": 5},
+            "aud_e": {"value": "[sound:orig_ex.mp3]", "order": 6},
+            "notes": {"value": "USER NOTE SAFE", "order": 7},
+        },
+        "cards": [7001],
+    }
+    server.cards[7001] = {
+        "cardId": 7001,
+        "note": 3001,
+        "deckName": "英语",
+        "flags": 2,
+    }
+
+    tts_calls = 0
+
+    async def fail_if_tts_called(text: str, voice: str, out_path: Path) -> None:
+        nonlocal tts_calls
+        tts_calls += 1
+        out_path.write_bytes(FAKE_MP3_WORD)
+
+    anki_client = _make_anki_client(cfg, server)
+    tts = TTSService(cfg.tts, cfg.storage.tts_cache_dir, synthesizer=fail_if_tts_called)
+    media = MediaResolver(cfg, tts, anki_media_fetcher=anki_client.retrieve_media_file)
+    sync = AnkiSyncService(cfg, repo, media, client=anki_client)
+    agg = DictionaryAggregator(cfg, cache)
+    scheduler = PrefetchScheduler(cfg, repo, agg, tts, ProposalEventBus())
+
+    # 1. Pull flagged card
+    pulled = await sync.pull_flagged_for_reloom()
+    assert pulled.imported_count == 1
+    prop = await repo.get_proposal(pulled.proposal_ids[0])
+    assert prop is not None
+    assert prop.selected_fields.example_text == "She broke the world record."
+    assert prop.selected_fields.example_translation == "她打破了世界纪录。"
+    assert prop.selected_fields.word_audio_uri == "anki://orig_word.mp3"
+    assert prop.selected_fields.example_audio_uri == "anki://orig_ex.mp3"
+    assert prop.selected_fields.extra["reloom_original"]["word_audio_uri"] == "anki://orig_word.mp3"
+    assert prop.selected_fields.extra["reloom_original"]["example_audio_uri"] == "anki://orig_ex.mp3"
+
+    # 2. Background enrichment + scheduler must NOT overwrite original word/example audio or trigger TTS
+    await scheduler.process_one_job(
+        int(PrefetchPriority.P1_WINDOW),
+        _PrefetchJob(proposal_id=prop.proposal_id, allow_slow_l3=False, presynthesize_first_tts=True),
+    )
+    enriched = await repo.get_proposal(prop.proposal_id)
+    assert enriched is not None
+    assert enriched.status == ProposalStatus.ENRICHED
+    assert len(enriched.candidates.pronunciations) > 0
+    assert enriched.selected_fields.word_audio_uri == "anki://orig_word.mp3"
+    assert enriched.selected_fields.example_audio_uri == "anki://orig_ex.mp3"
+    assert tts_calls == 0
+
+    # Streaming original Anki audio via MediaResolver works cleanly
+    streamed = await media.resolve("anki://orig_word.mp3")
+    assert streamed.data == FAKE_MP3_WORD
+    assert streamed.anki_filename == "orig_word.mp3"
+
+    # 3. User edits only definition, keeps original audio/example, approves and pushes
+    enriched.selected_fields.definition = "n. 世界纪录；唱片（精修）"
+    enriched.status = ProposalStatus.APPROVED
+    await repo.update_proposal(enriched)
+
+    store_calls_before = sum(1 for a, _ in server.calls if a == "storeMediaFile")
+    push_res = await sync.push_approved()
+    assert push_res.pushed_count == 1
+    assert push_res.failed_count == 0
+    store_calls_after = sum(1 for a, _ in server.calls if a == "storeMediaFile")
+    # anki:// files already live in Anki collection.media -> zero redundant storeMediaFile calls
+    assert store_calls_after == store_calls_before
+
+    updated = server.notes[3001]["fields"]
+    assert updated["sense"]["value"] == "n. 世界纪录；唱片（精修）"
+    assert updated["example"]["value"] == "She broke the world record.<br>她打破了世界纪录。"
+    assert updated["aud_w"]["value"] == "[sound:orig_word.mp3]"
+    assert updated["aud_e"]["value"] == "[sound:orig_ex.mp3]"
+    assert updated["notes"]["value"] == "USER NOTE SAFE"
+    assert server.cards[7001]["flags"] == 0
+    assert tts_calls == 0
+
+    # 4. Re-flag the card and verify explicit override with dictionary audio works cleanly
+    server.cards[7001]["flags"] = 2
+    pulled2 = await sync.pull_flagged_for_reloom()
+    assert pulled2.imported_count == 1
+    prop2 = await repo.get_proposal(pulled2.proposal_ids[0])
+    assert prop2 is not None
+    prop2.selected_fields.word_audio_uri = "mdd://mini/record_us.mp3"
+    prop2.selected_fields.example_text = "Keep a record of expenses."
+    prop2.selected_fields.example_translation = "记录开支。"
+    prop2.selected_fields.example_audio_uri = "mdd://mini/ex_record_1.mp3"
+    prop2.status = ProposalStatus.APPROVED
+    await repo.update_proposal(prop2)
+
+    push_res2 = await sync.push_approved()
+    assert push_res2.pushed_count == 1
+    updated2 = server.notes[3001]["fields"]
+    assert updated2["example"]["value"] == "Keep a record of expenses.<br>记录开支。"
+    assert updated2["aud_w"]["value"].startswith("[sound:ankiloom_mdd_")
+    assert updated2["aud_e"]["value"].startswith("[sound:ankiloom_mdd_")
 
