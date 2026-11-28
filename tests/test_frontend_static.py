@@ -176,3 +176,32 @@ def test_p0_fixes_preview_hot_reload_tts_select_and_idempotent_raw_html_open() -
         encoding="utf-8"
     )
     assert "onOpenRawHtml={onEnsureRawHtmlOpen}" in stage_src
+
+
+def test_v15_declutter_apkg_auth_gate_and_pwa_manifest() -> None:
+    """V1.5 checks: PWA manifest, h-dvh mobile layout, APKG/Auth UI, and no duplicate module toggle bars."""
+    assert (FRONTEND_DIST / "manifest.webmanifest").is_file()
+    assert (FRONTEND_DIST / "icon.svg").is_file()
+
+    app_src = (FRONTEND_DIR / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert "h-dvh" in app_src
+    assert "ApkgHistoryModal" in app_src
+    assert "AuthGateOverlay" in app_src
+    assert "handleExportApkg" in app_src
+
+    topbar_src = (FRONTEND_DIR / "src" / "components" / "TopBar.tsx").read_text(encoding="utf-8")
+    assert "导出 APKG" in topbar_src
+    assert "APKG 导出历史" in topbar_src
+    assert "MoreHorizontal" in topbar_src
+
+    stage_src = (FRONTEND_DIR / "src" / "components" / "ReviewStage.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "renderModuleQuickToggles" not in stage_src
+    assert "lg:hidden shrink-0 border-t" in stage_src
+
+    drawer_src = (FRONTEND_DIR / "src" / "components" / "SettingsDrawer.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "delivery_mode" in drawer_src
+    assert "/api/intake/capture" in drawer_src

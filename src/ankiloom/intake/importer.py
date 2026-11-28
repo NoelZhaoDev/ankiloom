@@ -28,6 +28,7 @@ _PASTE_SOFT_SEP_RE = re.compile(r"[ \u00a0]{2,}|\u3000+")
 AnkiDedupChecker = Callable[[str, list[str]], Awaitable[set[str]]]
 AnkiCountChecker = Callable[[str, list[str]], Awaitable[dict[str, int]]]
 DedupModeResolver = Callable[[str], str]
+DeliveryModeResolver = Callable[[], str]
 
 
 def _clean_cell(val: Any) -> str:
@@ -165,12 +166,14 @@ class IntakeService:
         anki_dedup_checker: AnkiDedupChecker | None = None,
         anki_count_checker: AnkiCountChecker | None = None,
         dedup_mode_resolver: DedupModeResolver | None = None,
+        delivery_mode_resolver: DeliveryModeResolver | None = None,
     ) -> None:
         self.repo = repo
         self.default_lang = default_lang.strip().lower() or "en"
         self.anki_dedup_checker = anki_dedup_checker
         self.anki_count_checker = anki_count_checker
         self.dedup_mode_resolver = dedup_mode_resolver
+        self.delivery_mode_resolver = delivery_mode_resolver
 
     async def import_file(
         self,
@@ -261,6 +264,13 @@ class IntakeService:
         used_offline_fallback = False
         warn_offline = False
 
+        delivery_mode = (
+            self.delivery_mode_resolver().strip().lower()
+            if self.delivery_mode_resolver is not None
+            else "ankiconnect"
+        )
+        is_apkg_only = delivery_mode == "apkg"
+
         for lang, hw_list in by_lang_headwords.items():
             mode = (
                 self.dedup_mode_resolver(lang).strip().lower()
@@ -278,6 +288,12 @@ class IntakeService:
 
             if mode == "warn":
                 known_by_lang[lang] = set()
+                if is_apkg_only:
+                    local_known = await self.repo.get_known_headwords(lang)
+                    anki_counts_by_lang[lang] = {
+                        hw_norm: 1 for hw_norm in local_known
+                    }
+                    continue
                 if self.anki_count_checker is not None:
                     try:
                         raw_counts = await self.anki_count_checker(lang, hw_list)
@@ -302,9 +318,9 @@ class IntakeService:
                     anki_counts_by_lang[lang] = {}
                 continue
 
-            # mode == "strict" (default V1.2 SSOT contract)
+            # mode == "strict" (default V1.2 SSOT contract; APKG mode uses local history directly)
             anki_counts_by_lang[lang] = {}
-            if self.anki_dedup_checker is None:
+            if is_apkg_only or self.anki_dedup_checker is None:
                 known_by_lang[lang] = await self.repo.get_known_headwords(lang)
                 continue
 

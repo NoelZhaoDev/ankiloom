@@ -5,11 +5,13 @@ import {
   ArrowUp,
   Check,
   Code2,
+  Copy,
   GripVertical,
   Loader2,
   RefreshCw,
   Save,
   Sliders,
+  Smartphone,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -17,6 +19,7 @@ import {
   api,
   type ConfigValidationDetail,
   type DedupMode,
+  type DeliveryMode,
   type DictionarySourceConfig,
   type HealthCheckReport,
   type HealthProbeItem,
@@ -94,6 +97,8 @@ export function SettingsDrawer({
   const [selectedModule, setSelectedModule] = useState<ModuleKey>('ipa')
   const [dirtyPriorityLangs, setDirtyPriorityLangs] = useState<Set<string>>(new Set())
   const [dirtyAnkiLangs, setDirtyAnkiLangs] = useState<Set<string>>(new Set())
+  const [dirtyDeliveryMode, setDirtyDeliveryMode] = useState(false)
+  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [customVoiceMode, setCustomVoiceMode] = useState(false)
 
@@ -125,6 +130,7 @@ export function SettingsDrawer({
       setConfigDraft(cfg)
       setDirtyPriorityLangs(new Set())
       setDirtyAnkiLangs(new Set())
+      setDirtyDeliveryMode(false)
       setCustomVoiceMode(false)
       const availableLangs = Object.keys(cfg.dictionaries || {})
       const preferred =
@@ -349,6 +355,16 @@ export function SettingsDrawer({
           ankiMappingsToSend[lang] = { dedup_mode: mode }
         }
       }
+      const ankiPayload: {
+        delivery_mode?: DeliveryMode
+        mappings?: Record<string, { dedup_mode?: DedupMode }>
+      } = {}
+      if (dirtyDeliveryMode && configDraft.anki?.delivery_mode) {
+        ankiPayload.delivery_mode = configDraft.anki.delivery_mode
+      }
+      if (Object.keys(ankiMappingsToSend).length > 0) {
+        ankiPayload.mappings = ankiMappingsToSend
+      }
       const updated = await api.updateConfig({
         dictionaries: dictsToSend,
         llm: {
@@ -361,13 +377,12 @@ export function SettingsDrawer({
           auto_generate_on_select: configDraft.tts.auto_generate_on_select,
           voices: configDraft.tts.voices,
         },
-        ...(Object.keys(ankiMappingsToSend).length > 0
-          ? { anki: { mappings: ankiMappingsToSend } }
-          : {}),
+        ...(Object.keys(ankiPayload).length > 0 ? { anki: ankiPayload } : {}),
       })
       setConfigDraft(updated)
       setDirtyPriorityLangs(new Set())
       setDirtyAnkiLangs(new Set())
+      setDirtyDeliveryMode(false)
       await loadRawConfig(false)
       onConfigReloaded('配置已保存并热重载（单词典缓存已保留）')
     } catch (err) {
@@ -375,7 +390,15 @@ export function SettingsDrawer({
     } finally {
       setSavingVisual(false)
     }
-  }, [configDraft, dirtyAnkiLangs, dirtyPriorityLangs, loadRawConfig, onConfigReloaded, savingVisual])
+  }, [
+    configDraft,
+    dirtyAnkiLangs,
+    dirtyDeliveryMode,
+    dirtyPriorityLangs,
+    loadRawConfig,
+    onConfigReloaded,
+    savingVisual,
+  ])
 
   const handleSaveRaw = useCallback(async () => {
     if (savingRaw) return
@@ -1034,6 +1057,115 @@ export function SettingsDrawer({
                           <option value="off">off（关闭进料去重）</option>
                         </select>
                       </label>
+                    </div>
+                  </section>
+
+                  {/* 4. Delivery Mode & Quick-Capture API (Desktop / Cloud / Mobile) */}
+                  <section className="space-y-3 border-t border-stone-100 dark:border-stone-800 pt-4">
+                    <div className="flex items-center gap-1.5">
+                      <Smartphone className="h-3.5 w-3.5 text-stone-500 dark:text-stone-400" />
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                        输出模式与随手投递 API
+                      </h3>
+                    </div>
+
+                    <div className="space-y-2.5 text-xs">
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-stone-600 dark:text-stone-300">Anki 输出模式</span>
+                        <select
+                          aria-label="Anki 输出模式"
+                          value={configDraft.anki?.delivery_mode ?? 'ankiconnect'}
+                          onChange={(e) => {
+                            const nextMode = e.target.value as DeliveryMode
+                            setConfigDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    anki: {
+                                      ...prev.anki,
+                                      delivery_mode: nextMode,
+                                    },
+                                  }
+                                : prev,
+                            )
+                            setDirtyDeliveryMode(true)
+                          }}
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                        >
+                          <option value="ankiconnect">ankiconnect（桌面直推 + Re-loom）</option>
+                          <option value="apkg">apkg（云端/移动端打包导出）</option>
+                          <option value="hybrid">hybrid（桌面直推 + APKG 双支持）</option>
+                        </select>
+                      </label>
+
+                      <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] text-stone-700 dark:text-stone-200 truncate">
+                            POST {window.location.origin}/api/intake/capture
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              configDraft.auth?.enabled
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                : 'bg-stone-200/80 text-stone-600 dark:bg-stone-800 dark:text-stone-300'
+                            }`}
+                          >
+                            {configDraft.auth?.enabled ? '已开启 Bearer 鉴权' : '免密直连'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-500 dark:text-stone-400 leading-relaxed">
+                          在 iOS 快捷指令或浏览器脚本中向该接口发送词头即可入队并自动后台预热。
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const authLine = configDraft.auth?.enabled
+                                ? ` \\\n  -H "Authorization: Bearer <YOUR_TOKEN>"`
+                                : ''
+                              const snippet = `curl -X POST "${window.location.origin}/api/intake/capture" \\\n  -H "Content-Type: application/json"${authLine} \\\n  -d '{"headword":"ephemeral","context_hint":"from reading"}'`
+                              void navigator.clipboard?.writeText(snippet)
+                              setCopiedSnippet('curl')
+                              onNotify?.('已复制随手投递 curl 命令')
+                              window.setTimeout(() => setCopiedSnippet(null), 1800)
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer"
+                          >
+                            {copiedSnippet === 'curl' ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            复制 curl 示例
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const jsonTpl = JSON.stringify(
+                                {
+                                  headword: 'ephemeral',
+                                  context_hint: 'optional context',
+                                  notes: '',
+                                },
+                                null,
+                                2,
+                              )
+                              void navigator.clipboard?.writeText(jsonTpl)
+                              setCopiedSnippet('json')
+                              onNotify?.('已复制快捷指令 JSON 模板')
+                              window.setTimeout(() => setCopiedSnippet(null), 1800)
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer"
+                          >
+                            {copiedSnippet === 'json' ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            复制 JSON 模板
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </section>
                 </>

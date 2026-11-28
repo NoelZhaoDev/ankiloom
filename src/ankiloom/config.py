@@ -20,6 +20,7 @@ ModuleMode = Literal["always", "fallback", "on_demand", "off"]
 ModuleKey = Literal["ipa", "word_audio", "definition", "examples"]
 MODULE_KEYS: tuple[ModuleKey, ...] = ("ipa", "word_audio", "definition", "examples")
 DedupMode = Literal["strict", "warn", "off"]
+DeliveryMode = Literal["ankiconnect", "apkg", "hybrid"]
 FallbackCondition = Literal[
     "ipa_empty",
     "word_audio_empty",
@@ -36,16 +37,20 @@ DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
     "IPA": "{{ selected_fields.ipa }}",
     "WordAudio": "{{ selected_fields.word_audio_uri | to_anki_sound }}",
+    "POS": "{{ selected_fields.pos }}",
     "Meaning": "{{ selected_fields.definition }}",
     "Sentence": "{{ selected_fields.example_text }}",
     "SentenceTrans": "{{ selected_fields.example_translation }}",
     "SentenceAudio": "{{ selected_fields.example_audio_uri | to_anki_sound }}",
     "Notes": "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}",
+    "Extra": "{{ selected_fields.extra.extra or raw_row.extra or '' }}",
+    "ID": "{{ proposal.proposal_id }}",
 }
 
 DEFAULT_RELOOM_UPDATABLE_FIELDS: list[str] = [
     "IPA",
     "WordAudio",
+    "POS",
     "Meaning",
     "Sentence",
     "SentenceTrans",
@@ -123,6 +128,7 @@ class StorageConfig(BaseModel):
     default_intake_path: str | None = None
     intake_sheet_name: str | None = None
     snapshot_export_dir: str = "./data/snapshots"
+    apkg_export_dir: str = "./data/exports"
     sqlite_state_db: str = "./data/workbench.db"
     sqlite_dict_cache_db: str = "./data/dict_cache.db"
     tts_cache_dir: str = "./data/tts_cache"
@@ -535,7 +541,20 @@ def default_anki_mappings() -> dict[str, AnkiMappingConfig]:
     }
 
 
+class AuthConfig(BaseModel):
+    """Optional single-user access gate for cloud/public HTTPS deployments."""
+
+    api_token: str = ""
+    cookie_max_age_days: int = Field(default=30, ge=1, le=365)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.api_token.strip())
+
+
 class AnkiConfig(BaseModel):
+    delivery_mode: DeliveryMode = "ankiconnect"
+    apkg_history_limit: int = Field(default=20, ge=1, le=200)
     connect_url: str = "http://127.0.0.1:8765"
     api_version: int = 6
     timeout_sec: float = 3.0
@@ -556,13 +575,37 @@ class AnkiConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    version: str = "1.2"
+    version: str = "1.5"
     storage: StorageConfig = Field(default_factory=StorageConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     dictionaries: DictionariesConfig = Field(default_factory=DictionariesConfig)
     anki: AnkiConfig = Field(default_factory=AnkiConfig)
+
+
+def _apply_env_overrides(data: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
+    """Apply container-friendly ANKILOOM_* env overrides (os.environ > .env > YAML)."""
+    merged = dict(data)
+
+    def _ensure_section(name: str) -> dict[str, Any]:
+        sec = merged.get(name)
+        sec_dict = dict(sec) if isinstance(sec, Mapping) else {}
+        merged[name] = sec_dict
+        return sec_dict
+
+    if env.get("ANKILOOM_HOST", "").strip():
+        _ensure_section("runtime")["host"] = env["ANKILOOM_HOST"].strip()
+    if env.get("ANKILOOM_PORT", "").strip():
+        _ensure_section("runtime")["port"] = int(env["ANKILOOM_PORT"].strip())
+    if env.get("ANKILOOM_DELIVERY_MODE", "").strip():
+        _ensure_section("anki")["delivery_mode"] = env["ANKILOOM_DELIVERY_MODE"].strip().lower()
+    if env.get("ANKILOOM_ANKI_CONNECT_URL", "").strip():
+        _ensure_section("anki")["connect_url"] = env["ANKILOOM_ANKI_CONNECT_URL"].strip()
+    if env.get("ANKILOOM_API_TOKEN", "").strip():
+        _ensure_section("auth")["api_token"] = env["ANKILOOM_API_TOKEN"].strip()
+    return merged
 
 
 def resolve_config_paths(config_path: str | Path | None = None) -> tuple[Path | None, Path]:
@@ -599,7 +642,8 @@ def validate_config_mapping(
         raise ValueError("Invalid YAML root object: expected a mapping")
     env_lookup = _build_env_lookup(config_file)
     interpolated = _interpolate_env(dict(parsed), env=env_lookup)
-    return AppConfig.model_validate(interpolated)
+    overridden = _apply_env_overrides(interpolated, env=env_lookup)
+    return AppConfig.model_validate(overridden)
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
@@ -631,7 +675,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
                     break
 
     if resolved is None:
-        return AppConfig()
+        return validate_config_mapping({}, config_file=None)
 
     raw_text = resolved.read_text(encoding="utf-8")
     parsed = yaml.safe_load(raw_text) or {}

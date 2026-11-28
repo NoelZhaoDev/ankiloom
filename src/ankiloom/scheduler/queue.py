@@ -142,8 +142,13 @@ class PrefetchScheduler:
             proposal = await self.repo.get_proposal(job.proposal_id)
             if proposal is None:
                 return
-            if proposal.status in (ProposalStatus.SYNCED, ProposalStatus.SKIPPED):
+            if proposal.status in (
+                ProposalStatus.APPROVED,
+                ProposalStatus.SYNCED,
+                ProposalStatus.SKIPPED,
+            ):
                 return
+            initial_updated_at = proposal.updated_at
 
             changed = False
             has_pending_l3 = bool(proposal.parser_trace.pending_l3_dicts)
@@ -180,7 +185,46 @@ class PrefetchScheduler:
                     logger.debug("TTS prefetch skipped for %s: %s", job.proposal_id, exc)
 
             if changed:
-                proposal = await self.repo.update_proposal(proposal)
+                # Optimistic CAS save so background prefetch NEVER clobbers concurrent
+                # PATCH / APPROVE / SKIP mutations made during enrichment I/O.
+                expected_ts = initial_updated_at
+                saved = None
+                for _ in range(3):
+                    saved = await self.repo.update_proposal_if_unmodified(
+                        proposal, expected_updated_at=expected_ts
+                    )
+                    if saved is not None:
+                        break
+                    latest = await self.repo.get_proposal(job.proposal_id)
+                    if latest is None or latest.status in (
+                        ProposalStatus.SYNCED,
+                        ProposalStatus.SKIPPED,
+                    ):
+                        return
+                    expected_ts = latest.updated_at
+                    if latest.status == ProposalStatus.APPROVED:
+                        proposal.status = ProposalStatus.APPROVED
+                    sf = proposal.selected_fields
+                    lsf = latest.selected_fields
+                    if lsf.ipa:
+                        sf.ipa = lsf.ipa
+                    if lsf.word_audio_uri:
+                        sf.word_audio_uri = lsf.word_audio_uri
+                    if lsf.pos:
+                        sf.pos = lsf.pos
+                    if lsf.definition:
+                        sf.definition = lsf.definition
+                    if lsf.example_text:
+                        sf.example_text = lsf.example_text
+                    if lsf.example_translation:
+                        sf.example_translation = lsf.example_translation
+                    if lsf.example_audio_uri:
+                        sf.example_audio_uri = lsf.example_audio_uri
+                    if lsf.extra:
+                        sf.extra = {**sf.extra, **lsf.extra}
+                if saved is None:
+                    return
+                proposal = saved
                 self.event_bus.publish(proposal)
 
             self.processed_order.append((priority, job.proposal_id))

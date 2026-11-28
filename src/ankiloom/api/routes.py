@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import re
 import sqlite3
 import time
 import uuid
@@ -11,7 +12,13 @@ from typing import Annotated, Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from jinja2 import TemplateError
 from pydantic import BaseModel, Field
 
@@ -22,13 +29,25 @@ from ankiloom.anki.provisioner import (
     ANKILOOM_BASIC_TEMPLATES,
 )
 from ankiloom.anki.sync_service import PushSummary
+from ankiloom.api.auth import (
+    SESSION_COOKIE_NAME,
+    build_session_cookie_value,
+    is_https_request,
+    is_request_authenticated,
+    verify_api_token,
+)
 from ankiloom.config_manager import ConfigValidationError
 from ankiloom.db.connection import open_sqlite_sync
 from ankiloom.dict_engine.raw_index import RawDictStore
+from ankiloom.intake.importer import parse_quick_paste
 from ankiloom.llm.client import LLMFormatError, LLMRequestError
 from ankiloom.media.resolver import MediaNotFoundError
 from ankiloom.models import (
+    ApkgExportBatch,
+    ApkgExportSummary,
     CardProposal,
+    ErrorCode,
+    IntakeItem,
     IntakeSummary,
     OnDemandEnrichResult,
     ProposalMode,
@@ -48,6 +67,35 @@ class PasteIntakeRequest(BaseModel):
     text: str = Field(min_length=1)
     lang: str | None = None
     allow_offline_fallback: bool = False
+
+
+class AuthLoginRequest(BaseModel):
+    token: str = Field(min_length=1)
+
+
+class CaptureResponse(BaseModel):
+    status: str  # queued | duplicate | empty
+    headword: str = ""
+    lang: str = "en"
+    proposal_id: str | None = None
+    proposal_ids: list[str] = Field(default_factory=list)
+    imported_count: int = 0
+    skipped_duplicate_count: int = 0
+    pending_count: int = 0
+    message: str = ""
+
+
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+
+
+def _detect_capture_lang(headword: str, explicit_lang: str | None, container: Any) -> str:
+    if explicit_lang and explicit_lang.strip():
+        return explicit_lang.strip().lower()
+    if _KANA_RE.search(headword):
+        has_ja = "ja" in container.config.dictionaries or "ja" in container.config.anki.mappings
+        if has_ja:
+            return "ja"
+    return container.config.runtime.default_lang.strip().lower() or "en"
 
 
 class ProposalUpdateRequest(BaseModel):
@@ -142,6 +190,8 @@ async def health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "default_lang": container.config.runtime.default_lang,
+        "delivery_mode": container.config.anki.delivery_mode,
+        "auth_required": container.config.auth.enabled,
         "ffmpeg_available": container.media_resolver.is_ffmpeg_available(),
         "tts_enabled": container.config.tts.enabled,
     }
@@ -155,6 +205,13 @@ async def health_check(request: Request) -> dict[str, Any]:
 
     async def _check_anki() -> dict[str, Any]:
         t0 = time.perf_counter()
+        if container.config.anki.delivery_mode == "apkg":
+            return {
+                "name": "Anki 输出 (APKG)",
+                "status": "ok",
+                "latency_ms": 0,
+                "detail": f"APKG 离线导出模式（已禁用 AnkiConnect · 输出目录 {container.config.storage.apkg_export_dir}）",
+            }
         try:
             ver = await asyncio.wait_for(
                 container.anki_client.version(), timeout=HEALTH_CHECK_ITEM_TIMEOUT_SEC
@@ -402,9 +459,186 @@ async def update_config_raw(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    container = _get_container(request)
+    token = container.config.auth.api_token.strip()
+    return {
+        "auth_required": bool(token),
+        "authenticated": is_request_authenticated(request, token),
+    }
+
+
+@router.post("/auth/login")
+async def auth_login(body: AuthLoginRequest, request: Request) -> JSONResponse:
+    container = _get_container(request)
+    expected = container.config.auth.api_token.strip()
+    if not expected:
+        return JSONResponse({"auth_required": False, "authenticated": True, "message": "未开启口令门禁"})
+    if not verify_api_token(body.token, expected):
+        raise HTTPException(
+            status_code=401,
+            detail={"error_code": ErrorCode.E_AUTH_REQ, "message": "访问口令不正确"},
+        )
+    max_age_sec = int(container.config.auth.cookie_max_age_days) * 86400
+    cookie_val = build_session_cookie_value(expected, max_age_sec=max_age_sec)
+    resp = JSONResponse({"auth_required": True, "authenticated": True, "message": "解锁成功"})
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=cookie_val,
+        max_age=max_age_sec,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+    return resp
+
+
+@router.post("/auth/logout")
+async def auth_logout() -> JSONResponse:
+    resp = JSONResponse({"authenticated": False, "message": "已退出锁定"})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 # ---------------------------------------------------------------------------
 # Intake & Proposal Workflow Endpoints
 # ---------------------------------------------------------------------------
+
+
+@router.post("/intake/capture", response_model=CaptureResponse)
+async def intake_capture(
+    request: Request,
+    lang: Annotated[str | None, Query()] = None,
+) -> CaptureResponse:
+    """Lightweight quick-capture intake API for iOS Shortcuts, browser extensions, and scripts.
+
+    Accepts JSON (`{ headword, lang?, context_hint?, notes?, source_url?, extra?, items?, allow_offline_fallback? }`)
+    or `text/plain` (`headword` / `headword<TAB>context_hint`). Defaults `allow_offline_fallback=True`
+    and immediately triggers background prefetch so cards are warm when opened on mobile/web.
+    """
+    container = _get_container(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_bytes = await request.body()
+    allow_offline_fallback = True
+    items: list[IntakeItem] = []
+
+    if "application/json" in content_type or (not content_type and raw_bytes.lstrip().startswith(b"{")):
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+
+        if "allow_offline_fallback" in payload:
+            allow_offline_fallback = bool(payload["allow_offline_fallback"])
+        top_lang = str(payload.get("lang") or lang or "").strip() or None
+
+        raw_entries: list[dict[str, Any]]
+        if isinstance(payload.get("items"), list):
+            raw_entries = [e for e in payload["items"] if isinstance(e, dict)]
+        else:
+            raw_entries = [payload]
+
+        for entry in raw_entries:
+            raw_hw = str(entry.get("headword") or entry.get("word") or entry.get("text") or "").strip()
+            if not raw_hw:
+                continue
+            entry_lang = str(entry.get("lang") or top_lang or "").strip() or None
+            entry_hint = str(entry.get("context_hint") or "").strip() or None
+            raw_row: dict[str, Any] = {}
+            if isinstance(entry.get("extra"), dict):
+                raw_row.update(entry["extra"])
+            if entry.get("notes"):
+                raw_row["notes"] = str(entry["notes"]).strip()
+            if entry.get("source_url"):
+                raw_row["source_url"] = str(entry["source_url"]).strip()
+
+            lines = [ln.strip() for ln in raw_hw.splitlines() if ln.strip()]
+            for line in lines:
+                parsed_line = parse_quick_paste(line, default_lang=entry_lang or container.config.runtime.default_lang)
+                for p_item in parsed_line:
+                    resolved_lang = _detect_capture_lang(p_item.headword, entry_lang, container)
+                    items.append(
+                        IntakeItem(
+                            headword=p_item.headword,
+                            lang=resolved_lang,
+                            context_hint=entry_hint or p_item.context_hint,
+                            raw_row=dict(raw_row),
+                        )
+                    )
+    else:
+        try:
+            text_body = raw_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"文本编码必须为 UTF-8：{exc}") from exc
+        if text_body:
+            for p_item in parse_quick_paste(
+                text_body, default_lang=lang or container.config.runtime.default_lang
+            ):
+                resolved_lang = _detect_capture_lang(p_item.headword, lang, container)
+                p_item.lang = resolved_lang
+                items.append(p_item)
+
+    if not items:
+        return CaptureResponse(status="empty", message="未检测到有效词头")
+
+    try:
+        summary = await container.intake_service.import_items(
+            items,
+            default_lang=lang or container.config.runtime.default_lang,
+            allow_offline_fallback=allow_offline_fallback,
+        )
+    except AnkiOfflineError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": exc.error_code, "message": str(exc)},
+        ) from exc
+    except AnkiRpcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    for idx, pid in enumerate(summary.proposal_ids):
+        prio = (
+            PrefetchPriority.P1_WINDOW
+            if idx < container.config.runtime.prefetch_window
+            else PrefetchPriority.P2_BACKGROUND
+        )
+        container.scheduler.enqueue(pid, priority=prio, presynthesize_first_tts=False)
+
+    reviewable = await container.workbench_repo.list_proposals(
+        statuses=[ProposalStatus.PENDING, ProposalStatus.ENRICHED, ProposalStatus.ERROR]
+    )
+    pending_count = len(reviewable)
+
+    first_hw = items[0].headword
+    first_lang = items[0].lang or container.config.runtime.default_lang
+    if summary.imported_count > 0:
+        status_label = "queued"
+        msg = (
+            f"已加入队列：{first_hw}（待审 {pending_count} 词）"
+            if summary.imported_count == 1
+            else f"已加入 {summary.imported_count} 词至队列（待审 {pending_count} 词）"
+        )
+    elif summary.skipped_duplicate_count > 0:
+        status_label = "duplicate"
+        msg = f"词条已存在，已跳过：{first_hw}"
+    else:
+        status_label = "empty"
+        msg = summary.message or "未导入有效词条"
+
+    return CaptureResponse(
+        status=status_label,
+        headword=first_hw,
+        lang=first_lang,
+        proposal_id=summary.proposal_ids[0] if summary.proposal_ids else None,
+        proposal_ids=summary.proposal_ids,
+        imported_count=summary.imported_count,
+        skipped_duplicate_count=summary.skipped_duplicate_count,
+        pending_count=pending_count,
+        message=msg,
+    )
 
 
 @router.post("/intake/paste", response_model=IntakeSummary)
@@ -988,6 +1222,17 @@ async def stream_media(
 # ---------------------------------------------------------------------------
 
 
+def _require_ankiconnect_mode(container: Any, action_label: str) -> None:
+    if container.config.anki.delivery_mode == "apkg":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": ErrorCode.E_MODE_UNSUPPORTED,
+                "message": f"当前为 APKG 离线导出模式，{action_label}仅在桌面 AnkiConnect 或 Hybrid 模式可用。",
+            },
+        )
+
+
 @router.get("/anki/status")
 async def anki_status(request: Request) -> dict[str, Any]:
     container = _get_container(request)
@@ -997,6 +1242,7 @@ async def anki_status(request: Request) -> dict[str, Any]:
 @router.post("/anki/init")
 async def anki_init(request: Request) -> dict[str, Any]:
     container = _get_container(request)
+    _require_ankiconnect_mode(container, "初始化桌面 Anki 牌组与模板")
     try:
         res = await container.anki_sync.ensure_anki_ready()
     except AnkiOfflineError as exc:
@@ -1014,6 +1260,7 @@ async def anki_init(request: Request) -> dict[str, Any]:
 @router.post("/anki/pull-flagged", response_model=IntakeSummary)
 async def anki_pull_flagged(request: Request) -> IntakeSummary:
     container = _get_container(request)
+    _require_ankiconnect_mode(container, "Re-loom 旧卡旗标返工")
     try:
         summary = await container.anki_sync.pull_flagged_for_reloom()
     except AnkiOfflineError as exc:
@@ -1032,7 +1279,41 @@ async def anki_pull_flagged(request: Request) -> IntakeSummary:
 @router.post("/anki/push", response_model=PushSummary)
 async def anki_push(request: Request) -> PushSummary:
     container = _get_container(request)
+    _require_ankiconnect_mode(container, "AnkiConnect 直推")
     return await container.anki_sync.push_approved()
+
+
+@router.post("/anki/export-apkg", response_model=ApkgExportSummary)
+async def anki_export_apkg(request: Request) -> ApkgExportSummary:
+    """Package all APPROVED CREATE proposals + media into an .apkg archive (Option A lifecycle)."""
+    container = _get_container(request)
+    return await container.apkg_exporter.export_approved()
+
+
+@router.get("/anki/exports")
+async def list_anki_exports(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    container = _get_container(request)
+    batches: list[ApkgExportBatch] = await container.workbench_repo.list_export_batches(limit=limit)
+    return {"items": [b.model_dump(mode="json") for b in batches]}
+
+
+@router.get("/anki/exports/{batch_id}/download")
+async def download_anki_export(batch_id: str, request: Request) -> FileResponse:
+    container = _get_container(request)
+    batch = await container.workbench_repo.get_export_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="导出批次不存在")
+    file_path = Path(batch.file_path)
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="导出文件已过期或不存在")
+    return FileResponse(
+        path=file_path,
+        filename=batch.filename,
+        media_type="application/octet-stream",
+    )
 
 
 @router.post("/anki/resolve-conflict", response_model=CardProposal)
@@ -1156,8 +1437,12 @@ async def get_anki_preview_template(
                 "maps_pos": mapping.maps_pos_field(),
             }
 
-    # Priority 2: Live AnkiConnect template fetch for non-builtin note types
-    if mapping.note_type and mapping.note_type != ANKILOOM_BASIC_MODEL:
+    # Priority 2: Live AnkiConnect template fetch for non-builtin note types (skipped in apkg-only mode)
+    if (
+        container.config.anki.delivery_mode != "apkg"
+        and mapping.note_type
+        and mapping.note_type != ANKILOOM_BASIC_MODEL
+    ):
         try:
             templates, styling = await asyncio.wait_for(
                 asyncio.gather(
@@ -1275,6 +1560,7 @@ async def snapshot_export(
     body: Annotated[SnapshotExportRequest | None, Body()] = None,
 ) -> SnapshotResult:
     container = _get_container(request)
+    _require_ankiconnect_mode(container, "导出 Anki 全量快照")
     custom_dir = body.export_dir.strip() if (body and body.export_dir) else None
     custom_decks = body.decks if (body and body.decks) else None
     try:

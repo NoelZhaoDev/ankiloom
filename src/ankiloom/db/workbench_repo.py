@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from ankiloom.db.connection import open_sqlite_async
 from ankiloom.models import (
+    ApkgExportBatch,
     CardProposal,
     ProposalMode,
     ProposalStatus,
@@ -41,6 +43,21 @@ CREATE TABLE IF NOT EXISTS synced_headwords (
     synced_at TEXT NOT NULL,
     PRIMARY KEY (lang, headword_norm)
 );
+
+CREATE TABLE IF NOT EXISTS export_batches (
+    batch_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    card_count INTEGER NOT NULL,
+    media_count INTEGER NOT NULL,
+    decks_json TEXT NOT NULL,
+    proposal_ids_json TEXT NOT NULL,
+    headwords_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_export_batches_created
+    ON export_batches (created_at DESC);
 """
 
 
@@ -137,6 +154,44 @@ class WorkbenchRepo:
                 if row is None:
                     return None
                 return CardProposal.model_validate_json(row["payload_json"])
+
+    async def update_proposal_if_unmodified(
+        self, proposal: CardProposal, *, expected_updated_at: str
+    ) -> CardProposal | None:
+        """Optimistic-lock update: returns updated proposal or None if modified concurrently."""
+        proposal.updated_at = utc_now_iso()
+        hw = proposal.selected_fields.headword
+        async with open_sqlite_async(self.db_path) as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE proposals
+                SET headword = ?,
+                    headword_norm = ?,
+                    lang = ?,
+                    mode = ?,
+                    status = ?,
+                    anki_note_id = ?,
+                    payload_json = ?,
+                    updated_at = ?
+                WHERE proposal_id = ? AND updated_at = ?
+                """,
+                (
+                    hw,
+                    normalize_headword(hw),
+                    proposal.lang.strip().lower(),
+                    proposal.mode.value,
+                    proposal.status.value,
+                    proposal.anki_note_id,
+                    proposal.model_dump_json(),
+                    proposal.updated_at,
+                    proposal.proposal_id,
+                    expected_updated_at,
+                ),
+            )
+            await conn.commit()
+            if cursor.rowcount == 0:
+                return None
+        return proposal
 
     async def update_proposal(self, proposal: CardProposal) -> CardProposal:
         proposal.updated_at = utc_now_iso()
@@ -311,3 +366,106 @@ class WorkbenchRepo:
             ) as cursor:
                 rows = await cursor.fetchall()
                 return {int(r["anki_note_id"]) for r in rows}
+
+    @staticmethod
+    def _row_to_export_batch(row: object) -> ApkgExportBatch:
+        r = row  # aiosqlite.Row
+        file_path = str(r["file_path"])
+        batch_id = str(r["batch_id"])
+        return ApkgExportBatch(
+            batch_id=batch_id,
+            filename=str(r["filename"]),
+            file_path=file_path,
+            card_count=int(r["card_count"]),
+            media_count=int(r["media_count"]),
+            decks=json.loads(str(r["decks_json"]) or "[]"),
+            proposal_ids=json.loads(str(r["proposal_ids_json"]) or "[]"),
+            headwords=json.loads(str(r["headwords_json"]) or "[]"),
+            created_at=str(r["created_at"]),
+            file_exists=Path(file_path).is_file(),
+            download_url=f"/api/anki/exports/{batch_id}/download",
+        )
+
+    async def create_export_batch(self, batch: ApkgExportBatch) -> ApkgExportBatch:
+        if not batch.created_at:
+            batch.created_at = utc_now_iso()
+        batch.download_url = f"/api/anki/exports/{batch.batch_id}/download"
+        async with open_sqlite_async(self.db_path) as conn:
+            await conn.execute(
+                """
+                INSERT INTO export_batches (
+                    batch_id, filename, file_path, card_count, media_count,
+                    decks_json, proposal_ids_json, headwords_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch.batch_id,
+                    batch.filename,
+                    batch.file_path,
+                    batch.card_count,
+                    batch.media_count,
+                    json.dumps(batch.decks, ensure_ascii=False),
+                    json.dumps(batch.proposal_ids, ensure_ascii=False),
+                    json.dumps(batch.headwords, ensure_ascii=False),
+                    batch.created_at,
+                ),
+            )
+            await conn.commit()
+        batch.file_exists = Path(batch.file_path).is_file()
+        return batch
+
+    async def list_export_batches(self, *, limit: int = 20) -> list[ApkgExportBatch]:
+        async with open_sqlite_async(self.db_path) as conn:
+            async with conn.execute(
+                """
+                SELECT batch_id, filename, file_path, card_count, media_count,
+                       decks_json, proposal_ids_json, headwords_json, created_at
+                FROM export_batches
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [self._row_to_export_batch(r) for r in rows]
+
+    async def get_export_batch(self, batch_id: str) -> ApkgExportBatch | None:
+        async with open_sqlite_async(self.db_path) as conn:
+            async with conn.execute(
+                """
+                SELECT batch_id, filename, file_path, card_count, media_count,
+                       decks_json, proposal_ids_json, headwords_json, created_at
+                FROM export_batches
+                WHERE batch_id = ?
+                """,
+                (batch_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                return self._row_to_export_batch(row)
+
+    async def prune_old_export_batches(self, *, keep_limit: int) -> list[ApkgExportBatch]:
+        """Remove export_batches rows beyond `keep_limit` most recent and return pruned entries."""
+        keep = max(1, int(keep_limit))
+        async with open_sqlite_async(self.db_path) as conn:
+            async with conn.execute(
+                """
+                SELECT batch_id, filename, file_path, card_count, media_count,
+                       decks_json, proposal_ids_json, headwords_json, created_at
+                FROM export_batches
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT -1 OFFSET ?
+                """,
+                (keep,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            pruned = [self._row_to_export_batch(r) for r in rows]
+            if pruned:
+                placeholders = ",".join("?" for _ in pruned)
+                await conn.execute(
+                    f"DELETE FROM export_batches WHERE batch_id IN ({placeholders})",
+                    [b.batch_id for b in pruned],
+                )
+                await conn.commit()
+            return pruned

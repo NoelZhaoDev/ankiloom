@@ -1,0 +1,39 @@
+# VCS & IDE
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Secrets, private configs, copyrighted dictionaries & local runtime data
+.env
+.env.*
+config.local.yaml
+*.local.yaml
+data/
+RealDict/
+Real Dict/
+*.mdx
+*.mdd
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.apkg
+
+# Local caches & build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+frontend/node_modules/
+frontend/dist/
+tests/
+docs/assets/

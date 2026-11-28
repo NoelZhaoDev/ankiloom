@@ -6,16 +6,20 @@ from ankiloom.anki.client import AnkiConnectClient
 from ankiloom.config import AnkiConfig
 
 ANKILOOM_BASIC_MODEL = "AnkiLoom_Basic"
+ANKILOOM_BASIC_MODEL_ID = 1719842601
 
 ANKILOOM_BASIC_FIELDS: list[str] = [
     "Word",
     "IPA",
     "WordAudio",
+    "POS",
     "Meaning",
     "Sentence",
     "SentenceTrans",
     "SentenceAudio",
     "Notes",
+    "Extra",
+    "ID",
 ]
 
 ANKILOOM_BASIC_CSS = """
@@ -56,6 +60,23 @@ ANKILOOM_BASIC_CSS = """
   margin: 18px 0;
 }
 .nightMode .al-divider { border-top-color: #44403c; }
+.al-pos {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #44403c;
+  background: #f5f5f4;
+  border: 1px solid #d6d3d1;
+  border-radius: 999px;
+  padding: 1px 9px;
+  margin-bottom: 8px;
+}
+.nightMode .al-pos {
+  color: #d6d3d1;
+  background: #292524;
+  border-color: #57534e;
+}
 .al-meaning {
   font-size: 18px;
   font-weight: 500;
@@ -82,8 +103,24 @@ ANKILOOM_BASIC_CSS = """
   border-left: 3px solid #d6d3d1;
   padding-left: 10px;
   margin-top: 12px;
+  white-space: pre-wrap;
 }
 .nightMode .al-notes { color: #a8a29e; border-left-color: #57534e; }
+.al-extra {
+  font-size: 13px;
+  color: #57534e;
+  background: #f5f5f4;
+  border: 1px dashed #d6d3d1;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  white-space: pre-wrap;
+}
+.nightMode .al-extra {
+  color: #a8a29e;
+  background: #292524;
+  border-color: #57534e;
+}
 """.strip()
 
 ANKILOOM_BASIC_TEMPLATES: list[dict[str, str]] = [
@@ -99,6 +136,7 @@ ANKILOOM_BASIC_TEMPLATES: list[dict[str, str]] = [
         "Back": (
             "{{FrontSide}}\n"
             '<hr class="al-divider" />\n'
+            '{{#POS}}<div class="al-pos">{{POS}}</div>{{/POS}}\n'
             '<div class="al-meaning">{{Meaning}}</div>\n'
             "{{#Sentence}}\n"
             '<div class="al-sentence-box">\n'
@@ -108,7 +146,10 @@ ANKILOOM_BASIC_TEMPLATES: list[dict[str, str]] = [
             "{{/Sentence}}\n"
             "{{#Notes}}\n"
             '<div class="al-notes">{{Notes}}</div>\n'
-            "{{/Notes}}"
+            "{{/Notes}}\n"
+            "{{#Extra}}\n"
+            '<div class="al-extra">{{Extra}}</div>\n'
+            "{{/Extra}}"
         ),
     }
 ]

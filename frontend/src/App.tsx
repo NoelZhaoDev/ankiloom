@@ -2,15 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   mediaStreamUrl,
+  setUnauthorizedHandler,
   subscribeProposalStream,
   type AnkiStatus,
   type CardProposal,
+  type DeliveryMode,
   type ExampleCandidate,
   type IntakeSummary,
   type PronunciationCandidate,
   type RawHtmlEntry,
   type SanitizedAppConfig,
 } from './api/client'
+import { ApkgHistoryModal } from './components/ApkgHistoryModal'
+import { AuthGateOverlay } from './components/AuthGateOverlay'
 import { IntakeModal } from './components/IntakeModal'
 import type { ResolvedExtraFieldItem } from './components/ExtraFieldsEditor'
 import { QueueRail } from './components/QueueRail'
@@ -100,8 +104,13 @@ export default function App() {
   const [intakeOpen, setIntakeOpen] = useState(false)
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false)
   const [snapshotModalOpen, setSnapshotModalOpen] = useState(false)
+  const [apkgHistoryOpen, setApkgHistoryOpen] = useState(false)
   const [snapshotExportDir, setSnapshotExportDir] = useState('./data/snapshots')
   const [configRevision, setConfigRevision] = useState(0)
+  const [authChecked, setAuthChecked] = useState(false)
+  const [authRequired, setAuthRequired] = useState(false)
+  const [authenticated, setAuthenticated] = useState(true)
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('ankiconnect')
   const [leftPaneOpen, setLeftPaneOpen] = useState(() => viewportTier === 'wide')
   const [rightPaneOpen, setRightPaneOpen] = useState(() => viewportTier !== 'narrow')
   const [referenceTab, setReferenceTab] = useState<ReferenceTab>('raw')
@@ -125,9 +134,13 @@ export default function App() {
   const [enrichingDictId, setEnrichingDictId] = useState<string | null>(null)
   const [selectingExampleId, setSelectingExampleId] = useState<string | null>(null)
   const [playingTarget, setPlayingTarget] = useState<string | null>(null)
-  const [toast, setToast] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(
-    null,
-  )
+  const [toast, setToast] = useState<{
+    kind: 'info' | 'warn' | 'error'
+    text: string
+    actionLabel?: string
+    actionHref?: string
+    actionDownload?: string
+  } | null>(null)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -175,13 +188,26 @@ export default function App() {
     }
   }, [viewportTier])
 
-  const showToast = useCallback((text: string, kind: 'info' | 'warn' | 'error' = 'info') => {
-    setToast({ kind, text })
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current)
-    }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 4200)
-  }, [])
+  const showToast = useCallback(
+    (
+      text: string,
+      kind: 'info' | 'warn' | 'error' = 'info',
+      action?: { label: string; href: string; download?: string },
+    ) => {
+      setToast({
+        kind,
+        text,
+        actionLabel: action?.label,
+        actionHref: action?.href,
+        actionDownload: action?.download,
+      })
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+      toastTimerRef.current = window.setTimeout(() => setToast(null), action ? 8500 : 4200)
+    },
+    [],
+  )
 
   const playAudioUri = useCallback(
     (uri: string | null | undefined, targetKey: string, fallbackText?: string, lang?: string) => {
@@ -213,6 +239,12 @@ export default function App() {
       if (cfg.runtime?.default_lang) {
         setRuntimeDefaultLang(cfg.runtime.default_lang)
       }
+      if (cfg.anki?.delivery_mode) {
+        setDeliveryMode(cfg.anki.delivery_mode)
+      }
+      if (cfg.auth?.enabled !== undefined) {
+        setAuthRequired(Boolean(cfg.auth.enabled))
+      }
       setAnkiMappings(cfg.anki?.mappings ?? {})
     } catch {
       // Non-fatal fallback to defaults
@@ -223,6 +255,9 @@ export default function App() {
     try {
       const status = await api.getAnkiStatus()
       setAnkiStatus(status)
+      if (status.delivery_mode) {
+        setDeliveryMode(status.delivery_mode)
+      }
     } catch {
       setAnkiStatus({
         online: false,
@@ -254,10 +289,42 @@ export default function App() {
   }, [showToast])
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthRequired(true)
+      setAuthenticated(false)
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .getAuthStatus()
+      .then((st) => {
+        if (cancelled) return
+        setAuthRequired(st.auth_required)
+        setAuthenticated(st.authenticated)
+        setAuthChecked(true)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setAuthChecked(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!authChecked) return
+    if (authRequired && !authenticated) {
+      setLoading(false)
+      return
+    }
     void refreshQueue()
     void refreshAnkiStatus()
     void refreshTtsConfig()
-  }, [refreshQueue, refreshAnkiStatus, refreshTtsConfig])
+  }, [authChecked, authRequired, authenticated, refreshQueue, refreshAnkiStatus, refreshTtsConfig])
 
   const currentLangAnkiMapping = useMemo(() => {
     const langKey = (currentProposal?.lang || runtimeDefaultLang || 'en').trim().toLowerCase()
@@ -1097,6 +1164,47 @@ export default function App() {
     }
   }, [refreshAnkiStatus, refreshQueue, showToast])
 
+  const handleExportApkg = useCallback(async () => {
+    setBusyAction('apkg')
+    try {
+      const summary = await api.exportApkg()
+      if (summary.card_count > 0 && summary.download_url) {
+        const link = document.createElement('a')
+        link.href = summary.download_url
+        link.download = summary.filename || 'ankiloom.apkg'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        showToast(
+          summary.message,
+          summary.skipped_reloom_count > 0 ? 'warn' : 'info',
+          {
+            label: '下载 .apkg',
+            href: summary.download_url,
+            download: summary.filename || 'ankiloom.apkg',
+          },
+        )
+      } else {
+        showToast(summary.message || '当前没有可导出的已确认卡片', 'warn')
+      }
+      await refreshQueue()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导出 APKG 失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }, [refreshQueue, showToast])
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout()
+    } finally {
+      setAuthenticated(false)
+      setQueue([])
+      setActiveProposalId(null)
+    }
+  }, [])
+
   const handleExportSnapshot = useCallback(
     async (customDir?: string) => {
       setBusyAction('snapshot')
@@ -1347,9 +1455,11 @@ export default function App() {
     })
   }, [referenceTab, viewportTier])
 
+  const authLocked = authChecked && authRequired && !authenticated
+
   const hotkeyHandlers = useMemo(
     () => ({
-      disabled: intakeOpen || settingsDrawerOpen || snapshotModalOpen,
+      disabled: intakeOpen || settingsDrawerOpen || snapshotModalOpen || apkgHistoryOpen || authLocked,
       onSelectExample: (localIdx: number) => {
         if (!currentProposal) return
         const totalPages = Math.max(1, Math.ceil(displayedExamples.length / PAGE_SIZE))
@@ -1372,6 +1482,8 @@ export default function App() {
           setIntakeOpen(false)
         } else if (snapshotModalOpen) {
           setSnapshotModalOpen(false)
+        } else if (apkgHistoryOpen) {
+          setApkgHistoryOpen(false)
         } else if (viewportTier !== 'wide' && leftPaneOpen) {
           setLeftPaneOpen(false)
         } else if (viewportTier === 'narrow' && rightPaneOpen) {
@@ -1393,6 +1505,8 @@ export default function App() {
       onNextProposal: () => handleJumpProposal(1),
     }),
     [
+      apkgHistoryOpen,
+      authLocked,
       currentProposal,
       displayedExamples,
       examplePage,
@@ -1420,9 +1534,11 @@ export default function App() {
     (currentProposal && ttsVoices[currentProposal.lang]) || ttsVoices.en || 'en-GB-SoniaNeural'
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100">
+    <div className="h-dvh w-screen overflow-hidden flex flex-col bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100">
       <TopBar
         mode={currentProposal?.mode ?? 'create'}
+        deliveryMode={deliveryMode}
+        authEnabled={authRequired}
         currentIndex={currentIndex}
         queueTotal={queue.length}
         reviewableCount={reviewableCount}
@@ -1439,8 +1555,11 @@ export default function App() {
         onOpenIntake={() => setIntakeOpen(true)}
         onPullFlagged={handlePullFlagged}
         onPushAnki={handlePushAnki}
+        onExportApkg={() => void handleExportApkg()}
+        onOpenApkgHistory={() => setApkgHistoryOpen(true)}
         onExportSnapshot={() => setSnapshotModalOpen(true)}
         onOpenSettings={() => setSettingsDrawerOpen(true)}
+        onLogout={() => void handleLogout()}
       />
 
       {/* Responsive 3-Column Full-Viewport Workspace (Independent Scroll per Column) */}
@@ -1460,6 +1579,7 @@ export default function App() {
         {/* Center Column: Core Assembly Workbench */}
         <ReviewStage
           proposal={currentProposal}
+          deliveryMode={deliveryMode}
           loading={loading}
           batchTotal={queue.length}
           approvedCount={approvedCount}
@@ -1535,6 +1655,7 @@ export default function App() {
           onSkip={handleSkip}
           onOpenIntake={() => setIntakeOpen(true)}
           onPushAnki={handlePushAnki}
+          onExportApkg={() => void handleExportApkg()}
           onResolveConflict={handleResolveConflict}
         />
 
@@ -1572,10 +1693,20 @@ export default function App() {
         onConfirmExport={handleExportSnapshot}
       />
 
+      <ApkgHistoryModal open={apkgHistoryOpen} onClose={() => setApkgHistoryOpen(false)} />
+
+      <AuthGateOverlay
+        open={authLocked}
+        onUnlocked={() => {
+          setAuthenticated(true)
+          showToast('已解锁工作台')
+        }}
+      />
+
       <IntakeModal
         open={intakeOpen}
         defaultLang={currentProposal?.lang ?? runtimeDefaultLang}
-        ankiOnline={ankiStatus?.online ?? false}
+        ankiOnline={deliveryMode === 'apkg' ? true : (ankiStatus?.online ?? false)}
         onRefreshAnkiStatus={refreshAnkiStatus}
         onClose={() => setIntakeOpen(false)}
         onImported={handleImported}
@@ -1590,9 +1721,9 @@ export default function App() {
       />
 
       {toast && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw]">
+        <div className="fixed bottom-16 lg:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw]">
           <div
-            className={`rounded-lg px-4 py-2 text-xs font-medium shadow-lg border ${
+            className={`rounded-lg px-4 py-2 text-xs font-medium shadow-lg border flex items-center gap-3 ${
               toast.kind === 'error'
                 ? 'bg-red-600 text-white border-red-700'
                 : toast.kind === 'warn'
@@ -1600,7 +1731,16 @@ export default function App() {
                   : 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 border-stone-800 dark:border-stone-300'
             }`}
           >
-            {toast.text}
+            <span>{toast.text}</span>
+            {toast.actionHref && toast.actionLabel && (
+              <a
+                href={toast.actionHref}
+                download={toast.actionDownload}
+                className="shrink-0 underline underline-offset-2 font-semibold hover:opacity-80"
+              >
+                {toast.actionLabel}
+              </a>
+            )}
           </div>
         </div>
       )}

@@ -9,6 +9,7 @@ import {
   FastForward,
   Layers,
   Loader2,
+  Package,
   Pencil,
   Plus,
   RotateCcw,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react'
 import type {
   CardProposal,
+  DeliveryMode,
   ExampleCandidate,
   PronunciationCandidate,
 } from '../api/client'
@@ -44,6 +46,7 @@ export interface OnDemandDictModuleState {
 
 interface ReviewStageProps {
   proposal: CardProposal | null
+  deliveryMode: DeliveryMode
   loading: boolean
   batchTotal: number
   approvedCount: number
@@ -116,6 +119,7 @@ interface ReviewStageProps {
   onSkip: () => void
   onOpenIntake: () => void
   onPushAnki: () => void
+  onExportApkg: () => void
   onResolveConflict: (action: 'recreate' | 'skip' | 'update_whitelist') => void
 }
 
@@ -129,6 +133,7 @@ const MODULE_LABELS: { key: OnDemandModule; short: string; full: string }[] = [
 
 export function ReviewStage({
   proposal,
+  deliveryMode,
   loading,
   batchTotal,
   approvedCount,
@@ -195,6 +200,7 @@ export function ReviewStage({
   onSkip,
   onOpenIntake,
   onPushAnki,
+  onExportApkg,
   onResolveConflict,
 }: ReviewStageProps) {
   const [editingExampleKey, setEditingExampleKey] = useState<string | null>(null)
@@ -230,19 +236,29 @@ export function ReviewStage({
             </h1>
             <p className="text-xs text-stone-500 dark:text-stone-400 leading-relaxed">
               {batchTotal > 0
-                ? '可随时点击左侧队列轨道中的任意词条或按 ↑/↓ 方向键秒回微调，确认无误后推送至 Anki。'
-                : '点击右上角「导入/粘贴」投入一批新词，或点击「拉取返工旗标」从 Anki 拉回待优化旧卡。'}
+                ? deliveryMode === 'apkg'
+                  ? '可随时打开左侧队列秒回微调，确认无误后打包导出 .apkg 导入手机或桌面 Anki。'
+                  : '可随时点击左侧队列轨道中的任意词条或按 ↑/↓ 方向键秒回微调，确认无误后推送至 Anki。'
+                : deliveryMode === 'apkg'
+                  ? '点击右上角「导入」投入生词，或通过快捷指令 / API 随手发送词头入队。'
+                  : '点击右上角「导入」投入一批新词，或在「更多」菜单中拉取 Anki 返工旗标旧卡。'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {approvedCount > 0 && (
               <button
                 type="button"
-                onClick={onPushAnki}
+                onClick={deliveryMode === 'apkg' ? onExportApkg : onPushAnki}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-4 py-2 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white transition cursor-pointer"
               >
-                <Send className="h-3.5 w-3.5" />
-                推送 {approvedCount} 张至 Anki
+                {deliveryMode === 'apkg' ? (
+                  <Package className="h-3.5 w-3.5" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {deliveryMode === 'apkg'
+                  ? `导出 ${approvedCount} 张为 APKG`
+                  : `推送 ${approvedCount} 张至 Anki`}
               </button>
             )}
             <button
@@ -364,52 +380,10 @@ export function ReviewStage({
     }
   }
 
-  const renderModuleQuickToggles = (scope: OnDemandModule) => {
-    const scopedDicts = onDemandDicts.filter((d) => getAvailModulesForDict(d.id).includes(scope))
-    if (scopedDicts.length === 0) return null
-    return (
-      <div className="flex flex-wrap items-center gap-1">
-        {scopedDicts.map((dictOpt) => {
-          const modState = onDemandModuleState[dictOpt.id]
-          const isActive = modState ? modState[scope] : dictOpt.triggered
-          const isBusy = enrichingDictId === dictOpt.id
-          const colorStyle = getSourceColorStyle(dictOpt.id, orderedSourceIds)
-
-          return (
-            <button
-              key={`${scope}-${dictOpt.id}`}
-              type="button"
-              disabled={enrichingDictId !== null}
-              onClick={() => onEnrichOnDemand(dictOpt.id, scope)}
-              title={
-                isActive
-                  ? `再次点击取消「${dictOpt.label}」的该模块补充并回退`
-                  : `从「${dictOpt.label}」单独补充该模块`
-              }
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition cursor-pointer disabled:opacity-50 ${
-                isActive
-                  ? `${colorStyle.badge} ring-1 ring-current/25`
-                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-500 dark:text-stone-400 hover:border-stone-300 dark:hover:border-stone-600 hover:text-stone-800 dark:hover:text-stone-200'
-              }`}
-            >
-              {isBusy ? (
-                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-              ) : isActive ? (
-                <RotateCcw className="h-2.5 w-2.5" />
-              ) : (
-                <Plus className="h-2.5 w-2.5" />
-              )}
-              <span>{dictOpt.label}</span>
-            </button>
-          )
-        })}
-      </div>
-    )
-  }
-
   return (
-    <main className="flex-1 min-w-0 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4">
-      <div className="mx-auto max-w-4xl space-y-4">
+    <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3.5 sm:py-4">
+        <div className="mx-auto max-w-4xl space-y-3.5 sm:space-y-4">
         {/* Revisiting APPROVED / SKIPPED status indicator */}
         {(proposal.status === 'APPROVED' || proposal.status === 'SKIPPED') && (
           <div
@@ -516,27 +490,28 @@ export function ReviewStage({
                 disabled={cloningProposal}
                 onClick={onCloneProposal}
                 title="同词头拆新卡：复用已缓存词典候选池，插入队列制作第二张卡片"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 hover:text-stone-900 dark:hover:text-stone-100 disabled:opacity-50 transition cursor-pointer"
+                aria-label="同词头拆新卡"
+                className="inline-flex items-center justify-center rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-1.5 text-stone-500 dark:text-stone-400 hover:bg-stone-50 dark:hover:bg-stone-800 hover:text-stone-900 dark:hover:text-stone-100 disabled:opacity-50 transition cursor-pointer"
               >
                 {cloningProposal ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <CopyPlus className="h-3.5 w-3.5" />
                 )}
-                <span className="hidden sm:inline">拆新卡</span>
               </button>
 
               <button
                 type="button"
                 onClick={onPlayWordAudio}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                title="重播单词发音 (W)"
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                   playingTarget === 'word'
                     ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200'
                     : 'border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-700'
                 }`}
               >
                 <Volume2 className="h-3.5 w-3.5" />
-                单词发音
+                <span className="hidden sm:inline">发音</span>
                 <span className="kbd-cap">W</span>
               </button>
 
@@ -544,14 +519,14 @@ export function ReviewStage({
                 type="button"
                 onClick={onToggleRightPane}
                 title="展开或收起右侧参考与预览栏 (R)"
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                className={`hidden lg:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                   rightPaneOpen
                     ? 'border-stone-400 dark:border-stone-600 bg-stone-100 dark:bg-stone-800 text-stone-900 dark:text-stone-100'
                     : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800'
                 }`}
               >
                 <BookOpen className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">原词典</span>
+                <span>原词典</span>
                 <span className="kbd-cap">R</span>
               </button>
             </div>
@@ -600,7 +575,6 @@ export function ReviewStage({
                   className="w-44 sm:w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50/70 dark:bg-stone-950/60 px-2 py-0.5 font-mono text-xs text-stone-800 dark:text-stone-100 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:border-stone-400 dark:focus:border-stone-500 focus:bg-white dark:focus:bg-stone-950 focus:outline-none transition"
                 />
               </div>
-              {renderModuleQuickToggles('pronunciations')}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -921,17 +895,16 @@ export function ReviewStage({
                   {templateMapsPos && (
                     <span
                       title="当前 Anki 模板已映射 selected_fields.pos 独立字段"
-                      className="rounded border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/50 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      className="hidden sm:inline rounded border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/50 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
                     >
-                      POS 独立字段
+                      POS
                     </span>
                   )}
                 </div>
               )}
-              {renderModuleQuickToggles('definitions')}
             </div>
-            <span className="text-[11px] text-stone-400 dark:text-stone-500">
-              编辑时屏蔽单字母热键 · <span className="font-mono">⌘+Enter</span> 全局放行
+            <span className="hidden xl:inline text-[11px] text-stone-400 dark:text-stone-500">
+              <span className="font-mono">⌘+Enter</span> 放行
             </span>
           </div>
           <DefinitionBuilder
@@ -985,7 +958,7 @@ export function ReviewStage({
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-                候选例句（按 1–5 选句并试听）
+                候选例句
               </h2>
 
               {totalPages > 1 && (
@@ -1015,8 +988,6 @@ export function ReviewStage({
                   </button>
                 </div>
               )}
-
-              {renderModuleQuickToggles('examples')}
 
               {hasSelectedSenses && matchedExampleCount > 0 && (
                 <button
@@ -1374,7 +1345,7 @@ export function ReviewStage({
                         className="flex-1 min-w-0 text-left flex items-start gap-2.5 sm:gap-3 cursor-pointer"
                       >
                         <span
-                          className={`kbd-cap mt-0.5 shrink-0 ${
+                          className={`example-num-cap mt-0.5 shrink-0 ${
                             isSelected
                               ? '!bg-stone-900 !text-white !border-stone-900 dark:!bg-stone-100 dark:!text-stone-900 dark:!border-stone-100'
                               : ''
@@ -1522,8 +1493,8 @@ export function ReviewStage({
           )}
         </section>
 
-        {/* Bottom Action & Keyboard Legend Strip */}
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200/80 dark:border-stone-800 pt-3.5 pb-2 text-xs text-stone-500 dark:text-stone-400">
+        {/* Desktop Bottom Action & Keyboard Legend Strip */}
+        <footer className="hidden lg:flex flex-wrap items-center justify-between gap-3 border-t border-stone-200/80 dark:border-stone-800 pt-3.5 pb-2 text-xs text-stone-500 dark:text-stone-400">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px]">
             <span>
               <span className="kbd-cap mr-1">1-5</span>选句
@@ -1576,6 +1547,36 @@ export function ReviewStage({
             </button>
           </div>
         </footer>
+        </div>
+      </div>
+
+      {/* Mobile / Tablet (<1024px) Sticky Thumb Action Bar */}
+      <div className="lg:hidden shrink-0 border-t border-stone-200 dark:border-stone-800 bg-white/95 dark:bg-stone-900/95 backdrop-blur px-3 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onSkip}
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 px-3.5 py-2.5 text-xs font-medium text-stone-700 dark:text-stone-200 active:scale-[0.98] transition cursor-pointer"
+        >
+          <FastForward className="h-4 w-4" />
+          跳过
+        </button>
+        <button
+          type="button"
+          onClick={onReplayPrimary}
+          title="播音（优先例句，无例句时播单词）"
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 px-3.5 py-2.5 text-xs font-medium text-stone-700 dark:text-stone-200 active:scale-[0.98] transition cursor-pointer"
+        >
+          <Volume2 className="h-4 w-4" />
+          播音
+        </button>
+        <button
+          type="button"
+          onClick={onApprove}
+          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-stone-900 dark:bg-stone-100 px-4 py-2.5 text-xs font-semibold text-white dark:text-stone-900 active:scale-[0.99] transition cursor-pointer"
+        >
+          <Check className="h-4 w-4" />
+          {proposal.status === 'APPROVED' ? '保存并下一词' : '确认并下一词'}
+        </button>
       </div>
     </main>
   )

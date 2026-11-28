@@ -76,8 +76,18 @@ def test_selected_fields_pos_default_and_mapping_detection() -> None:
     legacy = SelectedFields.model_validate({"headword": "record", "definition": "n. 纪录"})
     assert legacy.pos == ""
 
+    # Built-in AnkiLoom_Basic now maps POS by default (V1.5); mappings without POS return False
     default_mapping = AnkiMappingConfig(deck="AnkiLoom::EN")
-    assert default_mapping.maps_pos_field() is False
+    assert default_mapping.maps_pos_field() is True
+
+    no_pos_mapping = AnkiMappingConfig(
+        deck="Legacy::EN",
+        fields={
+            "Word": "{{ selected_fields.headword }}",
+            "Meaning": "{{ selected_fields.definition }}",
+        },
+    )
+    assert no_pos_mapping.maps_pos_field() is False
 
     custom_mapping = AnkiMappingConfig(
         deck="Custom::EN",

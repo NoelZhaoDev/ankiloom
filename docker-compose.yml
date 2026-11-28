@@ -1,0 +1,43 @@
+# AnkiLoom 单容器部署编排（同时支持「桌面 AnkiConnect 模式」与「云端/移动端 APKG 模式」）
+#
+# 快速启动：
+#   1. cp .env.example .env && cp config.template.yaml config.local.yaml
+#   2. 按需在 .env 中设置：
+#      - 桌面直推模式：ANKILOOM_DELIVERY_MODE=ankiconnect（配合 host.docker.internal:8765）
+#      - 云端/移动模式：ANKILOOM_DELIVERY_MODE=apkg
+#        * 公网 HTTPS 暴露时，务必设置强口令 ANKILOOM_API_TOKEN=your_strong_secret
+#        * 仅限 Tailscale / WireGuard / 局域网访问时，可留空 ANKILOOM_API_TOKEN 免密直连
+#   3. docker compose up -d --build
+#
+# 详尽部署与 iOS 快捷指令接入说明见 docs/docker-and-mobile.md
+
+services:
+  ankiloom:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ankiloom:latest
+    container_name: ankiloom
+    restart: unless-stopped
+    ports:
+      - "${ANKILOOM_PORT:-8766}:8766"
+    environment:
+      ANKILOOM_HOST: "0.0.0.0"
+      ANKILOOM_PORT: "8766"
+      # 输出模式：ankiconnect（桌面直推）| apkg（云端/移动打包）| hybrid（双支持）
+      ANKILOOM_DELIVERY_MODE: "${ANKILOOM_DELIVERY_MODE:-ankiconnect}"
+      # 桌面 Docker 访问宿主机 AnkiConnect（Linux 依赖下方 extra_hosts）
+      ANKILOOM_ANKI_CONNECT_URL: "${ANKILOOM_ANKI_CONNECT_URL:-http://host.docker.internal:8765}"
+      # 可选云端安全门禁口令（留空关闭门禁，设值则自动保护 /api/* 与 Web 界面）
+      ANKILOOM_API_TOKEN: "${ANKILOOM_API_TOKEN:-}"
+      # 可选云端 LLM API Key
+      ENV_LLM_API_KEY: "${ENV_LLM_API_KEY:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 持久化工作台状态、缓存、已构建词典 SQLite 与导出的 .apkg 历史包
+      - ./data:/app/data
+      # 挂载本地私有配置（支持在网页右侧配置抽屉直接修改并原子落盘热重载）
+      - ./config.local.yaml:/app/config.local.yaml
+      # 可选：若词典配置了 assets_dir（配套 CSS/JS/图片），取消下方注释按只读挂载
+      - ./RealDict:/app/RealDict:ro

@@ -51,6 +51,8 @@ class ErrorCode(StrEnum):
     E_ANKI_OFF = "E-ANKI-OFF"
     E_ANKI_404 = "E-ANKI-404"
     E_ANKI_DUP = "E-ANKI-DUP"
+    E_MODE_UNSUPPORTED = "E-MODE-UNSUPPORTED"
+    E_AUTH_REQ = "E-AUTH-REQ"
 
 
 class PronunciationCandidate(BaseModel):
@@ -231,3 +233,28 @@ class DictLookupResult(BaseModel):
     hops: list[str] = Field(default_factory=list)
     error_code: str | None = None
     suggestions: list[str] = Field(default_factory=list)
+
+
+class ApkgExportBatch(BaseModel):
+    batch_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    filename: str
+    file_path: str
+    card_count: int = 0
+    media_count: int = 0
+    decks: list[str] = Field(default_factory=list)
+    proposal_ids: list[str] = Field(default_factory=list)
+    headwords: list[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    file_exists: bool = True
+    download_url: str = ""
+
+
+class ApkgExportSummary(BaseModel):
+    batch_id: str | None = None
+    filename: str | None = None
+    card_count: int = 0
+    media_count: int = 0
+    decks: list[str] = Field(default_factory=list)
+    skipped_reloom_count: int = 0
+    download_url: str | None = None
+    message: str = ""

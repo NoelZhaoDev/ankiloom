@@ -10,8 +10,10 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from ankiloom.anki.apkg_exporter import ApkgExporter
 from ankiloom.anki.client import AnkiConnectClient
 from ankiloom.anki.sync_service import AnkiSyncService
+from ankiloom.api.auth import ApiTokenAuthMiddleware
 from ankiloom.api.routes import router as api_router
 from ankiloom.config import AppConfig, load_config, resolve_config_paths
 from ankiloom.config_manager import ConfigManager
@@ -39,6 +41,7 @@ class AppContainer:
     media_resolver: MediaResolver
     anki_client: AnkiConnectClient
     anki_sync: AnkiSyncService
+    apkg_exporter: ApkgExporter
     snapshot_exporter: SnapshotExporter
     event_bus: ProposalEventBus
     scheduler: PrefetchScheduler
@@ -57,6 +60,7 @@ class AppContainer:
         self.anki_sync.config = new_config
         self.anki_sync.client.config = new_config.anki
         self.anki_sync.provisioner.config = new_config.anki
+        self.apkg_exporter.config = new_config
         self.snapshot_exporter.config = new_config
         self.snapshot_exporter.client.config = new_config.anki
         self.scheduler.config = new_config
@@ -103,6 +107,13 @@ def build_container(
         resolved_media,
         client=resolved_anki_client,
     )
+    apkg_exporter = ApkgExporter(
+        config,
+        workbench_repo,
+        resolved_media,
+        mapper=anki_sync.mapper,
+        config_base_dir=config_manager.write_path.parent,
+    )
     snapshot_exporter = SnapshotExporter(config, resolved_anki_client)
     event_bus = ProposalEventBus()
     scheduler = PrefetchScheduler(
@@ -118,6 +129,7 @@ def build_container(
         anki_dedup_checker=anki_sync.find_existing_headwords,
         anki_count_checker=anki_sync.count_existing_headwords,
         dedup_mode_resolver=lambda lang: anki_sync.config.anki.mapping_for_lang(lang).dedup_mode,
+        delivery_mode_resolver=lambda: anki_sync.config.anki.delivery_mode,
     )
     return AppContainer(
         config=config,
@@ -130,6 +142,7 @@ def build_container(
         media_resolver=resolved_media,
         anki_client=resolved_anki_client,
         anki_sync=anki_sync,
+        apkg_exporter=apkg_exporter,
         snapshot_exporter=snapshot_exporter,
         event_bus=event_bus,
         scheduler=scheduler,
@@ -182,12 +195,27 @@ def create_app(
 
     app = FastAPI(title="AnkiLoom", version="0.1.0", lifespan=lifespan)
     app.state.container = container
+    app.add_middleware(ApiTokenAuthMiddleware)
     app.include_router(api_router)
 
     dist_dir = resolve_frontend_dist_dir(frontend_dist_dir)
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    async def serve_pwa_manifest():
+        manifest_path = dist_dir / "manifest.webmanifest"
+        if manifest_path.is_file():
+            return FileResponse(manifest_path, media_type="application/manifest+json")
+        return HTMLResponse("Not Found", status_code=404)
+
+    @app.get("/icon.svg", include_in_schema=False)
+    async def serve_pwa_icon():
+        icon_path = dist_dir / "icon.svg"
+        if icon_path.is_file():
+            return FileResponse(icon_path, media_type="image/svg+xml")
+        return HTMLResponse("Not Found", status_code=404)
 
     @app.get("/", include_in_schema=False)
     async def serve_workbench_index():

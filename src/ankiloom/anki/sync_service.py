@@ -160,10 +160,23 @@ class AnkiSyncService:
         self.mapper = mapper or AnkiFieldMapper()
 
     async def check_status(self) -> dict[str, Any]:
+        delivery_mode = self.config.anki.delivery_mode
+        if delivery_mode == "apkg":
+            return {
+                "online": False,
+                "delivery_mode": delivery_mode,
+                "apkg_ready": True,
+                "api_version": None,
+                "connect_url": self.config.anki.connect_url,
+                "error_code": None,
+                "message": "APKG 离线导出模式（移动端/云端）",
+            }
         try:
             ver = await self.client.version()
             return {
                 "online": True,
+                "delivery_mode": delivery_mode,
+                "apkg_ready": delivery_mode == "hybrid",
                 "api_version": ver,
                 "connect_url": self.config.anki.connect_url,
                 "error_code": None,
@@ -172,6 +185,8 @@ class AnkiSyncService:
         except (AnkiOfflineError, AnkiRpcError) as exc:
             return {
                 "online": False,
+                "delivery_mode": delivery_mode,
+                "apkg_ready": delivery_mode == "hybrid",
                 "api_version": None,
                 "connect_url": self.config.anki.connect_url,
                 "error_code": ErrorCode.E_ANKI_OFF,

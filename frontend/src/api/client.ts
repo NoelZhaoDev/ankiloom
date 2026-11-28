@@ -5,6 +5,37 @@ export type TriggerMode = 'always' | 'fallback' | 'on_demand'
 export type ModuleMode = 'always' | 'fallback' | 'on_demand' | 'off'
 export type ModuleKey = 'ipa' | 'word_audio' | 'definition' | 'examples'
 export type DedupMode = 'strict' | 'warn' | 'off'
+export type DeliveryMode = 'ankiconnect' | 'apkg' | 'hybrid'
+
+export interface AuthStatus {
+  auth_required: boolean
+  authenticated: boolean
+}
+
+export interface ApkgExportBatch {
+  batch_id: string
+  filename: string
+  file_path: string
+  card_count: number
+  media_count: number
+  decks: string[]
+  proposal_ids: string[]
+  headwords: string[]
+  created_at: string
+  file_exists: boolean
+  download_url: string
+}
+
+export interface ApkgExportSummary {
+  batch_id: string | null
+  filename: string | null
+  card_count: number
+  media_count: number
+  decks: string[]
+  skipped_reloom_count: number
+  download_url: string | null
+  message: string
+}
 
 export interface PronunciationCandidate {
   system: string
@@ -133,6 +164,8 @@ export interface IntakeSummary {
 
 export interface AnkiStatus {
   online: boolean
+  delivery_mode?: DeliveryMode
+  apkg_ready?: boolean
   connect_url: string
   error_code: string | null
   message: string
@@ -242,6 +275,11 @@ export interface SanitizedAppConfig {
     host: string
     port: number
   }
+  auth?: {
+    enabled?: boolean
+    api_token_configured?: boolean
+    cookie_max_age_days?: number
+  }
   llm: {
     default_provider: string
     providers: Record<string, SanitizedLLMProvider>
@@ -255,6 +293,8 @@ export interface SanitizedAppConfig {
   }
   dictionaries: Record<string, LanguageDictionariesConfig>
   anki?: {
+    delivery_mode?: DeliveryMode
+    apkg_history_limit?: number
     mappings?: Record<
       string,
       {
@@ -301,6 +341,12 @@ export interface HealthCheckReport {
   dictionaries: HealthProbeItem[]
 }
 
+let onUnauthorizedCallback: (() => void) | null = null
+
+export function setUnauthorizedHandler(cb: (() => void) | null): void {
+  onUnauthorizedCallback = cb
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init)
   const text = await resp.text()
@@ -313,6 +359,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!resp.ok) {
+    if (resp.status === 401 && url !== '/api/auth/login') {
+      onUnauthorizedCallback?.()
+    }
     const detail = payload?.detail
     const detailMsg =
       typeof detail === 'string'
@@ -335,6 +384,23 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => requestJson<AuthStatus>('/api/auth/status'),
+
+  login: (token: string) =>
+    requestJson<{ auth_required: boolean; authenticated: boolean; message?: string }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      },
+    ),
+
+  logout: () =>
+    requestJson<{ authenticated: boolean; message?: string }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
   getAnkiStatus: () => requestJson<AnkiStatus>('/api/anki/status'),
 
   listProposals: (params?: { status?: ProposalStatus; mode?: ProposalMode }) => {
@@ -464,6 +530,15 @@ export const api = {
   pushToAnki: () =>
     requestJson<PushSummary>('/api/anki/push', { method: 'POST' }),
 
+  exportApkg: () =>
+    requestJson<ApkgExportSummary>('/api/anki/export-apkg', { method: 'POST' }),
+
+  listApkgExports: (limit = 20) =>
+    requestJson<{ items: ApkgExportBatch[] }>(`/api/anki/exports?limit=${limit}`),
+
+  apkgDownloadUrl: (batchId: string) =>
+    `/api/anki/exports/${encodeURIComponent(batchId)}/download`,
+
   resolveConflict: (
     proposalId: string,
     action: 'recreate' | 'skip' | 'update_whitelist',
@@ -527,6 +602,8 @@ export const api = {
       voices?: Record<string, string>
     }
     anki?: {
+      delivery_mode?: DeliveryMode
+      apkg_history_limit?: number
       mappings?: Record<
         string,
         {

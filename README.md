@@ -13,9 +13,9 @@
 
 用 Anki 背单词时，最耗神的不是复习，而是**制卡**：翻三本词典对音标、抠真人发音、挑自然例句、贴进模板，还得担心同步覆盖自己手写的助记。AnkiLoom 用极简架构解决这件事：
 
-- **Anki 是唯一真理源（SSOT）**：全系统仅存在三条单向数据流（**新词入库 Intake**、**橙旗旧卡返工 Re-loom**、**只读冷备份 Snapshot**）。**永不回写你的 Excel/CSV**，也**严禁覆盖**你在 Anki 里手写的个人笔记字段。
+- **Anki 是唯一真理源（SSOT）**：支持**桌面 AnkiConnect 直推 + 橙旗旧卡返工（Re-loom）+ 只读快照**，也支持**云端容器 + 移动端 `.apkg` 打包导出 + 随手投递 API（iOS 快捷指令 / 脚本）**。**永不回写你的 Excel/CSV**，也**严禁覆盖**你在 Anki 里手写的个人笔记字段。
 - **配置驱动、隐私隔离**：自带纯 Python 流式 MDict 解析器（零 C 扩展，不解包 GB 级 `.mdd`），词典规则、字段优先级、LLM/TTS 路由与 Anki 模板映射全部由本地 `config.local.yaml` 驱动，支持在网页右侧抽屉实时热重载。
-- **单屏键盘流工作台**：单进程单端口运行，零 Redis/Celery 等重型依赖；左栏队列轨道、中栏听音挑句与按需补充、右栏常驻原词典排版逃生舱 + Anki 实景预览，全程手不离键盘。
+- **单屏极速工作台（桌面三栏 + 移动 PWA）**：单进程单端口运行，零 Redis/Celery 等重型依赖；桌面端全键盘流审卡，移动端底部拇指操作栏 + PWA 主屏安装，随时随地制卡。
 
 ---
 
@@ -156,7 +156,8 @@ AnkiLoom 启动时按以下优先级加载配置：`--config` 参数 → `ANKILO
 
 | 文档 | 解决什么问题 |
 | :--- | :--- |
-| **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `llm` / `tts` / `dictionaries` / `anki` 全部字段详解、`.env` 密钥注入与热重载机制 |
+| **[Docker 容器化部署与移动端随手制卡指南](docs/docker-and-mobile.md)** | 单容器桌面/云端部署、`.apkg` 导出与手机 Anki 导入、可选口令安全门禁、PWA 与 iOS 快捷指令接入 `/api/intake/capture` |
+| **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `auth` / `llm` / `tts` / `dictionaries` / `anki` 全部字段详解、`.env` 密钥注入与热重载机制 |
 | **[词典适配、CSS 选择器与 AI 规范接口](docs/dictionary-adaptation.md)** | 怎么判断词典能不能用、如何写 `L2_CSS` 与 `field_transforms`、**以及让 AI 帮你自动写规则的标准接口与提示词** |
 | **[自定义 Anki 模板局部接管指南](docs/anki-template-guide.md)** | 如何接入你自己已有的多字段 Anki 模板，**只让 AnkiLoom 接管核心字段而不碰你的手写笔记/截图/助记** |
 

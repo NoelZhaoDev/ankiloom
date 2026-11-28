@@ -229,6 +229,12 @@ class ConfigManager:
             providers_out[name] = prov_copy
 
         data["llm"]["providers"] = providers_out
+        if "auth" in data and isinstance(data["auth"], dict):
+            data["auth"] = {
+                "enabled": current_config.auth.enabled,
+                "api_token_configured": current_config.auth.enabled,
+                "cookie_max_age_days": current_config.auth.cookie_max_age_days,
+            }
         data["config_path"] = str(self.write_path)
         return data
 
@@ -409,6 +415,10 @@ class ConfigManager:
                 if not isinstance(anki_doc, CommentedMap):
                     anki_doc = CommentedMap()
                     doc["anki"] = anki_doc
+                if "delivery_mode" in anki_in and anki_in["delivery_mode"]:
+                    anki_doc["delivery_mode"] = str(anki_in["delivery_mode"]).strip().lower()
+                if "apkg_history_limit" in anki_in and anki_in["apkg_history_limit"] is not None:
+                    anki_doc["apkg_history_limit"] = int(anki_in["apkg_history_limit"])
                 mappings_in = anki_in.get("mappings")
                 if isinstance(mappings_in, Mapping):
                     mappings_doc = anki_doc.get("mappings")

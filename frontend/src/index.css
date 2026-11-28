@@ -46,6 +46,35 @@
   box-shadow: 0 1px 0 rgb(28 25 23);
 }
 
+.example-num-cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  height: 1.35rem;
+  padding: 0 0.32rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  border-radius: 0.35rem;
+  border: 1px solid rgb(214 211 209);
+  background: rgb(255 255 255);
+  color: rgb(68 64 60);
+}
+
+.dark .example-num-cap {
+  border-color: rgb(87 83 78);
+  background: rgb(41 37 36);
+  color: rgb(231 229 228);
+}
+
+/* Hide desktop keyboard-shortcut hints on narrow/touch viewports for visual declutter */
+@media (max-width: 1023px) {
+  .kbd-cap {
+    display: none;
+  }
+}
+
 /* Live WYSIWYG AnkiLoom_Basic card styles (mirrors src/ankiloom/anki/provisioner.py) */
 .ankiloom-preview-card {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans", sans-serif;
@@ -170,4 +199,40 @@
 .ankiloom-preview-card.nightMode .al-notes {
   color: #a8a29e;
   border-left-color: #57534e;
+}
+
+.ankiloom-preview-card .al-pos {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: #44403c;
+  background: #f5f5f4;
+  border: 1px solid #d6d3d1;
+  border-radius: 999px;
+  padding: 1px 8px;
+  margin-bottom: 6px;
+}
+
+.ankiloom-preview-card.nightMode .al-pos {
+  color: #d6d3d1;
+  background: #292524;
+  border-color: #57534e;
+}
+
+.ankiloom-preview-card .al-extra {
+  font-size: 12px;
+  color: #57534e;
+  background: #f5f5f4;
+  border: 1px dashed #d6d3d1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-top: 8px;
+  white-space: pre-wrap;
+}
+
+.ankiloom-preview-card.nightMode .al-extra {
+  color: #a8a29e;
+  background: #292524;
+  border-color: #57534e;
 }

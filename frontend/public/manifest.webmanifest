@@ -1,0 +1,17 @@
+{
+  "name": "AnkiLoom · 极速制卡工作台",
+  "short_name": "AnkiLoom",
+  "description": "面向 Anki 的极速制卡中台与随手审卡工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fafaf9",
+  "theme_color": "#1c1917",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

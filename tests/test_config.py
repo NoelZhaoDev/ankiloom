@@ -106,11 +106,17 @@ llm:
 def test_repo_config_template_loads_cleanly() -> None:
     template_path = Path(__file__).resolve().parents[1] / "config.template.yaml"
     cfg = load_config(template_path)
-    assert cfg.version == "1.2"
+    assert cfg.version == "1.5"
+    assert cfg.anki.delivery_mode == "ankiconnect"
     assert "en" in cfg.dictionaries
     assert "ja" in cfg.dictionaries
     assert cfg.anki.mappings["en"].deck == "AnkiLoom::EN"
     assert cfg.anki.mappings["ja"].deck == "AnkiLoom::JA"
     assert "Notes" not in cfg.anki.mappings["en"].reloom_updatable_fields
+    assert "Extra" not in cfg.anki.mappings["en"].reloom_updatable_fields
+    assert "ID" not in cfg.anki.mappings["en"].reloom_updatable_fields
+    assert "POS" in cfg.anki.mappings["en"].fields
+    assert "Extra" in cfg.anki.mappings["en"].fields
+    assert "ID" in cfg.anki.mappings["en"].fields
     assert "proposal.context_hint" in cfg.anki.mappings["en"].fields["Notes"]
     assert "proposal.context_hint" in cfg.anki.mappings["ja"].fields["Notes"]
