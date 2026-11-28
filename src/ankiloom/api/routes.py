@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from jinja2 import TemplateError
 from pydantic import BaseModel, Field
 
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
@@ -1114,6 +1115,7 @@ async def get_anki_preview_template(
         if cfg_front is not None or cfg_back is not None or cfg_css is not None:
             return {
                 "lang": lang.strip().lower() or "en",
+                "deck": mapping.deck,
                 "note_type": mapping.note_type,
                 "card_name": preview_cfg.card_name or "Custom",
                 "source": "config",
@@ -1145,6 +1147,7 @@ async def get_anki_preview_template(
                 back = chosen.get("Back") or chosen.get("afmt") or builtin_back
                 return {
                     "lang": lang.strip().lower() or "en",
+                    "deck": mapping.deck,
                     "note_type": mapping.note_type,
                     "card_name": chosen_name,
                     "source": "anki",
@@ -1159,6 +1162,7 @@ async def get_anki_preview_template(
     # Priority 3: Built-in AnkiLoom_Basic fallback
     return {
         "lang": lang.strip().lower() or "en",
+        "deck": mapping.deck,
         "note_type": mapping.note_type or ANKILOOM_BASIC_MODEL,
         "card_name": ANKILOOM_BASIC_TEMPLATES[0]["Name"],
         "source": "builtin",
@@ -1207,10 +1211,24 @@ async def preview_proposal_fields(
         )
 
     mapping = container.config.anki.mapping_for_lang(draft.lang)
-    rendered = container.anki_sync.mapper.render_fields(
-        draft, mapping, media_filename_map=media_preview_map
-    )
-    return {"proposal_id": proposal_id, "note_type": mapping.note_type, "fields": rendered}
+    try:
+        rendered = container.anki_sync.mapper.render_fields(
+            draft, mapping, media_filename_map=media_preview_map
+        )
+    except TemplateError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": "E-CFG-SCHEMA",
+                "message": f"Anki 字段 Jinja2 模板渲染失败：{exc}",
+            },
+        ) from exc
+    return {
+        "proposal_id": proposal_id,
+        "deck": mapping.deck,
+        "note_type": mapping.note_type,
+        "fields": rendered,
+    }
 
 
 @router.post("/snapshot/export", response_model=SnapshotResult)

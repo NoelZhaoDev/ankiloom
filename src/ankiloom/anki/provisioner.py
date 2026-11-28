@@ -60,6 +60,7 @@ ANKILOOM_BASIC_CSS = """
   font-size: 18px;
   font-weight: 500;
   margin-bottom: 16px;
+  white-space: pre-wrap;
 }
 .al-sentence-box {
   background: #ffffff;

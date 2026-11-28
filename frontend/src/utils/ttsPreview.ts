@@ -1,12 +1,55 @@
-export const VOICE_PRESETS: Record<string, string[]> = {
+export interface VoicePresetItem {
+  value: string
+  label: string
+}
+
+export const VOICE_PRESET_ITEMS: Record<string, VoicePresetItem[]> = {
   en: [
-    'en-GB-SoniaNeural',
-    'en-GB-RyanNeural',
-    'en-US-JennyNeural',
-    'en-US-GuyNeural',
-    'en-US-AriaNeural',
+    { value: 'en-GB-SoniaNeural', label: 'en-GB-SoniaNeural（英音·女）' },
+    { value: 'en-GB-LibbyNeural', label: 'en-GB-LibbyNeural（英音·女）' },
+    { value: 'en-GB-RyanNeural', label: 'en-GB-RyanNeural（英音·男）' },
+    { value: 'en-GB-ThomasNeural', label: 'en-GB-ThomasNeural（英音·男）' },
+    { value: 'en-US-JennyNeural', label: 'en-US-JennyNeural（美音·女）' },
+    { value: 'en-US-AriaNeural', label: 'en-US-AriaNeural（美音·女）' },
+    { value: 'en-US-AvaNeural', label: 'en-US-AvaNeural（美音·女）' },
+    { value: 'en-US-EmmaNeural', label: 'en-US-EmmaNeural（美音·女）' },
+    { value: 'en-US-GuyNeural', label: 'en-US-GuyNeural（美音·男）' },
+    { value: 'en-US-AndrewNeural', label: 'en-US-AndrewNeural（美音·男）' },
+    { value: 'en-US-BrianNeural', label: 'en-US-BrianNeural（美音·男）' },
+    { value: 'en-US-ChristopherNeural', label: 'en-US-ChristopherNeural（美音·男）' },
+    { value: 'en-AU-NatashaNeural', label: 'en-AU-NatashaNeural（澳音·女）' },
+    { value: 'en-AU-WilliamNeural', label: 'en-AU-WilliamNeural（澳音·男）' },
   ],
-  ja: ['ja-JP-NanamiNeural', 'ja-JP-KeitaNeural'],
+  ja: [
+    { value: 'ja-JP-NanamiNeural', label: 'ja-JP-NanamiNeural（日语·女）' },
+    { value: 'ja-JP-KeitaNeural', label: 'ja-JP-KeitaNeural（日语·男）' },
+  ],
+}
+
+export const VOICE_PRESETS: Record<string, string[]> = Object.fromEntries(
+  Object.entries(VOICE_PRESET_ITEMS).map(([lang, items]) => [
+    lang,
+    items.map((item) => item.value),
+  ]),
+)
+
+export function getVoicePresetItemsForLang(lang: string): VoicePresetItem[] {
+  const norm = lang.trim().toLowerCase()
+  return VOICE_PRESET_ITEMS[norm] ?? VOICE_PRESET_ITEMS.en
+}
+
+export function formatVoiceOptionLabel(voice: string, lang?: string): string {
+  const trimmed = voice.trim()
+  if (!trimmed) return ''
+  if (lang) {
+    const found = getVoicePresetItemsForLang(lang).find((item) => item.value === trimmed)
+    if (found) return found.label
+  }
+  for (const items of Object.values(VOICE_PRESET_ITEMS)) {
+    const found = items.find((item) => item.value === trimmed)
+    if (found) return found.label
+  }
+  return trimmed
 }
 
 function fnv1aHex(input: string): string {

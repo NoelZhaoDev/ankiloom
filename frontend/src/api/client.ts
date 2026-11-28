@@ -146,6 +146,7 @@ export interface RawHtmlEntry {
 
 export interface AnkiPreviewTemplate {
   lang: string
+  deck?: string
   note_type: string
   card_name: string
   source: 'config' | 'anki' | 'builtin'
@@ -475,7 +476,7 @@ export const api = {
       example_audio_uri?: string | null
     },
   ) =>
-    requestJson<{ proposal_id: string; note_type: string; fields: Record<string, string> }>(
+    requestJson<{ proposal_id: string; deck?: string; note_type: string; fields: Record<string, string> }>(
       `/api/proposals/${proposalId}/preview-fields`,
       {
         method: 'POST',

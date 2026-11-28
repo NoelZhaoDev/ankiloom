@@ -22,6 +22,7 @@ export type ReferenceTab = 'raw' | 'preview'
 
 interface ReferencePaneProps {
   proposal: CardProposal | null
+  ipaDraft: string
   definitionDraft: string
   rawEntries: RawHtmlEntry[]
   rawLoading: boolean
@@ -134,6 +135,7 @@ ${jsTags}
 
 export function ReferencePane({
   proposal,
+  ipaDraft,
   definitionDraft,
   rawEntries,
   rawLoading,
@@ -154,12 +156,12 @@ export function ReferencePane({
   const [frontOpen, setFrontOpen] = useState(true)
   const [backOpen, setBackOpen] = useState(true)
   const [previewNight, setPreviewNight] = useState(isDark)
+  const [frontFrameHeight, setFrontFrameHeight] = useState(140)
+  const [backFrameHeight, setBackFrameHeight] = useState(280)
 
-  // Custom / AnkiConnect / Builtin template resolution
+  // Unified Custom / AnkiConnect / Builtin template resolution & backend Jinja2 rendered fields
   const [previewTemplate, setPreviewTemplate] = useState<AnkiPreviewTemplate | null>(null)
-  const [renderedCustomFields, setRenderedCustomFields] = useState<Record<string, string> | null>(
-    null,
-  )
+  const [renderedFields, setRenderedFields] = useState<Record<string, string> | null>(null)
 
   useEffect(() => {
     setPreviewNight(isDark)
@@ -167,13 +169,21 @@ export function ReferencePane({
 
   useEffect(() => {
     setCollapsedDicts({})
+    setRenderedFields(null)
   }, [proposal?.proposal_id])
 
-  // Listen to audio playback requests posted from sandboxed Raw HTML & Custom Anki preview iframes
+  // Listen to audio playback & iframe auto-height requests posted from sandboxed Raw HTML & Anki preview iframes
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       const data = ev.data as
-        | { type?: string; dictId?: string; href?: string; uri?: string }
+        | {
+            type?: string
+            dictId?: string
+            href?: string
+            uri?: string
+            side?: 'front' | 'back'
+            height?: number
+          }
         | null
       if (!data || typeof data !== 'object') return
       if (data.type === 'ankiloom:play-raw-sound' && data.dictId && data.href) {
@@ -182,12 +192,33 @@ export function ReferencePane({
           onPlayVirtualUri(`mdd://${data.dictId}/${rel}`, `raw-${data.dictId}`)
         }
       } else if (data.type === 'ankiloom:play-preview-sound' && data.uri) {
-        onPlayVirtualUri(data.uri, 'preview-sound', proposal?.selected_fields.example_text)
+        const isWordAudio =
+          Boolean(proposal?.selected_fields.word_audio_uri) &&
+          data.uri === proposal?.selected_fields.word_audio_uri
+        const fallbackText = isWordAudio
+          ? proposal?.selected_fields.headword
+          : proposal?.selected_fields.example_text
+        onPlayVirtualUri(data.uri, 'preview-sound', fallbackText)
+      } else if (
+        data.type === 'ankiloom:preview-height' &&
+        typeof data.height === 'number' &&
+        Number.isFinite(data.height)
+      ) {
+        if (data.side === 'front') {
+          setFrontFrameHeight(Math.max(96, Math.min(280, Math.ceil(data.height) + 4)))
+        } else if (data.side === 'back') {
+          setBackFrameHeight(Math.max(160, Math.min(460, Math.ceil(data.height) + 4)))
+        }
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [onPlayVirtualUri, proposal?.selected_fields.example_text])
+  }, [
+    onPlayVirtualUri,
+    proposal?.selected_fields.example_text,
+    proposal?.selected_fields.headword,
+    proposal?.selected_fields.word_audio_uri,
+  ])
 
   // Fetch preview template whenever language or config changes
   useEffect(() => {
@@ -206,12 +237,12 @@ export function ReferencePane({
     }
   }, [open, proposal?.lang, configRevision])
 
-  // Render mapped fields via backend Jinja2 mapper when previewing a custom or AnkiConnect template
+  // Unified backend Jinja2 field rendering for ALL template sources (config / anki / builtin)
   const isCustomTemplate =
     previewTemplate !== null && previewTemplate.source !== 'builtin'
 
   useEffect(() => {
-    if (!open || !proposal || activeTab !== 'preview' || !isCustomTemplate) {
+    if (!open || !proposal || activeTab !== 'preview') {
       return
     }
     let cancelled = false
@@ -219,17 +250,17 @@ export function ReferencePane({
       api
         .previewProposalFields(proposal.proposal_id, {
           definition: definitionDraft,
-          ipa: proposal.selected_fields.ipa,
+          ipa: ipaDraft,
           word_audio_uri: proposal.selected_fields.word_audio_uri,
           example_text: proposal.selected_fields.example_text,
           example_translation: proposal.selected_fields.example_translation,
           example_audio_uri: proposal.selected_fields.example_audio_uri,
         })
         .then((res) => {
-          if (!cancelled) setRenderedCustomFields(res.fields)
+          if (!cancelled) setRenderedFields(res.fields)
         })
         .catch(() => {
-          if (!cancelled) setRenderedCustomFields(null)
+          if (!cancelled) setRenderedFields(null)
         })
     }, 150)
 
@@ -239,16 +270,16 @@ export function ReferencePane({
     }
   }, [
     activeTab,
+    configRevision,
     definitionDraft,
-    isCustomTemplate,
+    ipaDraft,
     open,
+    previewTemplate,
     proposal?.proposal_id,
     proposal?.selected_fields.example_audio_uri,
     proposal?.selected_fields.example_text,
     proposal?.selected_fields.example_translation,
-    proposal?.selected_fields.ipa,
     proposal?.selected_fields.word_audio_uri,
-    configRevision,
   ])
 
   const entryKeys = useMemo(
@@ -277,7 +308,7 @@ export function ReferencePane({
   })()
 
   const headword = proposal?.selected_fields.headword || ''
-  const ipa = proposal?.selected_fields.ipa || ''
+  const ipa = ipaDraft || proposal?.selected_fields.ipa || ''
   const wordAudioUri = proposal?.selected_fields.word_audio_uri || null
   const exampleText = proposal?.selected_fields.example_text || ''
   const exampleTrans = proposal?.selected_fields.example_translation || ''
@@ -297,19 +328,19 @@ export function ReferencePane({
     [definitionDraft, exampleAudioUri, exampleText, exampleTrans, headword, ipa, notesValue, wordAudioUri],
   )
 
-  const customRenderedDocs = useMemo(() => {
-    if (!isCustomTemplate || !previewTemplate) return null
-    const fields = renderedCustomFields ?? fallbackFieldsMap
+  const renderedPreviewDocs = useMemo(() => {
+    if (!previewTemplate) return null
+    const fields = renderedFields ?? fallbackFieldsMap
     const { frontHtml, backHtml } = renderAnkiMustache(
       previewTemplate.front,
       previewTemplate.back,
       fields,
     )
     return {
-      frontDoc: buildAnkiPreviewIframeDoc(frontHtml, previewTemplate.css, previewNight),
-      backDoc: buildAnkiPreviewIframeDoc(backHtml, previewTemplate.css, previewNight),
+      frontDoc: buildAnkiPreviewIframeDoc(frontHtml, previewTemplate.css, previewNight, 'front'),
+      backDoc: buildAnkiPreviewIframeDoc(backHtml, previewTemplate.css, previewNight, 'back'),
     }
-  }, [fallbackFieldsMap, isCustomTemplate, previewNight, previewTemplate, renderedCustomFields])
+  }, [fallbackFieldsMap, previewNight, previewTemplate, renderedFields])
 
   if (!open) {
     return null
@@ -493,7 +524,11 @@ export function ReferencePane({
         /* Tab 2: Live WYSIWYG Anki Preview (Built-in or Custom / AnkiConnect Template) */
         <div className="flex-1 min-h-0 flex flex-col bg-stone-50/70 dark:bg-stone-950/60">
           <div className="shrink-0 px-3 py-1.5 border-b border-stone-200/70 dark:border-stone-800/80 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400">
-            <span className="font-mono text-[10px] text-stone-500 dark:text-stone-400 truncate">
+            <span
+              className="font-mono text-[10px] text-stone-500 dark:text-stone-400 truncate"
+              title={`${previewTemplate?.deck ? `${previewTemplate.deck} · ` : ''}${previewTemplate?.note_type || 'AnkiLoom_Basic'} · ${templateSourceLabel}`}
+            >
+              {previewTemplate?.deck ? `${previewTemplate.deck} · ` : ''}
               {previewTemplate?.note_type || 'AnkiLoom_Basic'} · {templateSourceLabel}
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -558,12 +593,13 @@ export function ReferencePane({
 
                   {frontOpen && (
                     <div className="p-2.5 bg-stone-100/70 dark:bg-stone-950/70">
-                      {customRenderedDocs ? (
+                      {renderedPreviewDocs ? (
                         <iframe
-                          title="anki-custom-preview-front"
+                          title="anki-preview-front"
                           sandbox="allow-scripts"
-                          srcDoc={customRenderedDocs.frontDoc}
-                          className="w-full h-[180px] rounded-lg border border-stone-200/80 dark:border-stone-800 block"
+                          srcDoc={renderedPreviewDocs.frontDoc}
+                          style={{ height: `${frontFrameHeight}px` }}
+                          className="w-full rounded-lg border border-stone-200/80 dark:border-stone-800 block"
                         />
                       ) : (
                         <div
@@ -600,12 +636,13 @@ export function ReferencePane({
 
                   {backOpen && (
                     <div className="p-2.5 bg-stone-100/70 dark:bg-stone-950/70">
-                      {customRenderedDocs ? (
+                      {renderedPreviewDocs ? (
                         <iframe
-                          title="anki-custom-preview-back"
+                          title="anki-preview-back"
                           sandbox="allow-scripts"
-                          srcDoc={customRenderedDocs.backDoc}
-                          className="w-full h-[320px] rounded-lg border border-stone-200/80 dark:border-stone-800 block"
+                          srcDoc={renderedPreviewDocs.backDoc}
+                          style={{ height: `${backFrameHeight}px` }}
+                          className="w-full rounded-lg border border-stone-200/80 dark:border-stone-800 block"
                         />
                       ) : (
                         <div

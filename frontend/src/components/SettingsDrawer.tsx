@@ -25,7 +25,9 @@ import {
   type ModuleMode,
   type SanitizedAppConfig,
 } from '../api/client'
-import { VOICE_PRESETS } from '../utils/ttsPreview'
+import { getVoicePresetItemsForLang } from '../utils/ttsPreview'
+
+const CUSTOM_VOICE_OPTION = '__custom__'
 
 const MODULE_TABS: { key: ModuleKey; label: string; short: string }[] = [
   { key: 'ipa', label: '音标 IPA', short: 'IPA' },
@@ -93,6 +95,7 @@ export function SettingsDrawer({
   const [dirtyPriorityLangs, setDirtyPriorityLangs] = useState<Set<string>>(new Set())
   const [dirtyAnkiLangs, setDirtyAnkiLangs] = useState<Set<string>>(new Set())
   const [dragIndex, setDragIndex] = useState<number | null>(null)
+  const [customVoiceMode, setCustomVoiceMode] = useState(false)
 
   const [checkingHealth, setCheckingHealth] = useState(false)
   const [healthReport, setHealthReport] = useState<HealthCheckReport | null>(null)
@@ -122,6 +125,7 @@ export function SettingsDrawer({
       setConfigDraft(cfg)
       setDirtyPriorityLangs(new Set())
       setDirtyAnkiLangs(new Set())
+      setCustomVoiceMode(false)
       const availableLangs = Object.keys(cfg.dictionaries || {})
       const preferred =
         (activeLangHint && availableLangs.includes(activeLangHint) && activeLangHint) ||
@@ -381,6 +385,8 @@ export function SettingsDrawer({
       const res = await api.updateRawConfig(rawYaml)
       setConfigDraft(res.config)
       setDirtyPriorityLangs(new Set())
+      setDirtyAnkiLangs(new Set())
+      setCustomVoiceMode(false)
       onConfigReloaded('YAML 校验通过并已原子落盘热重载')
     } catch (err) {
       const typed = err as Error & { detail?: ConfigValidationDetail | string }
@@ -414,7 +420,10 @@ export function SettingsDrawer({
 
   const providerNames = Object.keys(configDraft?.llm.providers || {})
   const currentVoice = configDraft?.tts.voices?.[selectedLang] ?? ''
-  const voiceOptions = VOICE_PRESETS[selectedLang] ?? VOICE_PRESETS.en
+  const voicePresetItems = getVoicePresetItemsForLang(selectedLang)
+  const isPresetVoice = voicePresetItems.some((item) => item.value === currentVoice)
+  const isCustomVoiceActive =
+    customVoiceMode || (Boolean(currentVoice.trim()) && !isPresetVoice)
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
@@ -595,7 +604,10 @@ export function SettingsDrawer({
                           <button
                             key={lang}
                             type="button"
-                            onClick={() => setSelectedLang(lang)}
+                            onClick={() => {
+                              setSelectedLang(lang)
+                              setCustomVoiceMode(false)
+                            }}
                             className={`rounded-md px-2 py-0.5 text-[11px] font-mono uppercase transition cursor-pointer ${
                               selectedLang === lang
                                 ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900'
@@ -910,39 +922,80 @@ export function SettingsDrawer({
                         </button>
                       </div>
 
-                      <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600 dark:text-stone-300">
-                          TTS 音色 (<span className="font-mono uppercase">{selectedLang}</span>)
-                        </span>
-                        <input
-                          type="text"
-                          list={`tts-voices-${selectedLang}`}
-                          value={currentVoice}
-                          onChange={(e) =>
-                            setConfigDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    tts: {
-                                      ...prev.tts,
-                                      voices: {
-                                        ...prev.tts.voices,
-                                        [selectedLang]: e.target.value,
+                      <div className="space-y-1.5">
+                        <label className="flex items-center justify-between gap-3">
+                          <span className="text-stone-600 dark:text-stone-300">
+                            TTS 音色 (<span className="font-mono uppercase">{selectedLang}</span>)
+                          </span>
+                          <select
+                            aria-label={`TTS 音色 (${selectedLang})`}
+                            value={
+                              isCustomVoiceActive
+                                ? CUSTOM_VOICE_OPTION
+                                : isPresetVoice
+                                  ? currentVoice
+                                  : (voicePresetItems[0]?.value ?? CUSTOM_VOICE_OPTION)
+                            }
+                            onChange={(e) => {
+                              const nextVal = e.target.value
+                              if (nextVal === CUSTOM_VOICE_OPTION) {
+                                setCustomVoiceMode(true)
+                                return
+                              }
+                              setCustomVoiceMode(false)
+                              setConfigDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      tts: {
+                                        ...prev.tts,
+                                        voices: {
+                                          ...prev.tts.voices,
+                                          [selectedLang]: nextVal,
+                                        },
                                       },
-                                    },
-                                  }
-                                : prev,
-                            )
-                          }
-                          placeholder="例如 en-GB-SoniaNeural"
-                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs font-mono text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
-                        />
-                        <datalist id={`tts-voices-${selectedLang}`}>
-                          {voiceOptions.map((voice) => (
-                            <option key={voice} value={voice} />
-                          ))}
-                        </datalist>
-                      </label>
+                                    }
+                                  : prev,
+                              )
+                            }}
+                            className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                          >
+                            {voicePresetItems.map((voice) => (
+                              <option key={voice.value} value={voice.value}>
+                                {voice.label}
+                              </option>
+                            ))}
+                            <option value={CUSTOM_VOICE_OPTION}>自定义音色...</option>
+                          </select>
+                        </label>
+                        {isCustomVoiceActive && (
+                          <div className="flex justify-end">
+                            <input
+                              type="text"
+                              aria-label={`自定义 TTS 音色 (${selectedLang})`}
+                              value={currentVoice}
+                              onChange={(e) =>
+                                setConfigDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        tts: {
+                                          ...prev.tts,
+                                          voices: {
+                                            ...prev.tts.voices,
+                                            [selectedLang]: e.target.value,
+                                          },
+                                        },
+                                      }
+                                    : prev,
+                                )
+                              }
+                              placeholder="输入 Edge-TTS 音色 ID，如 en-IE-EmilyNeural"
+                              className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs font-mono text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
 
                       <label className="flex items-center justify-between gap-3 pt-1">
                         <span className="text-stone-600 dark:text-stone-300">

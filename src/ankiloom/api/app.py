@@ -55,10 +55,12 @@ class AppContainer:
         self.media_resolver.transcode_cache_dir = Path(new_config.storage.tts_cache_dir) / "transcoded"
         self.anki_client.config = new_config.anki
         self.anki_sync.config = new_config
+        self.anki_sync.client.config = new_config.anki
         self.anki_sync.provisioner.config = new_config.anki
         self.snapshot_exporter.config = new_config
+        self.snapshot_exporter.client.config = new_config.anki
         self.scheduler.config = new_config
-        self.intake_service.default_lang = new_config.runtime.default_lang
+        self.intake_service.default_lang = new_config.runtime.default_lang.strip().lower() or "en"
 
 
 def build_container(

@@ -88,10 +88,12 @@ export function buildAnkiPreviewIframeDoc(
   cardHtml: string,
   cardCss: string,
   nightMode: boolean,
+  side?: 'front' | 'back',
 ): string {
   const modeClass = nightMode ? 'nightMode' : ''
   const defaultBodyBg = nightMode ? '#1c1917' : '#fafaf9'
   const defaultText = nightMode ? '#e7e5e4' : '#1c1917'
+  const sideJson = JSON.stringify(side ?? null)
   return `<!doctype html>
 <html class="${modeClass}">
 <head>
@@ -100,6 +102,7 @@ export function buildAnkiPreviewIframeDoc(
   html, body {
     margin: 0;
     padding: 0;
+    height: auto;
     background: ${defaultBodyBg};
     color: ${defaultText};
   }
@@ -135,6 +138,26 @@ export function buildAnkiPreviewIframeDoc(
         window.parent.postMessage({ type: 'ankiloom:play-preview-sound', uri: uri }, '*');
       }
     });
+    (function () {
+      var side = ${sideJson};
+      if (!side) return;
+      function reportHeight() {
+        var card = document.querySelector('.card');
+        var rawH = card ? card.getBoundingClientRect().height : document.body.scrollHeight;
+        var height = Math.ceil(rawH);
+        if (height > 0) {
+          window.parent.postMessage({ type: 'ankiloom:preview-height', side: side, height: height }, '*');
+        }
+      }
+      if (typeof ResizeObserver !== 'undefined') {
+        var card = document.querySelector('.card');
+        if (card) {
+          new ResizeObserver(reportHeight).observe(card);
+        }
+      }
+      window.addEventListener('load', reportHeight);
+      reportHeight();
+    })();
   </script>
 </body>
 </html>`

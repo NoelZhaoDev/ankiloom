@@ -71,9 +71,10 @@ export default function App() {
   const [rawEntries, setRawEntries] = useState<RawHtmlEntry[]>([])
   const [rawLoading, setRawLoading] = useState(false)
 
-  // TTS runtime config for example TTS voice testing
+  // TTS & runtime config synced on startup and config hot-reload
   const [ttsEngine, setTtsEngine] = useState('edge_tts')
   const [ttsVoices, setTtsVoices] = useState<Record<string, string>>({})
+  const [runtimeDefaultLang, setRuntimeDefaultLang] = useState('en')
 
   // Rollback snapshots for reversing selected_fields when user toggles off an on_demand module
   const onDemandRollbackRef = useRef<Record<string, Record<string, OnDemandRollbackSnapshot>>>({})
@@ -168,6 +169,9 @@ export default function App() {
       if (cfg.tts?.voices) setTtsVoices(cfg.tts.voices)
       if (cfg.storage?.snapshot_export_dir) {
         setSnapshotExportDir(cfg.storage.snapshot_export_dir)
+      }
+      if (cfg.runtime?.default_lang) {
+        setRuntimeDefaultLang(cfg.runtime.default_lang)
       }
     } catch {
       // Non-fatal fallback to defaults
@@ -985,6 +989,11 @@ export default function App() {
     })
   }, [referenceTab])
 
+  const handleEnsureRawHtmlOpen = useCallback(() => {
+    setReferenceTab('raw')
+    setRightPaneOpen(true)
+  }, [])
+
   const handleFocusAnkiPreview = useCallback(() => {
     setRightPaneOpen((open) => {
       if (!open) {
@@ -1157,6 +1166,7 @@ export default function App() {
           onPreviewCustomTts={(text, voice) => void handlePreviewCustomTts(text, voice)}
           onApplyCustomExample={handleApplyCustomExample}
           onToggleRightPane={handleToggleRawHtml}
+          onEnsureRawHtmlOpen={handleEnsureRawHtmlOpen}
           onApprove={handleApprove}
           onSkip={handleSkip}
           onOpenIntake={() => setIntakeOpen(true)}
@@ -1167,6 +1177,7 @@ export default function App() {
         {/* Right Column: Permanent Reference & Anki Live Preview (Docked >=1024px, Drawer <1024px) */}
         <ReferencePane
           proposal={currentProposal}
+          ipaDraft={ipaDraft}
           definitionDraft={definitionDraft}
           rawEntries={rawEntries}
           rawLoading={rawLoading}
@@ -1197,7 +1208,7 @@ export default function App() {
 
       <IntakeModal
         open={intakeOpen}
-        defaultLang={currentProposal?.lang ?? 'en'}
+        defaultLang={currentProposal?.lang ?? runtimeDefaultLang}
         ankiOnline={ankiStatus?.online ?? false}
         onRefreshAnkiStatus={refreshAnkiStatus}
         onClose={() => setIntakeOpen(false)}

@@ -25,7 +25,11 @@ import type {
 } from '../api/client'
 import type { ExampleSortMode } from '../utils/exampleSort'
 import { getSourceColorStyle } from '../utils/sourceColors'
-import { buildClientTtsUri, getVoiceOptionsForLang } from '../utils/ttsPreview'
+import {
+  buildClientTtsUri,
+  formatVoiceOptionLabel,
+  getVoiceOptionsForLang,
+} from '../utils/ttsPreview'
 import { DefinitionBuilder } from './DefinitionBuilder'
 
 export type OnDemandModule = 'pronunciations' | 'definitions' | 'examples'
@@ -83,6 +87,7 @@ interface ReviewStageProps {
     audioUri: string
   }) => Promise<void>
   onToggleRightPane: () => void
+  onEnsureRawHtmlOpen: () => void
   onApprove: () => void
   onSkip: () => void
   onOpenIntake: () => void
@@ -139,6 +144,7 @@ export function ReviewStage({
   onPreviewCustomTts,
   onApplyCustomExample,
   onToggleRightPane,
+  onEnsureRawHtmlOpen,
   onApprove,
   onSkip,
   onOpenIntake,
@@ -783,7 +789,7 @@ export function ReviewStage({
             orderedSourceIds={orderedSourceIds}
             currentDraft={definitionDraft}
             onApplyDefinition={onApplyStructuredDefinition}
-            onOpenRawHtml={onToggleRightPane}
+            onOpenRawHtml={onEnsureRawHtmlOpen}
           />
           <textarea
             id="ankiloom-def-input"
@@ -954,7 +960,7 @@ export function ReviewStage({
                     >
                       {voiceOptions.map((v) => (
                         <option key={v} value={v}>
-                          {v}
+                          {formatVoiceOptionLabel(v, proposal.lang)}
                         </option>
                       ))}
                     </select>
@@ -1121,7 +1127,7 @@ export function ReviewStage({
                             >
                               {voiceOptions.map((voice) => (
                                 <option key={voice} value={voice}>
-                                  {voice}
+                                  {formatVoiceOptionLabel(voice, proposal.lang)}
                                 </option>
                               ))}
                             </select>

@@ -129,3 +129,50 @@ def test_v11_settings_drawer_hotkey_suspension_and_multisource_badges() -> None:
     assert "source_label" in stage_src
     assert "available_on_demand_dicts" in stage_src
     assert "onEnrichOnDemand" in stage_src
+
+
+def test_p0_fixes_preview_hot_reload_tts_select_and_idempotent_raw_html_open() -> None:
+    """Regression checks for TODO P0 #1, #2, #3."""
+    # #1: ReferencePane runs preview-fields for ALL templates (including builtin) with previewTemplate & configRevision deps
+    ref_src = (FRONTEND_DIR / "src" / "components" / "ReferencePane.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "!isCustomTemplate" not in ref_src
+    assert "previewProposalFields" in ref_src
+    assert "previewTemplate," in ref_src
+    assert "configRevision," in ref_src
+    assert "ipaDraft," in ref_src
+
+    # #2: SettingsDrawer uses <select> + custom voice option (no <datalist>) with expanded Edge-TTS presets
+    drawer_src = (FRONTEND_DIR / "src" / "components" / "SettingsDrawer.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "<datalist" not in drawer_src
+    assert "CUSTOM_VOICE_OPTION" in drawer_src
+    assert "自定义音色..." in drawer_src
+    assert "getVoicePresetItemsForLang" in drawer_src
+
+    tts_src = (FRONTEND_DIR / "src" / "utils" / "ttsPreview.ts").read_text(encoding="utf-8")
+    for preset_voice in (
+        "en-GB-SoniaNeural",
+        "en-GB-LibbyNeural",
+        "en-GB-RyanNeural",
+        "en-GB-ThomasNeural",
+        "en-US-JennyNeural",
+        "en-US-AvaNeural",
+        "en-US-AndrewNeural",
+        "en-AU-NatashaNeural",
+        "ja-JP-NanamiNeural",
+        "ja-JP-KeitaNeural",
+    ):
+        assert preset_voice in tts_src
+
+    # #3: DefinitionBuilder "打开原词典" uses idempotent onEnsureRawHtmlOpen (never closes right pane)
+    app_src = (FRONTEND_DIR / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert "handleEnsureRawHtmlOpen" in app_src
+    assert "onEnsureRawHtmlOpen={handleEnsureRawHtmlOpen}" in app_src
+
+    stage_src = (FRONTEND_DIR / "src" / "components" / "ReviewStage.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "onOpenRawHtml={onEnsureRawHtmlOpen}" in stage_src
