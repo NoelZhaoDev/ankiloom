@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
+import shutil
+import socket
+import subprocess
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
@@ -14,6 +20,7 @@ from ankiloom.dict_engine.html_compact import (
     build_ai_brief_prompt,
     collect_compact_samples,
     compact_raw_html,
+    pick_representative_headwords,
 )
 from ankiloom.dict_engine.mdict_reader import MDDReader, MDXReader
 from ankiloom.dict_engine.raw_index import (
@@ -34,12 +41,196 @@ app = typer.Typer(
 
 _AUDIO_EXTS = frozenset({".mp3", ".spx", ".aac", ".ogg", ".wav", ".m4a", ".flac"})
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp"})
+_KNOWN_LANG_CODES = frozenset(
+    {
+        "en",
+        "ja",
+        "zh",
+        "ko",
+        "fr",
+        "de",
+        "es",
+        "ru",
+        "it",
+        "pt",
+        "ar",
+        "la",
+        "el",
+        "nl",
+        "pl",
+        "sv",
+        "th",
+        "vi",
+    }
+)
+_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _create_anki_client(anki_cfg: Any):
     from ankiloom.anki.client import AnkiConnectClient
 
     return AnkiConnectClient(anki_cfg)
+
+
+def _create_llm_client(llm_cfg: Any):
+    from ankiloom.llm.client import LLMClient
+
+    return LLMClient(llm_cfg)
+
+
+def _run_subprocess(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[Any]:
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
+
+
+def _run_uvicorn(fastapi_app: Any, *, host: str, port: int) -> None:
+    import uvicorn
+
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+def _resolve_frontend_dir() -> Path:
+    repo_candidate = Path(__file__).resolve().parents[2] / "frontend"
+    if repo_candidate.is_dir():
+        return repo_candidate
+    return Path("frontend")
+
+
+def _needs_frontend_build(frontend_dir: Path, *, rebuild: bool = False) -> bool:
+    if rebuild:
+        return True
+    dist_index = frontend_dir / "dist" / "index.html"
+    if not dist_index.is_file():
+        return True
+    src_dir = frontend_dir / "src"
+    if not src_dir.is_dir():
+        return False
+    dist_mtime = dist_index.stat().st_mtime
+    for item in src_dir.rglob("*"):
+        if item.is_file() and item.stat().st_mtime > dist_mtime:
+            return True
+    return False
+
+
+def _detect_lan_ip() -> str | None:
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return str(ip)
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            sock.close()
+    return None
+
+
+def _slugify_dict_id(primary: str, *, secondary: str = "", lang: str = "dict") -> str:
+    for candidate in (primary, secondary):
+        ascii_only = candidate.encode("ascii", "ignore").decode("ascii").lower()
+        slug = _SLUG_NON_ALNUM_RE.sub("_", ascii_only).strip("_")
+        if slug:
+            return slug
+    digest = hashlib.sha1(f"{primary}:{secondary}".encode("utf-8")).hexdigest()[:6]
+    return f"{lang}_{digest}"
+
+
+def _detect_lang_from_path(
+    file_path: Path, root_dir: Path, *, fallback_lang: str, known_langs: set[str]
+) -> str:
+    try:
+        rel_parts = file_path.relative_to(root_dir).parts[:-1]
+    except ValueError:
+        rel_parts = ()
+    for part in rel_parts:
+        low = part.strip().lower()
+        if low in known_langs:
+            return low
+    return fallback_lang
+
+
+def _find_source_with_lang(
+    cfg: Any, dict_id: str, *, lang: str | None = None
+) -> tuple[str, Any] | None:
+    if lang is not None:
+        norm = lang.strip().lower()
+        src = cfg.dictionaries.get_source(dict_id, lang=norm)
+        return (norm, src) if src is not None else None
+    for lang_key, group in cfg.dictionaries.items():
+        for src in group.sources:
+            if src.id == dict_id:
+                return lang_key, src
+    return None
+
+
+def _select_mdds_for_setup(mdx_path: Path) -> list[Path]:
+    sibling_mdds = discover_sibling_mdds(mdx_path)
+    if not sibling_mdds:
+        return []
+    supported_probes = []
+    for mdd_p in sibling_mdds:
+        probe = MDDReader(mdd_p).probe()
+        if probe.supported:
+            supported_probes.append((mdd_p, probe))
+    audio_vols: list[Path] = []
+    non_audio_large: list[Path] = []
+    for mdd_p, probe in supported_probes:
+        has_audio = any(ext in _AUDIO_EXTS for ext in probe.extension_counts)
+        image_count = sum(cnt for ext, cnt in probe.extension_counts.items() if ext in _IMAGE_EXTS)
+        if has_audio:
+            audio_vols.append(mdd_p)
+        elif image_count >= 50 or probe.size_bytes >= 20 * 1024 * 1024:
+            non_audio_large.append(mdd_p)
+    if audio_vols and non_audio_large:
+        return audio_vols
+    return [mdd_p for mdd_p, _ in supported_probes]
+
+
+def _ensure_local_config_initialized(
+    config: Path | None,
+) -> tuple[Path | None, Path, bool, bool]:
+    """Ensure config.local.yaml (and optional .env) exist without ever overwriting config.template.yaml."""
+    from ankiloom.config import resolve_config_paths
+
+    read_path, write_path = resolve_config_paths(config)
+    created_config = False
+    created_env = False
+
+    if not write_path.exists():
+        template_candidates: list[Path] = []
+        if read_path is not None and read_path.is_file():
+            template_candidates.append(read_path)
+        template_candidates.extend(
+            [
+                write_path.parent / "config.template.yaml",
+                Path("config.template.yaml"),
+                Path(__file__).resolve().parents[2] / "config.template.yaml",
+            ]
+        )
+        template_src = next((p for p in template_candidates if p.is_file()), None)
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        if template_src is not None:
+            shutil.copyfile(template_src, write_path)
+        else:
+            write_path.write_text('version: "1.6"\n', encoding="utf-8")
+        created_config = True
+
+    env_target = write_path.parent / ".env"
+    if not env_target.exists():
+        env_example_candidates = [
+            write_path.parent / ".env.example",
+            Path(".env.example"),
+            Path(__file__).resolve().parents[2] / ".env.example",
+        ]
+        env_src = next((p for p in env_example_candidates if p.is_file()), None)
+        if env_src is not None:
+            shutil.copyfile(env_src, env_target)
+            created_env = True
+
+    return read_path, write_path, created_config, created_env
 
 
 def _format_size_mb(size_bytes: int) -> str:
@@ -417,6 +608,64 @@ def dump_raw(
         typer.echo(output_html)
 
 
+def _generate_ai_brief_file(
+    sqlite_path: Path,
+    *,
+    dict_id: str | None = None,
+    label: str | None = None,
+    lang: str = "en",
+    role: str = "always",
+    words: list[str] | None = None,
+    max_chars: int = 4500,
+    out: Path | None = None,
+    default_out_dir: Path | None = None,
+) -> tuple[Path, list[Any], str, str]:
+    resolved_id = (dict_id or sqlite_path.stem).strip()
+    with open_sqlite_sync(sqlite_path, read_only=True) as conn:
+        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        meta = {str(r["key"]): str(r["value"]) for r in meta_rows}
+        entry_count = int(conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
+        link_count = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
+        media_count = int(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0])
+        ext_counts: dict[str, int] = {}
+        for row in conn.execute("SELECT path_lower FROM media"):
+            ext = Path(str(row["path_lower"])).suffix or "(none)"
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        sorted_exts = dict(sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    resolved_label = (label or meta.get("dict_title") or resolved_id).strip()
+    norm_lang = lang.strip().lower() or "en"
+    samples = collect_compact_samples(
+        sqlite_path,
+        dict_id=resolved_id,
+        words=words,
+        lang=norm_lang,
+        count=2,
+        max_chars_per_sample=max_chars,
+    )
+    if not samples:
+        raise ValueError(f"Unable to extract any valid sample entries from {sqlite_path}")
+
+    prompt_text = build_ai_brief_prompt(
+        dict_id=resolved_id,
+        label=resolved_label,
+        lang=norm_lang,
+        role=role,
+        raw_sqlite_path=sqlite_path.as_posix(),
+        entry_count=entry_count,
+        link_count=link_count,
+        media_count=media_count,
+        media_extensions=sorted_exts,
+        samples=samples,
+    )
+
+    out_base = default_out_dir if default_out_dir is not None else Path("./data")
+    out_path = out if out is not None else out_base / f"ai_brief_{resolved_id}.txt"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(prompt_text, encoding="utf-8")
+    return out_path, samples, prompt_text, resolved_id
+
+
 @app.command("ai-brief")
 def ai_brief(
     sqlite_path: Annotated[Path, typer.Argument(help="Path to Raw Layer SQLite index")],
@@ -469,53 +718,20 @@ def ai_brief(
         )
         raise typer.Exit(code=1)
 
-    resolved_id = (dict_id or sqlite_path.stem).strip()
-    with open_sqlite_sync(sqlite_path, read_only=True) as conn:
-        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
-        meta = {str(r["key"]): str(r["value"]) for r in meta_rows}
-        entry_count = int(conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
-        link_count = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
-        media_count = int(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0])
-        ext_counts: dict[str, int] = {}
-        for row in conn.execute("SELECT path_lower FROM media"):
-            ext = Path(str(row["path_lower"])).suffix or "(none)"
-            ext_counts[ext] = ext_counts.get(ext, 0) + 1
-        sorted_exts = dict(sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0])))
-
-    resolved_label = (label or meta.get("dict_title") or resolved_id).strip()
-    norm_lang = lang.strip().lower() or "en"
-    samples = collect_compact_samples(
-        sqlite_path,
-        dict_id=resolved_id,
-        words=words,
-        lang=norm_lang,
-        count=2,
-        max_chars_per_sample=max_chars,
-    )
-    if not samples:
-        typer.secho(
-            f"Unable to extract any valid sample entries from {sqlite_path}",
-            fg=typer.colors.RED,
-            err=True,
+    try:
+        out_path, samples, prompt_text, resolved_id = _generate_ai_brief_file(
+            sqlite_path,
+            dict_id=dict_id,
+            label=label,
+            lang=lang,
+            role=role,
+            words=words,
+            max_chars=max_chars,
+            out=out,
         )
-        raise typer.Exit(code=1)
-
-    prompt_text = build_ai_brief_prompt(
-        dict_id=resolved_id,
-        label=resolved_label,
-        lang=lang.strip().lower() or "en",
-        role=role,
-        raw_sqlite_path=sqlite_path.as_posix(),
-        entry_count=entry_count,
-        link_count=link_count,
-        media_count=media_count,
-        media_extensions=sorted_exts,
-        samples=samples,
-    )
-
-    out_path = out if out is not None else Path("./data") / f"ai_brief_{resolved_id}.txt"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(prompt_text, encoding="utf-8")
+    except ValueError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     sampled_summary = ", ".join(
         f"{s.headword} ({s.original_chars}->{len(s.compacted_html)} chars)" for s in samples
@@ -526,7 +742,7 @@ def ai_brief(
     typer.echo(f"  Sampled headwords: {sampled_summary}")
     typer.echo("  Next step: Copy or upload this file to ChatGPT / DeepSeek / Claude, then paste the YAML into config.local.yaml.")
     sample_words_cli = " ".join(f'"{s.headword}"' for s in samples)
-    typer.echo(f'  Verify after pasting: uv run ankiloom test-parse "{resolved_id}" {sample_words_cli} --json')
+    typer.echo(f'  Verify after pasting: uv run ankiloom check "{resolved_id}" {sample_words_cli} --json')
 
 
 @app.command("test-parse")
@@ -935,6 +1151,788 @@ def init_anki(
         f"Anki ready: created_decks={res.created_decks}, skipped_decks={res.skipped_decks}, "
         f"created_models={res.created_models}, skipped_models={res.skipped_models}"
     )
+
+
+# ---------------------------------------------------------------------------
+# V1.6 User-Friendly Shortcut Commands (setup / start / doctor / adapt / check / anki-schema)
+# ---------------------------------------------------------------------------
+
+
+@app.command("setup")
+def setup_workbench(
+    dict_dir: Annotated[
+        Path,
+        typer.Argument(help="Directory containing .mdx/.mdd or .jsonl dictionaries (supports en/, ja/ subdirs)"),
+    ],
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", "-l", help="Fallback language code when no language subdir is present"),
+    ] = None,
+    reindex: Annotated[
+        bool,
+        typer.Option("--reindex", help="Force rebuilding Raw Layer SQLite indexes even if up to date"),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional target config path (defaults to config.local.yaml)"),
+    ] = None,
+) -> None:
+    """One-command setup: initialize config, scan & index dictionaries, mount sources, and emit AI briefs."""
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+
+    from ankiloom.config import load_config
+    from ankiloom.config_manager import ConfigManager
+
+    if not dict_dir.is_dir():
+        typer.secho(f"Dictionary directory not found: {dict_dir}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    read_path, write_path, created_cfg, created_env = _ensure_local_config_initialized(config)
+    cfg = load_config(write_path)
+    fallback_lang = (lang or cfg.runtime.default_lang or "en").strip().lower() or "en"
+    known_langs = (
+        set(_KNOWN_LANG_CODES)
+        | set(cfg.dictionaries.languages())
+        | {k.strip().lower() for k in cfg.anki.mappings}
+    )
+
+    data_root = Path("./data") if config is None else (write_path.parent / "data")
+    dicts_out_dir = data_root / "dicts"
+    dicts_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Recursively discover .mdx / .jsonl / .ndjson files (skip hidden paths)
+    discovered: list[Path] = []
+    for path in sorted(dict_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(part.startswith(".") for part in path.relative_to(dict_dir).parts):
+            continue
+        if path.suffix.lower() in {".mdx", ".jsonl", ".ndjson"}:
+            discovered.append(path)
+
+    if not discovered:
+        typer.secho(
+            f"No .mdx or .jsonl dictionaries found under: {dict_dir}",
+            fg=typer.colors.YELLOW,
+        )
+
+    # Track already-mounted sources by resolved sqlite path and by id for idempotency
+    existing_ids: set[str] = set()
+    existing_by_sqlite: dict[Path, tuple[str, str]] = {}
+    for l_code, group in cfg.dictionaries.items():
+        for src in group.sources:
+            existing_ids.add(src.id)
+            try:
+                existing_by_sqlite[Path(src.raw_sqlite_path).expanduser().resolve()] = (
+                    l_code,
+                    src.id,
+                )
+            except OSError:
+                pass
+
+    new_sources_by_lang: dict[str, list[dict[str, Any]]] = {}
+    indexed_count = 0
+    skipped_index_count = 0
+    mounted_count = 0
+    already_mounted_count = 0
+    generated_briefs: list[Path] = []
+
+    for src_file in discovered:
+        detected_lang = _detect_lang_from_path(
+            src_file, dict_dir, fallback_lang=fallback_lang, known_langs=known_langs
+        )
+        parent_name = (
+            src_file.parent.name
+            if src_file.parent != dict_dir and src_file.parent.name.lower() not in known_langs
+            else ""
+        )
+        base_slug = _slugify_dict_id(src_file.stem, secondary=parent_name, lang=detected_lang)
+
+        # Check whether this exact dictionary's default SQLite target is already mounted
+        candidate_sqlite = (dicts_out_dir / f"{base_slug}.sqlite").resolve()
+        existing_match = existing_by_sqlite.get(candidate_sqlite)
+        if existing_match is not None:
+            dict_id = existing_match[1]
+            sqlite_path = dicts_out_dir / f"{dict_id}.sqlite"
+            already_mounted = True
+        else:
+            dict_id = base_slug
+            suffix_num = 2
+            while dict_id in existing_ids:
+                dict_id = f"{base_slug}_{suffix_num}"
+                suffix_num += 1
+            sqlite_path = dicts_out_dir / f"{dict_id}.sqlite"
+            already_mounted = False
+
+        is_jsonl = src_file.suffix.lower() in {".jsonl", ".ndjson"}
+        dict_title = src_file.stem
+
+        if is_jsonl:
+            src_mtime = src_file.stat().st_mtime
+            if sqlite_path.is_file() and not reindex and sqlite_path.stat().st_mtime >= src_mtime:
+                skipped_index_count += 1
+                typer.echo(f"  [skip] {dict_id} ({detected_lang}) SQLite index is up to date")
+            else:
+                count = build_l1_json_sqlite(src_file, sqlite_path, dict_title=dict_title)
+                indexed_count += 1
+                typer.echo(f"  [index] {dict_id} ({detected_lang}) L1 JSONL -> {sqlite_path} ({count} entries)")
+        else:
+            mdx_probe = MDXReader(src_file).probe()
+            if not mdx_probe.supported:
+                typer.secho(
+                    f"  [warn] Skipping unsupported MDX '{src_file.name}': {mdx_probe.note}",
+                    fg=typer.colors.YELLOW,
+                )
+                continue
+            dict_title = (mdx_probe.title or src_file.stem).strip() or src_file.stem
+            selected_mdds = _select_mdds_for_setup(src_file)
+            latest_src_mtime = max(
+                [src_file.stat().st_mtime, *(m.stat().st_mtime for m in selected_mdds)]
+            )
+            if (
+                sqlite_path.is_file()
+                and not reindex
+                and sqlite_path.stat().st_mtime >= latest_src_mtime
+            ):
+                skipped_index_count += 1
+                typer.echo(f"  [skip] {dict_id} ({detected_lang}) SQLite index is up to date")
+            else:
+                stats = build_raw_sqlite(
+                    src_file,
+                    sqlite_path,
+                    mdd_paths=selected_mdds if selected_mdds else None,
+                    include_mdd=bool(selected_mdds),
+                )
+                indexed_count += 1
+                typer.echo(
+                    f"  [index] {dict_id} ({detected_lang}) -> {sqlite_path} "
+                    f"(entries={stats.entry_count}, media={stats.media_count}, {stats.elapsed_sec:.2f}s)"
+                )
+
+        if already_mounted:
+            already_mounted_count += 1
+            continue
+
+        # Detect companion CSS/JS assets folder for Raw HTML Escape Hatch
+        has_companion_assets = any(
+            p.is_file() and p.suffix.lower() in {".css", ".js"}
+            for p in src_file.parent.iterdir()
+        )
+        assets_dir_val = src_file.parent.as_posix() if has_companion_assets else None
+
+        existing_ids.add(dict_id)
+        existing_by_sqlite[sqlite_path.resolve()] = (detected_lang, dict_id)
+        mounted_count += 1
+
+        entry_spec: dict[str, Any] = {
+            "id": dict_id,
+            "label": dict_title,
+            "enabled": True,
+            "tier": "L1_JSON" if is_jsonl else "L2_CSS",
+            "trigger_mode": "always" if is_jsonl else "on_demand",
+            "raw_sqlite_path": sqlite_path.as_posix(),
+            "parser_version": "1.0.0",
+        }
+        if not is_jsonl:
+            entry_spec["selectors"] = {}
+        if assets_dir_val:
+            entry_spec["assets_dir"] = assets_dir_val
+
+        new_sources_by_lang.setdefault(detected_lang, []).append(entry_spec)
+
+        # Auto-generate AI adaptation brief for newly mounted MDX dictionaries
+        if not is_jsonl:
+            try:
+                brief_path, _samples, _prompt, _rid = _generate_ai_brief_file(
+                    sqlite_path,
+                    dict_id=dict_id,
+                    label=dict_title,
+                    lang=detected_lang,
+                    role="always",
+                    default_out_dir=data_root,
+                )
+                generated_briefs.append(brief_path)
+            except Exception as exc:
+                typer.secho(
+                    f"  [warn] Could not generate AI brief for '{dict_id}': {exc}",
+                    fg=typer.colors.YELLOW,
+                )
+
+    def _mutate_doc(doc: CommentedMap) -> None:
+        storage_node = doc.get("storage")
+        if not isinstance(storage_node, CommentedMap):
+            storage_node = CommentedMap()
+            doc["storage"] = storage_node
+        storage_node["dict_dir"] = dict_dir.as_posix()
+
+        if not new_sources_by_lang:
+            return
+        dicts_node = doc.get("dictionaries")
+        if not isinstance(dicts_node, CommentedMap):
+            dicts_node = CommentedMap()
+            doc["dictionaries"] = dicts_node
+
+        for l_code, entries in new_sources_by_lang.items():
+            group_node = dicts_node.get(l_code)
+            if not isinstance(group_node, CommentedMap):
+                group_node = CommentedMap()
+                dicts_node[l_code] = group_node
+            sources_seq = group_node.get("sources")
+            if not isinstance(sources_seq, list):
+                sources_seq = CommentedSeq()
+                group_node["sources"] = sources_seq
+            existing_in_doc = {
+                str(item.get("id"))
+                for item in sources_seq
+                if isinstance(item, dict) and item.get("id")
+            }
+            for spec in entries:
+                if spec["id"] in existing_in_doc:
+                    continue
+                node = CommentedMap()
+                for k, v in spec.items():
+                    node[k] = CommentedMap() if (k == "selectors" and v == {}) else v
+                sources_seq.append(node)
+
+            if not isinstance(group_node.get("field_priority"), CommentedMap):
+                fp = CommentedMap()
+                for fkey in ("ipa", "word_audio", "definition", "examples"):
+                    fp[fkey] = CommentedSeq()
+                group_node["field_priority"] = fp
+
+    mgr = ConfigManager(write_path, read_path=read_path or write_path)
+    mgr.mutate_yaml_sync(_mutate_doc, fallback_config=cfg)
+
+    typer.echo(f"\nSetup complete -> {write_path}")
+    if created_cfg:
+        typer.echo(f"  Created config: {write_path}")
+    if created_env:
+        typer.echo(f"  Created env template: {write_path.parent / '.env'}")
+    typer.echo(
+        f"  Dictionaries: indexed={indexed_count}, skipped_up_to_date={skipped_index_count}, "
+        f"newly_mounted={mounted_count}, already_mounted={already_mounted_count}"
+    )
+    if generated_briefs:
+        typer.echo("  AI adaptation briefs generated:")
+        for bp in generated_briefs:
+            typer.echo(f"    - {bp}")
+    typer.echo("\nNext steps:")
+    typer.echo("  1. Start workbench: uv run ankiloom start")
+    typer.echo("  2. Adapt selectors for any MDX dict: uv run ankiloom adapt <dict_id>")
+
+
+@app.command("start")
+def start_workbench(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    host: Annotated[str | None, typer.Option("--host", help="Bind host")] = None,
+    port: Annotated[int | None, typer.Option("--port", "-p", help="Bind port")] = None,
+    rebuild: Annotated[
+        bool,
+        typer.Option("--rebuild", help="Force rebuilding frontend/dist before starting"),
+    ] = False,
+    no_build: Annotated[
+        bool,
+        typer.Option("--no-build", help="Skip checking or building frontend/dist"),
+    ] = False,
+) -> None:
+    """Start the AnkiLoom workbench (auto-builds frontend if needed, auto-provisions Anki when online)."""
+    from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
+    from ankiloom.anki.provisioner import AnkiProvisioner
+    from ankiloom.api.app import create_app
+    from ankiloom.config import load_config
+
+    cfg = load_config(config)
+    frontend_dir = _resolve_frontend_dir()
+
+    if not no_build and _needs_frontend_build(frontend_dir, rebuild=rebuild):
+        npm_bin = shutil.which("npm")
+        pkg_json = frontend_dir / "package.json"
+        if npm_bin and pkg_json.is_file():
+            typer.echo("Building frontend static bundle...")
+            if not (frontend_dir / "node_modules").is_dir():
+                _run_subprocess([npm_bin, "ci"], cwd=frontend_dir)
+            _run_subprocess([npm_bin, "run", "build"], cwd=frontend_dir)
+        else:
+            typer.secho(
+                "Frontend build skipped (npm not found or frontend/package.json missing). "
+                "Run `cd frontend && npm ci && npm run build` manually if needed.",
+                fg=typer.colors.YELLOW,
+            )
+
+    if cfg.anki.auto_provision and cfg.anki.delivery_mode != "apkg":
+        client = _create_anki_client(cfg.anki)
+
+        async def _try_provision() -> str:
+            try:
+                await asyncio.wait_for(client.version(), timeout=1.5)
+            except (TimeoutError, AnkiOfflineError, AnkiRpcError):
+                return "offline"
+            prov = AnkiProvisioner(cfg.anki, client)
+            res = await prov.ensure_ready()
+            if res.created_decks or res.created_models:
+                return f"created decks={res.created_decks}, models={res.created_models}"
+            return "ready"
+
+        prov_status = asyncio.run(_try_provision())
+        if prov_status == "offline":
+            note = (
+                "Hybrid mode will use APKG export until Anki is opened."
+                if cfg.anki.delivery_mode == "hybrid"
+                else "Start Anki Desktop to enable direct push."
+            )
+            typer.echo(f"AnkiConnect offline ({cfg.anki.connect_url}). {note}")
+        elif prov_status != "ready":
+            typer.echo(f"Anki initialized: {prov_status}")
+
+    bind_host = host or cfg.runtime.host
+    bind_port = port or cfg.runtime.port
+    fastapi_app = create_app(cfg, config_path=config)
+
+    local_host = "127.0.0.1" if bind_host in {"0.0.0.0", "::"} else bind_host
+    typer.echo(f"AnkiLoom workbench -> http://{local_host}:{bind_port}")
+    lan_ip = _detect_lan_ip()
+    if lan_ip:
+        if bind_host in {"0.0.0.0", "::"}:
+            typer.echo(f"LAN / Mobile URL   -> http://{lan_ip}:{bind_port}")
+        else:
+            typer.echo(
+                f"LAN / Mobile tip   -> pass --host 0.0.0.0 to open http://{lan_ip}:{bind_port} on phone"
+            )
+    _run_uvicorn(fastapi_app, host=bind_host, port=bind_port)
+
+
+@app.command("doctor")
+def doctor_check(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON diagnostics"),
+    ] = False,
+) -> None:
+    """One-click environment & connectivity diagnostics (uv, node, ffmpeg, config, dicts, Anki, LLM, TTS)."""
+    from ankiloom.anki.delivery import DeliveryStateService
+    from ankiloom.api.routes import _probe_dict_sqlite_sync
+    from ankiloom.config import load_config, resolve_config_paths
+
+    started = time.perf_counter()
+    uv_bin = shutil.which("uv")
+    node_bin = shutil.which("node")
+    npm_bin = shutil.which("npm")
+    ffmpeg_bin = detect_ffmpeg()
+
+    env_checks = {
+        "uv": {"status": "ok" if uv_bin else "error", "path": uv_bin},
+        "node": {"status": "ok" if node_bin else "warn", "path": node_bin},
+        "npm": {"status": "ok" if npm_bin else "warn", "path": npm_bin},
+        "ffmpeg": {"status": "ok" if ffmpeg_bin else "warn", "path": ffmpeg_bin},
+    }
+
+    read_path, write_path = resolve_config_paths(config)
+    config_error: str | None = None
+    cfg = None
+    try:
+        cfg = load_config(config)
+    except Exception as exc:
+        config_error = str(exc)
+
+    if cfg is None:
+        report: dict[str, Any] = {
+            "status": "error",
+            "environment": env_checks,
+            "config": {
+                "status": "error",
+                "path": str(read_path or write_path),
+                "detail": config_error,
+            },
+        }
+        if json_output:
+            typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            typer.secho(f"Config validation error: {config_error}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    anki_client = _create_anki_client(cfg.anki)
+    delivery = DeliveryStateService(cfg, anki_client)
+    llm_client = _create_llm_client(cfg.llm)
+
+    async def _run_probes() -> dict[str, Any]:
+        async def _probe_anki() -> dict[str, Any]:
+            t0 = time.perf_counter()
+            state = await delivery.get(force=True)
+            ms = int((time.perf_counter() - t0) * 1000)
+            if state.configured_mode == "apkg":
+                return {
+                    "status": "ok",
+                    "configured_mode": state.configured_mode,
+                    "mode_source": state.mode_source,
+                    "effective_channel": state.effective_channel,
+                    "latency_ms": 0,
+                    "detail": state.reason,
+                }
+            if state.anki_online:
+                return {
+                    "status": "ok",
+                    "configured_mode": state.configured_mode,
+                    "mode_source": state.mode_source,
+                    "effective_channel": state.effective_channel,
+                    "api_version": state.api_version,
+                    "latency_ms": ms,
+                    "detail": state.reason,
+                }
+            return {
+                "status": "warn" if state.configured_mode == "hybrid" else "error",
+                "configured_mode": state.configured_mode,
+                "mode_source": state.mode_source,
+                "effective_channel": state.effective_channel,
+                "latency_ms": ms,
+                "detail": state.reason,
+            }
+
+        async def _probe_tts() -> dict[str, Any]:
+            if not cfg.tts.enabled:
+                return {"status": "warn", "detail": "TTS disabled in config"}
+            try:
+                Path(cfg.storage.tts_cache_dir).mkdir(parents=True, exist_ok=True)
+                return {
+                    "status": "ok",
+                    "engine": cfg.tts.default_engine,
+                    "detail": f"Writable cache: {cfg.storage.tts_cache_dir}",
+                }
+            except OSError as exc:
+                return {"status": "error", "detail": str(exc)}
+
+        async def _probe_dict(lang_code: str, src: Any) -> dict[str, Any]:
+            status, detail = await asyncio.to_thread(_probe_dict_sqlite_sync, src.raw_sqlite_path)
+            return {
+                "id": src.id,
+                "lang": lang_code,
+                "label": src.label,
+                "tier": src.tier,
+                "status": status,
+                "detail": detail,
+            }
+
+        async def _probe_llm(name: str) -> dict[str, Any]:
+            try:
+                return await asyncio.wait_for(
+                    llm_client.probe_provider(name, timeout_sec=2.5), timeout=2.8
+                )
+            except TimeoutError:
+                return {"id": name, "name": name, "status": "error", "detail": "Timed out (>2.5s)"}
+
+        provider_names = list(cfg.llm.providers.keys())
+        enabled_dicts = cfg.dictionaries.all_enabled_sources_with_lang()
+        results = await asyncio.gather(
+            _probe_anki(),
+            _probe_tts(),
+            *[_probe_llm(n) for n in provider_names],
+            *[_probe_dict(l_code, s) for l_code, s in enabled_dicts],
+        )
+        anki_res = results[0]
+        tts_res = results[1]
+        llm_res = list(results[2 : 2 + len(provider_names)])
+        dict_res = list(results[2 + len(provider_names) :])
+        return {
+            "anki": anki_res,
+            "tts": tts_res,
+            "llm_providers": llm_res,
+            "dictionaries": dict_res,
+        }
+
+    probed = asyncio.run(_run_probes())
+    all_statuses = [
+        env_checks["uv"]["status"],
+        probed["anki"]["status"],
+        probed["tts"]["status"],
+        *(item["status"] for item in probed["dictionaries"]),
+    ]
+    if all(s == "ok" for s in all_statuses):
+        overall = "ok"
+    elif any(s == "error" for s in all_statuses):
+        overall = "degraded"
+    else:
+        overall = "warn"
+
+    payload = {
+        "status": overall,
+        "total_latency_ms": int((time.perf_counter() - started) * 1000),
+        "environment": env_checks,
+        "config": {
+            "status": "ok",
+            "path": str(read_path or write_path),
+            "delivery_mode": cfg.anki.delivery_mode,
+            "delivery_mode_source": cfg.anki.delivery_mode_source,
+        },
+        **probed,
+    }
+
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    typer.echo(f"AnkiLoom Doctor [{overall.upper()}] ({payload['total_latency_ms']}ms)")
+    typer.echo(
+        f"  Config : OK ({payload['config']['path']} | delivery_mode={cfg.anki.delivery_mode} [{cfg.anki.delivery_mode_source}])"
+    )
+    for tool_name, info in env_checks.items():
+        tag = info["status"].upper()
+        typer.echo(f"  {tool_name:6s} : {tag} ({info['path'] or 'not found'})")
+    typer.echo(f"  Anki   : {probed['anki']['status'].upper()} - {probed['anki']['detail']}")
+    typer.echo(f"  TTS    : {probed['tts']['status'].upper()} - {probed['tts']['detail']}")
+    if probed["dictionaries"]:
+        typer.echo(f"  Dicts  ({len(probed['dictionaries'])}):")
+        for d in probed["dictionaries"]:
+            typer.echo(f"    - [{d['status'].upper()}] {d['id']} ({d['lang']}/{d['tier']}): {d['detail']}")
+    else:
+        typer.echo('  Dicts  : none configured (run `uv run ankiloom setup "<dict_dir>"`)')
+    if probed["llm_providers"]:
+        typer.echo(f"  LLMs   ({len(probed['llm_providers'])}):")
+        for p in probed["llm_providers"]:
+            typer.echo(f"    - [{p['status'].upper()}] {p.get('name', p.get('id'))}: {p.get('detail', '')}")
+
+
+@app.command("adapt")
+def adapt_dict(
+    dict_id: Annotated[str, typer.Argument(help="Dictionary source id configured in YAML")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", "-l", help="Optional language group code"),
+    ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="Override target trigger mode (always | on_demand | fallback)"),
+    ] = None,
+    words: Annotated[
+        list[str] | None,
+        typer.Option("--word", "-w", help="Optional explicit headwords to sample"),
+    ] = None,
+    max_chars: Annotated[
+        int,
+        typer.Option("--max-chars", help="Max compacted HTML characters per sample"),
+    ] = 4500,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Output prompt file path"),
+    ] = None,
+) -> None:
+    """Shortcut for `ai-brief`: look up sqlite/lang/label by dict_id and generate an AI selector prompt."""
+    from ankiloom.config import load_config
+
+    cfg = load_config(config)
+    found = _find_source_with_lang(cfg, dict_id, lang=lang)
+    if found is None:
+        typer.secho(
+            f"Dictionary id '{dict_id}' not found in configuration"
+            + (f" for lang '{lang}'" if lang else ""),
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    resolved_lang, source = found
+    sqlite_path = Path(source.raw_sqlite_path)
+    if not sqlite_path.is_file():
+        typer.secho(
+            f"Raw SQLite file not found for '{dict_id}': {sqlite_path}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    target_role = role or source.trigger_mode or "always"
+    if target_role not in {"always", "on_demand", "fallback"}:
+        target_role = "always"
+
+    try:
+        out_path, samples, prompt_text, resolved_id = _generate_ai_brief_file(
+            sqlite_path,
+            dict_id=source.id,
+            label=source.label,
+            lang=resolved_lang,
+            role=target_role,
+            words=words,
+            max_chars=max_chars,
+            out=out,
+        )
+    except ValueError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    sampled_summary = ", ".join(
+        f"{s.headword} ({s.original_chars}->{len(s.compacted_html)} chars)" for s in samples
+    )
+    typer.echo(
+        f"Generated AI brief for '{source.id}' ({resolved_lang}) -> {out_path} "
+        f"({len(prompt_text)} chars)"
+    )
+    typer.echo(f"  Sampled headwords: {sampled_summary}")
+    typer.echo(f'  Verify after editing YAML: uv run ankiloom check "{resolved_id}"')
+
+
+@app.command("check")
+def check_dict(
+    dict_id: Annotated[str, typer.Argument(help="Dictionary source id configured in YAML")],
+    headwords: Annotated[
+        list[str] | None,
+        typer.Argument(help="Optional headwords to test (auto-picks representative words if omitted)"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", "-l", help="Optional language group code"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output"),
+    ] = False,
+) -> None:
+    """Shortcut for `test-parse`: verify selectors on given words or auto-sampled representative words."""
+    from ankiloom.config import load_config
+
+    cfg = load_config(config)
+    found = _find_source_with_lang(cfg, dict_id, lang=lang)
+    if found is None:
+        typer.secho(
+            f"Dictionary id '{dict_id}' not found in configuration"
+            + (f" for lang '{lang}'" if lang else ""),
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    resolved_lang, source = found
+    sqlite_path = Path(source.raw_sqlite_path)
+    if not sqlite_path.is_file():
+        typer.secho(
+            f"Raw SQLite index not found for '{dict_id}': {sqlite_path}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    target_words = list(headwords) if headwords else []
+    if not target_words:
+        target_words = pick_representative_headwords(sqlite_path, count=3, lang=resolved_lang)
+    if not target_words:
+        typer.secho(
+            f"No sample headwords found in '{sqlite_path}'",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    test_parse(
+        dict_id=dict_id,
+        headwords=target_words,
+        config=config,
+        lang=resolved_lang,
+        json_output=json_output,
+    )
+
+
+@app.command("anki-schema")
+def export_anki_schema_cmd(
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", "-l", help="Target language mapping to bind schema_file to"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Optional explicit Anki Note Type name (defaults to mapping.note_type)"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Optional schema JSON output path (defaults to data/anki_schema/<slug>.json)"),
+    ] = None,
+) -> None:
+    """Export exact Anki Note Type schema to data/anki_schema/ and persist schema_file in config.local.yaml."""
+    from ruamel.yaml.comments import CommentedMap
+
+    from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
+    from ankiloom.anki.model_schema import (
+        _atomic_write_json,
+        fetch_live_model_schema,
+        schema_slug,
+    )
+    from ankiloom.config import load_config
+    from ankiloom.config_manager import ConfigManager
+
+    read_path, write_path, _created_cfg, _created_env = _ensure_local_config_initialized(config)
+    cfg = load_config(write_path)
+    target_lang = (lang or cfg.runtime.default_lang or "en").strip().lower() or "en"
+    mapping = cfg.anki.mapping_for_lang(target_lang)
+    note_type = (model or mapping.note_type or "").strip()
+    if not note_type:
+        typer.secho(f"No note_type configured for lang '{target_lang}'", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    client = _create_anki_client(cfg.anki)
+
+    async def _fetch() -> dict[str, Any]:
+        models = await client.model_names()
+        if models and note_type not in models:
+            raise KeyError(f"Note Type '{note_type}' not found in Anki (available: {models})")
+        exported = await fetch_live_model_schema(client, note_type, timeout=cfg.anki.timeout_sec)
+        if exported is None:
+            raise KeyError(f"Unable to fetch schema for Note Type '{note_type}'")
+        return exported
+
+    try:
+        exported_schema = asyncio.run(_fetch())
+    except (AnkiOfflineError, AnkiRpcError, KeyError, TimeoutError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if out is not None:
+        schema_path = out
+    else:
+        schema_dir = Path(cfg.storage.anki_schema_cache_dir).expanduser()
+        schema_path = schema_dir / f"{schema_slug(note_type)}.json"
+
+    _atomic_write_json(schema_path, exported_schema)
+
+    def _mutate_schema_file(doc: CommentedMap) -> None:
+        anki_node = doc.get("anki")
+        if not isinstance(anki_node, CommentedMap):
+            anki_node = CommentedMap()
+            doc["anki"] = anki_node
+        mappings_node = anki_node.get("mappings")
+        if not isinstance(mappings_node, CommentedMap):
+            mappings_node = CommentedMap()
+            anki_node["mappings"] = mappings_node
+        lang_node = mappings_node.get(target_lang)
+        if not isinstance(lang_node, CommentedMap):
+            lang_node = CommentedMap()
+            lang_node["deck"] = mapping.deck
+            lang_node["note_type"] = note_type
+            lang_node["dedup_field"] = mapping.dedup_field
+            mappings_node[target_lang] = lang_node
+        lang_node["schema_file"] = schema_path.as_posix()
+
+    mgr = ConfigManager(write_path, read_path=read_path or write_path)
+    mgr.mutate_yaml_sync(_mutate_schema_file, fallback_config=cfg)
+
+    typer.echo(
+        f"Exported schema for '{note_type}' (model_id={exported_schema.get('model_id')}, "
+        f"fields={len(exported_schema.get('fields') or [])}) -> {schema_path}"
+    )
+    typer.echo(f"Updated anki.mappings.{target_lang}.schema_file in {write_path}")
 
 
 def main() -> None:

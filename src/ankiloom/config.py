@@ -128,6 +128,7 @@ def _interpolate_env(value: Any, env: Mapping[str, str] | None = None) -> Any:
 class StorageConfig(BaseModel):
     default_intake_path: str | None = None
     intake_sheet_name: str | None = None
+    dict_dir: str | None = None
     snapshot_export_dir: str = "./data/snapshots"
     apkg_export_dir: str = "./data/exports"
     anki_schema_cache_dir: str = "./data/anki_schema"

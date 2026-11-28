@@ -6,6 +6,7 @@ storage:
   # 可选默认进料路径；网页端也支持直接选择 .xlsx/.csv 文件或纯文本批量粘贴
   default_intake_path: null
   intake_sheet_name: null                       # 为空时默认读取首个工作表
+  dict_dir: null                                # 可选：由 `ankiloom setup` 记录的词典根目录
   snapshot_export_dir: "./data/snapshots"
   apkg_export_dir: "./data/exports"             # V1.5 APKG 导出历史留存目录（防移动端下载中断丢卡）
   anki_schema_cache_dir: "./data/anki_schema"   # V1.6 Anki 真实模板 schema 自动缓存目录

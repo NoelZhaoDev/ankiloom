@@ -4,7 +4,7 @@ import asyncio
 import io
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -453,3 +453,27 @@ class ConfigManager:
             _atomic_write_text(self.write_path, rendered)
             self.read_path = self.write_path
             return validated
+
+    def mutate_yaml_sync(
+        self,
+        mutator: Callable[[CommentedMap], None],
+        *,
+        fallback_config: AppConfig | None = None,
+    ) -> AppConfig:
+        """Synchronously mutate YAML via ruamel round-trip, validate via Pydantic, and atomically persist.
+
+        Used by CLI commands (`setup`, `anki-schema`) to preserve all user comments and secrets
+        while enforcing strict schema validation and write-target isolation (`config.local.yaml`).
+        """
+        base_text = self.get_raw_yaml(fallback_config or AppConfig())
+        y = _make_yaml()
+        doc = y.load(base_text)
+        if not isinstance(doc, CommentedMap):
+            doc = CommentedMap()
+        mutator(doc)
+        validated = _validate_plain_or_raise(doc, config_file=self.write_path)
+        buf = io.StringIO()
+        y.dump(doc, buf)
+        _atomic_write_text(self.write_path, buf.getvalue())
+        self.read_path = self.write_path
+        return validated
