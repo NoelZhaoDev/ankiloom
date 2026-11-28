@@ -22,6 +22,10 @@ from fastapi.responses import (
 from jinja2 import TemplateError
 from pydantic import BaseModel, Field
 
+from ankiloom.anki.apkg_exporter import (
+    _build_field_aware_fallback_templates,
+    load_exported_anki_schema,
+)
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
 from ankiloom.anki.provisioner import (
     ANKILOOM_BASIC_CSS,
@@ -31,6 +35,7 @@ from ankiloom.anki.provisioner import (
 from ankiloom.anki.sync_service import PushSummary
 from ankiloom.api.auth import (
     SESSION_COOKIE_NAME,
+    build_scoped_ticket,
     build_session_cookie_value,
     is_https_request,
     is_request_authenticated,
@@ -463,9 +468,11 @@ async def update_config_raw(request: Request) -> dict[str, Any]:
 async def auth_status(request: Request) -> dict[str, Any]:
     container = _get_container(request)
     token = container.config.auth.api_token.strip()
+    authed = is_request_authenticated(request, token)
     return {
         "auth_required": bool(token),
-        "authenticated": is_request_authenticated(request, token),
+        "authenticated": authed,
+        "media_ticket": build_scoped_ticket(token, "media") if (token and authed) else None,
     }
 
 
@@ -474,7 +481,14 @@ async def auth_login(body: AuthLoginRequest, request: Request) -> JSONResponse:
     container = _get_container(request)
     expected = container.config.auth.api_token.strip()
     if not expected:
-        return JSONResponse({"auth_required": False, "authenticated": True, "message": "未开启口令门禁"})
+        return JSONResponse(
+            {
+                "auth_required": False,
+                "authenticated": True,
+                "media_ticket": None,
+                "message": "未开启口令门禁",
+            }
+        )
     if not verify_api_token(body.token, expected):
         raise HTTPException(
             status_code=401,
@@ -482,7 +496,14 @@ async def auth_login(body: AuthLoginRequest, request: Request) -> JSONResponse:
         )
     max_age_sec = int(container.config.auth.cookie_max_age_days) * 86400
     cookie_val = build_session_cookie_value(expected, max_age_sec=max_age_sec)
-    resp = JSONResponse({"auth_required": True, "authenticated": True, "message": "解锁成功"})
+    resp = JSONResponse(
+        {
+            "auth_required": True,
+            "authenticated": True,
+            "media_ticket": build_scoped_ticket(expected, "media"),
+            "message": "解锁成功",
+        }
+    )
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=cookie_val,
@@ -956,6 +977,37 @@ async def get_proposal_raw_html(proposal_id: str, request: Request) -> dict[str,
         raise HTTPException(status_code=404, detail="Proposal not found")
 
     entries = await container.aggregator.fetch_raw_html_entries(proposal)
+    token = container.config.auth.api_token.strip()
+    if token:
+        # Rewrite companion asset URLs to scoped path-ticket form so opaque-origin
+        # sandbox="allow-scripts" iframes load CSS/JS/relative images cleanly without cookies.
+        for entry in entries:
+            dict_id = str(entry.get("dict_id") or "")
+            if not dict_id:
+                continue
+            ticket = build_scoped_ticket(token, f"dict:{dict_id}")
+            old_prefix = f"/api/dicts/{dict_id}/assets/"
+            new_prefix = f"/api/dicts/{dict_id}/s/{ticket}/assets/"
+            base_url = str(entry.get("asset_base_url") or "")
+            if base_url.startswith(old_prefix):
+                entry["asset_base_url"] = new_prefix + base_url[len(old_prefix) :]
+            elif "/assets/" in base_url:
+                entry["asset_base_url"] = base_url.replace("/assets/", f"/s/{ticket}/assets/", 1)
+            for list_key in ("css_urls", "js_urls"):
+                urls = entry.get(list_key)
+                if isinstance(urls, list):
+                    entry[list_key] = [
+                        (
+                            new_prefix + u[len(old_prefix) :]
+                            if isinstance(u, str) and u.startswith(old_prefix)
+                            else (
+                                u.replace("/assets/", f"/s/{ticket}/assets/", 1)
+                                if isinstance(u, str) and "/assets/" in u
+                                else u
+                            )
+                        )
+                        for u in urls
+                    ]
     return {"proposal_id": proposal_id, "entries": entries}
 
 
@@ -1202,8 +1254,11 @@ async def stream_media(
             detail={"error_code": exc.error_code, "message": str(exc)},
         ) from exc
 
+    data = resolved.data
+    total_len = len(data)
     headers = {
         "Cache-Control": "public, max-age=3600",
+        "Accept-Ranges": "bytes",
         "X-AnkiLoom-Anki-Filename": resolved.anki_filename,
         "X-AnkiLoom-Resolved-Uri": resolved.resolved_uri,
     }
@@ -1214,7 +1269,40 @@ async def stream_media(
     if resolved.error_code:
         headers["X-AnkiLoom-Error-Code"] = resolved.error_code
 
-    return Response(content=resolved.data, media_type=resolved.content_type, headers=headers)
+    # Support HTTP Range requests (206 Partial Content) required by iOS Safari / AppleCoreMedia
+    range_header = request.headers.get("range", "").strip()
+    if range_header.lower().startswith("bytes=") and total_len > 0:
+        spec = range_header[6:].split(",")[0].strip()
+        if "-" in spec:
+            start_s, end_s = spec.split("-", 1)
+            try:
+                if start_s == "":
+                    suffix_len = int(end_s)
+                    start = max(0, total_len - suffix_len)
+                    end = total_len - 1
+                else:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else total_len - 1
+            except ValueError:
+                start, end = 0, total_len - 1
+            if start < 0 or start >= total_len or end < start:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total_len}"},
+                )
+            end = min(end, total_len - 1)
+            chunk = data[start : end + 1]
+            headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
+            headers["Content-Length"] = str(len(chunk))
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type=resolved.content_type,
+                headers=headers,
+            )
+
+    headers["Content-Length"] = str(total_len)
+    return Response(content=data, media_type=resolved.content_type, headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -1342,6 +1430,15 @@ def _read_optional_template_file(file_path: str | None, *, base_dir: Path | None
     return None
 
 
+@router.get("/dicts/{dict_id}/s/{ticket}/assets/{asset_path:path}")
+async def get_dict_companion_asset_signed(
+    dict_id: str, ticket: str, asset_path: str, request: Request
+) -> Response:
+    """Scoped-ticket companion asset alias for sandboxed opaque-origin raw-HTML iframes."""
+    _ = ticket  # Validated in ApiTokenAuthMiddleware when auth is enabled
+    return await get_dict_companion_asset(dict_id, asset_path, request)
+
+
 @router.get("/dicts/{dict_id}/assets/{asset_path:path}")
 async def get_dict_companion_asset(dict_id: str, asset_path: str, request: Request) -> Response:
     """Serve read-only companion CSS/JS/image assets from a dictionary's assets_dir or MDD media."""
@@ -1437,6 +1534,42 @@ async def get_anki_preview_template(
                 "maps_pos": mapping.maps_pos_field(),
             }
 
+    # Priority 1.5: Exported real Anki Note Type schema JSON (works offline in cloud APKG mode!)
+    schema = load_exported_anki_schema(mapping.schema_file, base_dir=base_dir)
+    if schema is not None:
+        raw_tmpls = schema.get("templates")
+        chosen_name = "Custom"
+        chosen_front = builtin_front
+        chosen_back = builtin_back
+        preferred_name = preview_cfg.card_name if preview_cfg else None
+        if isinstance(raw_tmpls, list) and raw_tmpls:
+            chosen_obj = next(
+                (
+                    t
+                    for t in raw_tmpls
+                    if isinstance(t, dict)
+                    and preferred_name
+                    and (t.get("Name") == preferred_name or t.get("name") == preferred_name)
+                ),
+                raw_tmpls[0],
+            )
+            if isinstance(chosen_obj, dict):
+                chosen_name = str(chosen_obj.get("Name") or chosen_obj.get("name") or "Custom")
+                chosen_front = str(chosen_obj.get("Front") or chosen_obj.get("qfmt") or builtin_front)
+                chosen_back = str(chosen_obj.get("Back") or chosen_obj.get("afmt") or builtin_back)
+        return {
+            "lang": lang.strip().lower() or "en",
+            "deck": mapping.deck,
+            "note_type": str(schema.get("model_name") or mapping.note_type),
+            "card_name": chosen_name,
+            "source": "config",
+            "front": chosen_front,
+            "back": chosen_back,
+            "css": str(schema.get("css") if schema.get("css") is not None else builtin_css),
+            "fields": mapping.fields,
+            "maps_pos": mapping.maps_pos_field(),
+        }
+
     # Priority 2: Live AnkiConnect template fetch for non-builtin note types (skipped in apkg-only mode)
     if (
         container.config.anki.delivery_mode != "apkg"
@@ -1476,7 +1609,22 @@ async def get_anki_preview_template(
         except (TimeoutError, AnkiOfflineError, AnkiRpcError):
             pass
 
-    # Priority 3: Built-in AnkiLoom_Basic fallback
+    # Priority 3: Field-aware fallback for custom note_types, or built-in AnkiLoom_Basic
+    if mapping.note_type and mapping.note_type != ANKILOOM_BASIC_MODEL:
+        fb = _build_field_aware_fallback_templates(mapping)[0]
+        return {
+            "lang": lang.strip().lower() or "en",
+            "deck": mapping.deck,
+            "note_type": mapping.note_type,
+            "card_name": fb["Name"],
+            "source": "builtin",
+            "front": fb["Front"],
+            "back": fb["Back"],
+            "css": builtin_css,
+            "fields": mapping.fields,
+            "maps_pos": mapping.maps_pos_field(),
+        }
+
     return {
         "lang": lang.strip().lower() or "en",
         "deck": mapping.deck,

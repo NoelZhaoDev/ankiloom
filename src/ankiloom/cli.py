@@ -791,6 +791,13 @@ def inspect_anki(
         str | None,
         typer.Option("--model", "-m", help="Exact Anki Note Type name to inspect fields & card templates"),
     ] = None,
+    export_schema: Annotated[
+        Path | None,
+        typer.Option(
+            "--export-schema",
+            help="Export exact Note Type schema (model_id, ordered fields, templates, CSS) to JSON for cloud APKG export",
+        ),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable JSON output (recommended for AI agents)"),
@@ -799,6 +806,10 @@ def inspect_anki(
     """Read-only inspection of local Anki decks, note types, and field names via AnkiConnect."""
     from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
     from ankiloom.config import load_config
+
+    if export_schema is not None and not model:
+        typer.secho("--export-schema requires --model <NoteType>", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
 
     cfg = load_config(config)
     client = _create_anki_client(cfg.anki)
@@ -824,6 +835,23 @@ def inspect_anki(
                 "default_dedup_field": fields[0] if fields else None,
                 "card_templates": list(templates.keys()),
             }
+            if export_schema is not None:
+                model_ids = await client.model_names_and_ids()
+                css = await client.model_styling(model)
+                out["exported_schema"] = {
+                    "model_name": model,
+                    "model_id": model_ids.get(model),
+                    "fields": fields,
+                    "templates": [
+                        {
+                            "Name": t_name,
+                            "Front": t_obj.get("Front") or t_obj.get("qfmt") or "",
+                            "Back": t_obj.get("Back") or t_obj.get("afmt") or "",
+                        }
+                        for t_name, t_obj in templates.items()
+                    ],
+                    "css": css,
+                }
         return out
 
     try:
@@ -831,6 +859,14 @@ def inspect_anki(
     except (AnkiOfflineError, AnkiRpcError, KeyError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
+
+    if export_schema is not None and "exported_schema" in data:
+        export_schema.parent.mkdir(parents=True, exist_ok=True)
+        export_schema.write_text(
+            json.dumps(data["exported_schema"], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        data["exported_schema_path"] = str(export_schema)
 
     if json_output:
         typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
@@ -847,6 +883,12 @@ def inspect_anki(
         for idx, fname in enumerate(selected["fields"], start=1):
             suffix = "  <-- first field (recommended dedup_field)" if idx == 1 else ""
             typer.echo(f"    {idx}. {fname}{suffix}")
+        if export_schema is not None:
+            typer.echo(
+                f"\nExported exact Anki Note Type schema -> {export_schema}\n"
+                f'  Mount this file in Docker/cloud and set `schema_file: "{export_schema.as_posix()}"` '
+                f"under `anki.mappings.<lang>` so APKG imports merge cleanly into '{selected['name']}'."
+            )
     else:
         typer.echo('\nTip: Run `uv run ankiloom inspect-anki --model "<NoteType>"` to inspect exact fields.')
 

@@ -74,6 +74,22 @@ docker compose up -d --build
    - **Android (AnkiDroid)**：下载后直接点击 `.apkg` 文件选择 AnkiDroid 导入。
    - **防下载中断兜底**：服务端自动保留最近 20 次导出批次，万一手机网络中断，可随时点击顶栏 **「⋯ 更多 → APKG 导出历史」** 重新下载。
 
+### 自定义 Anki 模板（非 `AnkiLoom_Basic`）导出 `.apkg` 零克隆指南
+
+如果你在 Anki 里使用的是自己的自定义笔记类型（例如 `eng`），**不要留空模板定义**，只需在桌面端开启 Anki 后执行一次导出：
+
+```bash
+uv run ankiloom inspect-anki --model "你的模板名" --export-schema "./data/anki_schema_en.json"
+```
+
+然后将生成的 JSON 文件放入 `./data/` 挂载目录，并在 `config.local.yaml` 对应语种的 `anki.mappings.<lang>` 下添加一行：
+
+```yaml
+schema_file: "./data/anki_schema_en.json"
+```
+
+这样导出的 `.apkg` 会携带与你桌面/手机 Anki **完全一致的 `model_id`、全部有序字段、卡面模板与 CSS**，导入手机 Anki 时会自动无缝并入原模板，且云端网页右栏「Anki 实景预览」也会 100% 还原你的自定义卡面。
+
 ---
 
 ## 四、随手投递 API（`POST /api/intake/capture`）与 iOS 快捷指令

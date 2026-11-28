@@ -10,6 +10,7 @@ export type DeliveryMode = 'ankiconnect' | 'apkg' | 'hybrid'
 export interface AuthStatus {
   auth_required: boolean
   authenticated: boolean
+  media_ticket?: string | null
 }
 
 export interface ApkgExportBatch {
@@ -342,9 +343,21 @@ export interface HealthCheckReport {
 }
 
 let onUnauthorizedCallback: (() => void) | null = null
+let activeMediaTicket: string | null = null
 
 export function setUnauthorizedHandler(cb: (() => void) | null): void {
   onUnauthorizedCallback = cb
+}
+
+export function setMediaTicket(ticket: string | null | undefined): void {
+  const cleaned = typeof ticket === 'string' ? ticket.trim() : ''
+  activeMediaTicket = cleaned || null
+}
+
+export function withMediaTicket(url: string): string {
+  if (!activeMediaTicket) return url
+  const sep = url.includes('?') ? '&' : '?'
+  return `${url}${sep}mt=${encodeURIComponent(activeMediaTicket)}`
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -360,6 +373,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!resp.ok) {
     if (resp.status === 401 && url !== '/api/auth/login') {
+      activeMediaTicket = null
       onUnauthorizedCallback?.()
     }
     const detail = payload?.detail
@@ -384,22 +398,33 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getAuthStatus: () => requestJson<AuthStatus>('/api/auth/status'),
+  getAuthStatus: async () => {
+    const res = await requestJson<AuthStatus>('/api/auth/status')
+    setMediaTicket(res.media_ticket)
+    return res
+  },
 
-  login: (token: string) =>
-    requestJson<{ auth_required: boolean; authenticated: boolean; message?: string }>(
-      '/api/auth/login',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
-      },
-    ),
-
-  logout: () =>
-    requestJson<{ authenticated: boolean; message?: string }>('/api/auth/logout', {
+  login: async (token: string) => {
+    const res = await requestJson<{
+      auth_required: boolean
+      authenticated: boolean
+      media_ticket?: string | null
+      message?: string
+    }>('/api/auth/login', {
       method: 'POST',
-    }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    })
+    setMediaTicket(res.media_ticket)
+    return res
+  },
+
+  logout: async () => {
+    setMediaTicket(null)
+    return requestJson<{ authenticated: boolean; message?: string }>('/api/auth/logout', {
+      method: 'POST',
+    })
+  },
 
   getAnkiStatus: () => requestJson<AnkiStatus>('/api/anki/status'),
 
@@ -537,7 +562,7 @@ export const api = {
     requestJson<{ items: ApkgExportBatch[] }>(`/api/anki/exports?limit=${limit}`),
 
   apkgDownloadUrl: (batchId: string) =>
-    `/api/anki/exports/${encodeURIComponent(batchId)}/download`,
+    withMediaTicket(`/api/anki/exports/${encodeURIComponent(batchId)}/download`),
 
   resolveConflict: (
     proposalId: string,
@@ -644,6 +669,7 @@ export function mediaStreamUrl(uri: string, fallbackText?: string, lang?: string
   const qs = new URLSearchParams({ uri })
   if (fallbackText) qs.set('fallback_text', fallbackText)
   if (lang) qs.set('lang', lang)
+  if (activeMediaTicket) qs.set('mt', activeMediaTicket)
   return `/api/media/stream?${qs.toString()}`
 }
 

@@ -184,6 +184,9 @@ anki:
       #     multiline: true
       #     placeholder: "词源、搭配、来源链接等扩展信息..."
       #     anki_field: "Extra"
+      # 可选：自定义模板在云端 APKG 模式下保持与桌面 Anki 完全一致的 model_id、完整字段与卡面模板
+      # 在桌面端运行 `uv run ankiloom inspect-anki --model "<模板名>" --export-schema "./data/anki_schema.json"` 后填入：
+      # schema_file: "./data/anki_schema.json"
       # 可选自定义 Anki 实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
       # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
       # preview:

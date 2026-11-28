@@ -4,6 +4,7 @@ import {
   mediaStreamUrl,
   setUnauthorizedHandler,
   subscribeProposalStream,
+  withMediaTicket,
   type AnkiStatus,
   type CardProposal,
   type DeliveryMode,
@@ -1169,8 +1170,9 @@ export default function App() {
     try {
       const summary = await api.exportApkg()
       if (summary.card_count > 0 && summary.download_url) {
+        const downloadHref = withMediaTicket(summary.download_url)
         const link = document.createElement('a')
-        link.href = summary.download_url
+        link.href = downloadHref
         link.download = summary.filename || 'ankiloom.apkg'
         document.body.appendChild(link)
         link.click()
@@ -1180,7 +1182,7 @@ export default function App() {
           summary.skipped_reloom_count > 0 ? 'warn' : 'info',
           {
             label: '下载 .apkg',
-            href: summary.download_url,
+            href: downloadHref,
             download: summary.filename || 'ankiloom.apkg',
           },
         )

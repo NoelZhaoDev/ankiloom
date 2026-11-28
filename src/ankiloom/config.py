@@ -293,6 +293,7 @@ class DictionarySourceConfig(BaseModel):
         """
         fingerprint_payload = {
             "tier": self.tier,
+            "parser_epoch": 2 if self.tier == "L2_CSS" else 1,
             "selectors": self.selectors,
             "field_transforms": {
                 k: v.model_dump(mode="json")
@@ -462,6 +463,7 @@ class AnkiMappingConfig(BaseModel):
     )
     editable_extra_fields: list[EditableExtraFieldConfig] = Field(default_factory=list)
     preview: AnkiPreviewConfig | None = None
+    schema_file: str | None = None
 
     @model_validator(mode="after")
     def _validate_unique_extra_keys(self) -> AnkiMappingConfig:
@@ -642,7 +644,9 @@ def validate_config_mapping(
         raise ValueError("Invalid YAML root object: expected a mapping")
     env_lookup = _build_env_lookup(config_file)
     interpolated = _interpolate_env(dict(parsed), env=env_lookup)
-    overridden = _apply_env_overrides(interpolated, env=env_lookup)
+    # Direct ANKILOOM_* overrides only read real os.environ (e.g. Docker container env),
+    # so workspace .env never silently overrides explicit YAML edits or pollutes tests.
+    overridden = _apply_env_overrides(interpolated, env=os.environ)
     return AppConfig.model_validate(overridden)
 
 

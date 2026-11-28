@@ -102,6 +102,7 @@ def test_optional_auth_gate_disabled_vs_enabled_bearer_cookie_and_logout(tmp_pat
         assert client.get("/api/auth/status").json() == {
             "auth_required": False,
             "authenticated": True,
+            "media_ticket": None,
         }
         assert client.get("/api/proposals").status_code == 200
 
@@ -115,7 +116,7 @@ def test_optional_auth_gate_disabled_vs_enabled_bearer_cookie_and_logout(tmp_pat
         assert health.json()["auth_required"] is True
 
         st = client.get("/api/auth/status").json()
-        assert st == {"auth_required": True, "authenticated": False}
+        assert st == {"auth_required": True, "authenticated": False, "media_ticket": None}
 
         # Protected APIs reject unauthenticated requests with 401 E-AUTH-REQ
         unauth = client.get("/api/proposals")

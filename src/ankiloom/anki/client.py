@@ -81,6 +81,12 @@ class AnkiConnectClient:
     async def model_names(self) -> list[str]:
         return list(await self.invoke("modelNames") or [])
 
+    async def model_names_and_ids(self) -> dict[str, int]:
+        res = await self.invoke("modelNamesAndIds")
+        if not isinstance(res, dict):
+            return {}
+        return {str(k): int(v) for k, v in res.items()}
+
     async def model_field_names(self, model_name: str) -> list[str]:
         return list(await self.invoke("modelFieldNames", modelName=model_name) or [])
 

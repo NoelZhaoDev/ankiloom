@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import time
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -12,6 +14,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from ankiloom.models import ErrorCode
 
 SESSION_COOKIE_NAME = "ankiloom_session"
+MEDIA_TICKET_QUERY_PARAM = "mt"
+
+_SIGNED_DICT_ASSET_PATH_RE = re.compile(r"^/api/dicts/([^/]+)/s/([^/]+)/assets/.+")
+_EXPORT_DOWNLOAD_PATH_RE = re.compile(r"^/api/anki/exports/[^/]+/download$")
 
 _PUBLIC_API_EXACT_PATHS = frozenset(
     {
@@ -26,6 +32,38 @@ _PUBLIC_API_EXACT_PATHS = frozenset(
 def _sign_session(token: str, expires_ts: int) -> str:
     msg = f"ankiloom-session:{expires_ts}".encode()
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _sign_ticket(token: str, scope: str, expires_ts: int) -> str:
+    msg = f"ankiloom-ticket:{scope}:{expires_ts}".encode()
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def build_scoped_ticket(token: str, scope: str, *, ttl_sec: int = 86400) -> str:
+    """Create a short-lived HMAC ticket scoped to a read-only resource (never exposes raw api_token)."""
+    cleaned = token.strip()
+    if not cleaned:
+        return ""
+    expires_ts = int(time.time()) + max(60, int(ttl_sec))
+    sig = _sign_ticket(cleaned, scope, expires_ts)
+    return f"{expires_ts}.{sig}"
+
+
+def verify_scoped_ticket(ticket: str | None, token: str, scope: str) -> bool:
+    if not ticket or not token:
+        return False
+    parts = ticket.strip().split(".", 1)
+    if len(parts) != 2:
+        return False
+    raw_exp, raw_sig = parts
+    try:
+        expires_ts = int(raw_exp)
+    except ValueError:
+        return False
+    if expires_ts <= int(time.time()):
+        return False
+    expected = _sign_ticket(token.strip(), scope, expires_ts)
+    return hmac.compare_digest(raw_sig, expected)
 
 
 def build_session_cookie_value(token: str, *, max_age_sec: int) -> str:
@@ -115,6 +153,21 @@ class ApiTokenAuthMiddleware(BaseHTTPMiddleware):
 
         if is_request_authenticated(request, expected_token):
             return await call_next(request)
+
+        # Allow scoped HMAC tickets for read-only media/export/sandboxed-iframe asset requests
+        # (fixes opaque-origin iframe CSS/JS 401s and iOS AppleCoreMedia <audio> cookie drops)
+        if request.method in ("GET", "HEAD"):
+            asset_match = _SIGNED_DICT_ASSET_PATH_RE.match(path)
+            if asset_match:
+                dict_id = unquote(asset_match.group(1))
+                ticket = unquote(asset_match.group(2))
+                if verify_scoped_ticket(ticket, expected_token, f"dict:{dict_id}"):
+                    return await call_next(request)
+
+            if path == "/api/media/stream" or _EXPORT_DOWNLOAD_PATH_RE.match(path):
+                mt = request.query_params.get(MEDIA_TICKET_QUERY_PARAM)
+                if verify_scoped_ticket(mt, expected_token, "media"):
+                    return await call_next(request)
 
         return JSONResponse(
             status_code=401,

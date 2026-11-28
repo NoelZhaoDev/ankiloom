@@ -148,6 +148,30 @@ def _apply_transform_text(value: str, transform: FieldTransformConfig | None) ->
     return " ".join(text.replace("\xa0", " ").split())
 
 
+def _is_node_excluded(node: Tag, excluded_ids: set[int]) -> bool:
+    if not excluded_ids:
+        return False
+    cur: Tag | None = node
+    while cur is not None:
+        if id(cur) in excluded_ids:
+            return True
+        parent = cur.parent
+        cur = parent if isinstance(parent, Tag) else None
+    return False
+
+
+def _ancestors_within(node: Tag, stop_at: Tag) -> list[Tag]:
+    chain: list[Tag] = []
+    cur: Tag | None = node
+    while cur is not None:
+        chain.append(cur)
+        if cur is stop_at:
+            break
+        parent = cur.parent
+        cur = parent if isinstance(parent, Tag) else None
+    return chain
+
+
 def _extract_pronunciations_from_scope(
     dict_id: str,
     scope: Tag,
@@ -155,14 +179,36 @@ def _extract_pronunciations_from_scope(
     word_audio_sel: str | None,
     *,
     ipa_transform: FieldTransformConfig | None = None,
+    word_audio_transform: FieldTransformConfig | None = None,
     inherited_ipa: str = "",
 ) -> tuple[list[PronunciationCandidate], str]:
+    ipa_excluded_ids = _collect_excluded_ids(
+        scope,
+        exclude_selectors=ipa_transform.exclude_selectors if ipa_transform else None,
+    )
+    audio_excluded_ids = _collect_excluded_ids(
+        scope,
+        exclude_selectors=(
+            word_audio_transform.exclude_selectors
+            if word_audio_transform
+            else (ipa_transform.exclude_selectors if ipa_transform else None)
+        ),
+    )
+
+    ipa_node_entries: list[tuple[Tag, str]] = []
     raw_ipa_values: list[str] = []
     if ipa_sel:
         for node in scope.select(ipa_sel):
-            val = _clean_text(node)
-            if val and val not in raw_ipa_values:
-                raw_ipa_values.append(val)
+            if _is_node_excluded(node, ipa_excluded_ids):
+                continue
+            val = _clean_text(node, excluded_ids=ipa_excluded_ids)
+            if val:
+                if val not in raw_ipa_values:
+                    raw_ipa_values.append(val)
+                if ipa_transform is None or ipa_transform.multi_match != "join":
+                    transformed = _apply_transform_text(val, ipa_transform)
+                    if transformed:
+                        ipa_node_entries.append((node, transformed))
 
     ipa_values: list[str] = []
     if raw_ipa_values:
@@ -172,29 +218,127 @@ def _extract_pronunciations_from_scope(
             if transformed:
                 ipa_values.append(transformed)
         else:
-            for val in raw_ipa_values:
-                transformed = _apply_transform_text(val, ipa_transform)
-                if transformed and transformed not in ipa_values:
+            for _, transformed in ipa_node_entries:
+                if transformed not in ipa_values:
                     ipa_values.append(transformed)
 
-    word_audio_items: list[tuple[str, str | None]] = []
+    word_audio_nodes: list[tuple[Tag, str, str | None]] = []
     seen_audio_uris: set[str] = set()
     if word_audio_sel:
         for a_node in scope.select(word_audio_sel):
+            if _is_node_excluded(a_node, audio_excluded_ids):
+                continue
             href = a_node.get("href") or a_node.get("src")
             uri = sound_href_to_mdd_uri(dict_id, str(href) if href else None)
             if uri and uri not in seen_audio_uris:
                 seen_audio_uris.add(uri)
-                word_audio_items.append((uri, _infer_variant_from_node(a_node, uri)))
+                word_audio_nodes.append((a_node, uri, _infer_variant_from_node(a_node, uri)))
 
     latest_ipa = ipa_values[0] if ipa_values else inherited_ipa
     out: list[PronunciationCandidate] = []
 
-    if word_audio_items:
+    if word_audio_nodes:
         if ipa_values:
-            if len(ipa_values) == len(word_audio_items):
-                # 1-to-1 positional pairing when a scope holds distinct IPAs per accent/audio
-                for ipa_val, (uri, variant) in zip(ipa_values, word_audio_items, strict=True):
+            # Generic DOM-structure aware pairing for `multi_match != "join"` when multiple IPAs exist:
+            # 1) Direct parent/child containment (`<a><phon>...</phon></a>` or `<phon><a/></phon>`)
+            # 2) Tightest shared ancestor inside `scope` (excluding `scope` itself) that holds one distinct IPA
+            # This prevents deduplicating repeated IPAs (e.g. UK/US sharing an IPA in a verb table)
+            # from breaking 1:1 pairing and dumping every audio onto ipa_values[0].
+            dom_paired: list[tuple[str, str, str | None]] = []
+            if (
+                len(ipa_values) > 1
+                and ipa_node_entries
+                and (ipa_transform is None or ipa_transform.multi_match != "join")
+            ):
+                ipa_by_id = {id(n): val for n, val in ipa_node_entries}
+                ipa_ancestors_map: dict[int, list[str]] = {}
+                for i_node, i_val in ipa_node_entries:
+                    for anc in _ancestors_within(i_node, scope):
+                        if anc is scope:
+                            continue
+                        bucket = ipa_ancestors_map.setdefault(id(anc), [])
+                        if i_val not in bucket:
+                            bucket.append(i_val)
+
+                matched_any = False
+                for a_node, uri, variant in word_audio_nodes:
+                    paired_val: str | None = None
+                    # Pass 1a: audio node contains an IPA node
+                    contained_vals: list[str] = []
+                    for desc in a_node.descendants:
+                        if isinstance(desc, Tag) and id(desc) in ipa_by_id:
+                            v = ipa_by_id[id(desc)]
+                            if v not in contained_vals:
+                                contained_vals.append(v)
+                    if len(contained_vals) == 1:
+                        paired_val = contained_vals[0]
+                    # Pass 1b: IPA node contains the audio node
+                    if paired_val is None:
+                        for anc in _ancestors_within(a_node, scope):
+                            if id(anc) in ipa_by_id:
+                                paired_val = ipa_by_id[id(anc)]
+                                break
+                    # Pass 2: nearest common ancestor strictly inside `scope` with a single distinct IPA
+                    if paired_val is None:
+                        for anc in _ancestors_within(a_node, scope):
+                            if anc is scope:
+                                break
+                            vals = ipa_ancestors_map.get(id(anc))
+                            if vals:
+                                if len(vals) == 1:
+                                    paired_val = vals[0]
+                                break
+                    if paired_val is not None:
+                        matched_any = True
+                    dom_paired.append((paired_val or "", uri, variant))
+
+                if matched_any:
+                    emitted_ipas: set[str] = set()
+                    for paired_val, uri, variant in dom_paired:
+                        resolved_val = paired_val or ipa_values[0]
+                        emitted_ipas.add(resolved_val)
+                        out.append(
+                            PronunciationCandidate(
+                                system="ipa",
+                                variant=variant,
+                                value=resolved_val,
+                                audio_uri=uri,
+                                source=dict_id,
+                            )
+                        )
+                    for extra_ipa in ipa_values:
+                        if extra_ipa not in emitted_ipas:
+                            out.append(
+                                PronunciationCandidate(
+                                    system="ipa",
+                                    variant=None,
+                                    value=extra_ipa,
+                                    audio_uri=None,
+                                    source=dict_id,
+                                )
+                            )
+                    return out, latest_ipa
+
+            # Fallback positional pairing (uses pre-dedup raw IPA count first, then unique IPA count)
+            if (
+                ipa_node_entries
+                and len(ipa_node_entries) == len(word_audio_nodes)
+                and (ipa_transform is None or ipa_transform.multi_match != "join")
+            ):
+                for (_, ipa_val), (_, uri, variant) in zip(
+                    ipa_node_entries, word_audio_nodes, strict=True
+                ):
+                    out.append(
+                        PronunciationCandidate(
+                            system="ipa",
+                            variant=variant,
+                            value=ipa_val,
+                            audio_uri=uri,
+                            source=dict_id,
+                        )
+                    )
+            elif len(ipa_values) == len(word_audio_nodes):
+                for ipa_val, (_, uri, variant) in zip(ipa_values, word_audio_nodes, strict=True):
                     out.append(
                         PronunciationCandidate(
                             system="ipa",
@@ -206,7 +350,7 @@ def _extract_pronunciations_from_scope(
                     )
             else:
                 default_ipa = ipa_values[0]
-                for uri, variant in word_audio_items:
+                for _, uri, variant in word_audio_nodes:
                     out.append(
                         PronunciationCandidate(
                             system="ipa",
@@ -232,7 +376,7 @@ def _extract_pronunciations_from_scope(
                 if (ipa_transform is not None and ipa_transform.inherit_previous)
                 else ""
             )
-            for uri, variant in word_audio_items:
+            for _, uri, variant in word_audio_nodes:
                 out.append(
                     PronunciationCandidate(
                         system="ipa",
@@ -293,6 +437,7 @@ class L2CssParser:
         transforms = source.field_transforms
 
         ipa_transform = transforms.get("ipa")
+        word_audio_transform = transforms.get("word_audio")
         pos_transform = transforms.get("pos")
         def_transform = transforms.get("definition")
         def_trans_transform = transforms.get("definition_translation") or def_transform
@@ -365,6 +510,7 @@ class L2CssParser:
                     sel.get("ipa"),
                     sel.get("word_audio"),
                     ipa_transform=ipa_transform,
+                    word_audio_transform=word_audio_transform,
                     inherited_ipa=last_valid_ipa,
                 )
                 for cand in cands:

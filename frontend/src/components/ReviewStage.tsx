@@ -382,8 +382,8 @@ export function ReviewStage({
 
   return (
     <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3.5 sm:py-4">
-        <div className="mx-auto max-w-4xl space-y-3.5 sm:space-y-4">
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-3.5 sm:py-4">
+        <div className="mx-auto max-w-4xl w-full min-w-0 space-y-3.5 sm:space-y-4">
         {/* Revisiting APPROVED / SKIPPED status indicator */}
         {(proposal.status === 'APPROVED' || proposal.status === 'SKIPPED') && (
           <div
@@ -663,7 +663,7 @@ export function ReviewStage({
                           key={`${group.key}-${gIdx}`}
                           type="button"
                           onClick={() => onSelectPronunciation(pron)}
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                          className={`inline-flex flex-wrap items-center gap-1.5 max-w-full rounded-2xl border px-2.5 py-1 text-xs transition cursor-pointer ${
                             isSelected
                               ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
                               : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
@@ -681,11 +681,11 @@ export function ReviewStage({
                               {pron.variant}
                             </span>
                           )}
-                          <span className="font-mono">{pron.value || '(发音)'}</span>
-                          {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
+                          <span className="font-mono break-all">{pron.value || '(发音)'}</span>
+                          {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75 shrink-0" />}
                           {group.sourceBadge && (
                             <span
-                              className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                              className={`rounded border px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${
                                 isSelected ? colorStyle.selectedBadge : colorStyle.badge
                               }`}
                             >
@@ -705,7 +705,7 @@ export function ReviewStage({
                     return (
                       <div
                         key={`${group.key}-${gIdx}`}
-                        className={`inline-flex flex-wrap items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition ${
+                        className={`inline-flex flex-wrap items-center gap-1 max-w-full rounded-2xl border px-2.5 py-1 text-xs transition ${
                           anyAudioSelected || ipaSelected
                             ? 'border-stone-900 dark:border-stone-200 bg-white dark:bg-stone-900 ring-1 ring-stone-900/15 dark:ring-stone-100/20 shadow-2xs'
                             : `bg-stone-50 dark:bg-stone-800/80 ${colorStyle.chipBorder}`
@@ -715,17 +715,17 @@ export function ReviewStage({
                           type="button"
                           onClick={() => onSelectIpaOnly(group.value)}
                           title="点击仅采用此音标文本（保留当前已选发音音频）"
-                          className={`inline-flex items-center gap-1.5 py-0.5 font-mono transition cursor-pointer ${
+                          className={`inline-flex items-center gap-1.5 py-0.5 font-mono max-w-full transition cursor-pointer ${
                             ipaSelected
                               ? 'font-semibold text-stone-950 dark:text-stone-50'
                               : 'text-stone-700 dark:text-stone-200 hover:text-stone-950 dark:hover:text-white'
                           }`}
                         >
                           <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
-                          <span>{group.value}</span>
+                          <span className="break-all">{group.value}</span>
                         </button>
 
-                        <div className="inline-flex items-center gap-1 pl-0.5">
+                        <div className="inline-flex flex-wrap items-center gap-1 pl-0.5 max-w-full">
                           {group.items.map((cand, aIdx) => {
                             const audioActive =
                               cand.audio_uri !== null && cand.audio_uri === selectedAudio
