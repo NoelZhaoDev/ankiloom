@@ -23,6 +23,7 @@ export type ReferenceTab = 'raw' | 'preview'
 interface ReferencePaneProps {
   proposal: CardProposal | null
   ipaDraft: string
+  posDraft: string
   definitionDraft: string
   rawEntries: RawHtmlEntry[]
   rawLoading: boolean
@@ -136,6 +137,7 @@ ${jsTags}
 export function ReferencePane({
   proposal,
   ipaDraft,
+  posDraft,
   definitionDraft,
   rawEntries,
   rawLoading,
@@ -249,6 +251,7 @@ export function ReferencePane({
     const timer = window.setTimeout(() => {
       api
         .previewProposalFields(proposal.proposal_id, {
+          pos: posDraft,
           definition: definitionDraft,
           ipa: ipaDraft,
           word_audio_uri: proposal.selected_fields.word_audio_uri,
@@ -274,6 +277,7 @@ export function ReferencePane({
     definitionDraft,
     ipaDraft,
     open,
+    posDraft,
     previewTemplate,
     proposal?.proposal_id,
     proposal?.selected_fields.example_audio_uri,

@@ -53,6 +53,7 @@ class PasteIntakeRequest(BaseModel):
 class ProposalUpdateRequest(BaseModel):
     ipa: str | None = None
     word_audio_uri: str | None = None
+    pos: str | None = None
     definition: str | None = None
     example_id: str | None = None
     example_text: str | None = None
@@ -73,6 +74,7 @@ class TTSPreviewRequest(BaseModel):
 
 
 class PreviewFieldsRequest(BaseModel):
+    pos: str | None = None
     definition: str | None = None
     ipa: str | None = None
     word_audio_uri: str | None = None
@@ -569,6 +571,7 @@ async def clone_proposal(
             headword=source.selected_fields.headword,
             ipa=source.selected_fields.ipa,
             word_audio_uri=source.selected_fields.word_audio_uri,
+            pos="",
             definition="",
             example_text="",
             example_translation="",
@@ -730,6 +733,8 @@ async def update_proposal_selection(
         proposal.selected_fields.ipa = body.ipa
     if body.word_audio_uri is not None:
         proposal.selected_fields.word_audio_uri = body.word_audio_uri or None
+    if body.pos is not None:
+        proposal.selected_fields.pos = body.pos
     if body.definition is not None:
         proposal.selected_fields.definition = body.definition
     if body.extra is not None:
@@ -1142,6 +1147,7 @@ async def get_anki_preview_template(
                 "back": cfg_back if cfg_back is not None else builtin_back,
                 "css": cfg_css if cfg_css is not None else builtin_css,
                 "fields": mapping.fields,
+                "maps_pos": mapping.maps_pos_field(),
             }
 
     # Priority 2: Live AnkiConnect template fetch for non-builtin note types
@@ -1174,6 +1180,7 @@ async def get_anki_preview_template(
                     "back": back,
                     "css": styling or builtin_css,
                     "fields": mapping.fields,
+                    "maps_pos": mapping.maps_pos_field(),
                 }
         except (TimeoutError, AnkiOfflineError, AnkiRpcError):
             pass
@@ -1189,6 +1196,7 @@ async def get_anki_preview_template(
         "back": builtin_back,
         "css": builtin_css,
         "fields": mapping.fields,
+        "maps_pos": mapping.maps_pos_field(),
     }
 
 
@@ -1206,6 +1214,8 @@ async def preview_proposal_fields(
 
     draft = proposal.model_copy(deep=True)
     if body is not None:
+        if body.pos is not None:
+            draft.selected_fields.pos = body.pos
         if body.definition is not None:
             draft.selected_fields.definition = body.definition
         if body.ipa is not None:

@@ -307,6 +307,7 @@ class AnkiSyncService:
             word_audio_field = _infer_anki_field_for_selected(
                 mapping, "word_audio_uri", "WordAudio"
             )
+            pos_field = _infer_anki_field_for_selected(mapping, "pos", "")
             def_field = _infer_anki_field_for_selected(mapping, "definition", "Meaning")
             ex_field = _infer_anki_field_for_selected(mapping, "example_text", "Sentence")
             ex_trans_field = _infer_anki_field_for_selected(
@@ -318,6 +319,7 @@ class AnkiSyncService:
 
             raw_ipa = _field_val(ipa_field)
             raw_word_audio = _field_val(word_audio_field)
+            raw_pos = _field_val(pos_field) if pos_field else ""
             raw_def = _field_val(def_field)
             raw_ex_audio = _field_val(ex_audio_field)
 
@@ -339,6 +341,7 @@ class AnkiSyncService:
             reloom_original: dict[str, Any] = {
                 "ipa": ipa_val,
                 "word_audio_uri": word_audio_uri,
+                "pos": raw_pos,
                 "definition": raw_def,
                 "example_text": ex_text,
                 "example_translation": ex_trans,
@@ -355,6 +358,7 @@ class AnkiSyncService:
                     headword=headword,
                     ipa=ipa_val,
                     word_audio_uri=word_audio_uri,
+                    pos=raw_pos,
                     definition=raw_def,
                     example_text=ex_text,
                     example_translation=ex_trans,

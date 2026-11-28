@@ -140,6 +140,7 @@ class SelectedFields(BaseModel):
     headword: str
     ipa: str = ""
     word_audio_uri: str | None = None
+    pos: str = ""
     definition: str = ""
     example_text: str = ""
     example_translation: str = ""

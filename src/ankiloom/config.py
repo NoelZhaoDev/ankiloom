@@ -28,6 +28,7 @@ FallbackCondition = Literal[
 ]
 
 _SELECTED_HEADWORD_REF_RE = re.compile(r"\bselected_fields\.headword\b")
+_SELECTED_POS_REF_RE = re.compile(r"\bselected_fields\.pos\b")
 
 DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
@@ -456,6 +457,10 @@ class AnkiMappingConfig(BaseModel):
         if self.allow_duplicate is not None:
             return self.allow_duplicate
         return self.dedup_mode != "strict"
+
+    def maps_pos_field(self) -> bool:
+        """Return True when any mapped Anki field references `selected_fields.pos`."""
+        return any(_SELECTED_POS_REF_RE.search(t) for t in self.fields.values())
 
 
 def default_anki_mappings() -> dict[str, AnkiMappingConfig]:

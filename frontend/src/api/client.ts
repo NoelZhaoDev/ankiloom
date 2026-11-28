@@ -38,6 +38,7 @@ export interface SelectedFields {
   headword: string
   ipa: string
   word_audio_uri: string | null
+  pos?: string
   definition: string
   example_text: string
   example_translation: string
@@ -156,6 +157,7 @@ export interface AnkiPreviewTemplate {
   back: string
   css: string
   fields: Record<string, string>
+  maps_pos?: boolean
 }
 
 export interface PushConflictItem {
@@ -254,6 +256,8 @@ export interface SanitizedAppConfig {
         headword_field?: string | null
         dedup_mode?: DedupMode
         allow_duplicate?: boolean | null
+        fields?: Record<string, string>
+        reloom_updatable_fields?: string[]
       }
     >
   }
@@ -398,12 +402,14 @@ export const api = {
     patch: {
       ipa?: string
       word_audio_uri?: string | null
+      pos?: string
       definition?: string
       example_id?: string
       example_text?: string
       example_translation?: string
       example_audio_uri?: string | null
       update_candidate_id?: string
+      extra?: Record<string, unknown>
     },
   ) =>
     requestJson<CardProposal>(`/api/proposals/${id}`, {
@@ -470,12 +476,14 @@ export const api = {
   previewProposalFields: (
     proposalId: string,
     overrides?: {
+      pos?: string
       definition?: string
       ipa?: string
       word_audio_uri?: string | null
       example_text?: string
       example_translation?: string
       example_audio_uri?: string | null
+      extra?: Record<string, unknown>
     },
   ) =>
     requestJson<{ proposal_id: string; deck?: string; note_type: string; fields: Record<string, string> }>(

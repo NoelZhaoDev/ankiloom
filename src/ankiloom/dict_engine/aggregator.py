@@ -654,6 +654,7 @@ class DictionaryAggregator:
                 if proposal.selected_fields.word_audio_uri:
                     break
 
+        def_prefill_source: str | None = None
         if not proposal.selected_fields.definition:
             for sid in def_order:
                 entry = parsed_by_id.get(sid)
@@ -666,6 +667,32 @@ class DictionaryAggregator:
                 top_defs = [d.strip() for d in entry.definitions if d.strip()][:3]
                 if top_defs:
                     proposal.selected_fields.definition = "; ".join(top_defs)
+                    def_prefill_source = sid
+                    break
+
+        if not proposal.selected_fields.pos:
+            pos_candidate_sids = (
+                [def_prefill_source, *[s for s in def_order if s != def_prefill_source]]
+                if def_prefill_source
+                else list(def_order)
+            )
+            for sid in pos_candidate_sids:
+                entry = parsed_by_id.get(sid)
+                if not entry or "definition" not in active_modules_by_source.get(sid, set()):
+                    continue
+                src_cfg = source_by_id.get(sid)
+                src_label = src_cfg.label if src_cfg else sid
+                top_items = _extract_entry_definition_items(entry, sid, src_label)[:3]
+                unique_pos: list[str] = []
+                seen_pos_lower: set[str] = set()
+                for item in top_items:
+                    if item.pos:
+                        cleaned_pos = item.pos.strip()
+                        if cleaned_pos and cleaned_pos.casefold() not in seen_pos_lower:
+                            seen_pos_lower.add(cleaned_pos.casefold())
+                            unique_pos.append(cleaned_pos)
+                if unique_pos:
+                    proposal.selected_fields.pos = " / ".join(unique_pos)
                     break
 
         if not proposal.selected_fields.example_text and examples:

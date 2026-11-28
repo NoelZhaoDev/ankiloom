@@ -47,8 +47,11 @@ interface ReviewStageProps {
   batchTotal: number
   approvedCount: number
   ipaDraft: string
+  posDraft: string
   definitionDraft: string
   definitionError: boolean
+  templateMapsPos: boolean
+  includePosPrefix: boolean
   examplePage: number
   exampleSortMode: ExampleSortMode
   displayedPronunciations: PronunciationCandidate[]
@@ -73,6 +76,10 @@ interface ReviewStageProps {
   onIpaChange: (val: string) => void
   onIpaBlur: () => void
   onSelectIpaOnly: (ipa: string) => void
+  onPosChange: (val: string) => void
+  onPosBlur: () => void
+  onAutoSyncPos: (val: string) => void
+  onIncludePosPrefixChange: (next: boolean) => void
   onDefinitionChange: (val: string) => void
   onDefinitionBlur: () => void
   onApplyStructuredDefinition: (val: string) => void
@@ -120,8 +127,11 @@ export function ReviewStage({
   batchTotal,
   approvedCount,
   ipaDraft,
+  posDraft,
   definitionDraft,
   definitionError,
+  templateMapsPos,
+  includePosPrefix,
   examplePage,
   exampleSortMode,
   displayedPronunciations,
@@ -146,6 +156,10 @@ export function ReviewStage({
   onIpaChange,
   onIpaBlur,
   onSelectIpaOnly,
+  onPosChange,
+  onPosBlur,
+  onAutoSyncPos,
+  onIncludePosPrefixChange,
   onDefinitionChange,
   onDefinitionBlur,
   onApplyStructuredDefinition,
@@ -255,6 +269,11 @@ export function ReviewStage({
     return ['pronunciations', 'definitions', 'examples']
   }
   const voiceOptions = getVoiceOptionsForLang(proposal.lang, ttsDefaultVoice)
+
+  const hasPosCandidates = (proposal.candidates.definition_items ?? []).some((d) =>
+    Boolean(d.pos?.trim()),
+  )
+  const showPosInput = templateMapsPos || Boolean(posDraft.trim()) || hasPosCandidates
 
   const rawReloomOriginal =
     proposal.mode === 'reloom' &&
@@ -867,6 +886,37 @@ export function ReviewStage({
               >
                 释义微调
               </label>
+              {showPosInput && (
+                <div className="inline-flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    aria-label="词性 POS"
+                    value={posDraft}
+                    onChange={(e) => onPosChange(e.target.value)}
+                    onBlur={onPosBlur}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+                        e.currentTarget.blur()
+                      }
+                    }}
+                    placeholder="词性 POS..."
+                    title={
+                      templateMapsPos
+                        ? '独立词性字段（已映射至 Anki 模板 selected_fields.pos）'
+                        : '可选词性字段（勾选义项时自动同步，可在 YAML 映射 selected_fields.pos）'
+                    }
+                    className="w-28 sm:w-36 rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50/70 dark:bg-stone-950/60 px-2 py-0.5 font-mono text-xs text-stone-800 dark:text-stone-100 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:border-stone-400 dark:focus:border-stone-500 focus:bg-white dark:focus:bg-stone-950 focus:outline-none transition"
+                  />
+                  {templateMapsPos && (
+                    <span
+                      title="当前 Anki 模板已映射 selected_fields.pos 独立字段"
+                      className="rounded border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/50 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                    >
+                      POS 独立字段
+                    </span>
+                  )}
+                </div>
+              )}
               {renderModuleQuickToggles('definitions')}
             </div>
             <span className="text-[11px] text-stone-400 dark:text-stone-500">
@@ -879,8 +929,12 @@ export function ReviewStage({
             legacyDefinitions={proposal.candidates.definitions}
             orderedSourceIds={orderedSourceIds}
             currentDraft={definitionDraft}
+            includePosPrefix={includePosPrefix}
+            templateMapsPos={templateMapsPos}
             exampleCountBySenseKey={exampleCountBySenseKey}
+            onIncludePosPrefixChange={onIncludePosPrefixChange}
             onSelectedItemsChange={onSelectedDefinitionItemsChange}
+            onAutoSyncPos={onAutoSyncPos}
             onApplyDefinition={onApplyStructuredDefinition}
             onOpenRawHtml={onEnsureRawHtmlOpen}
           />

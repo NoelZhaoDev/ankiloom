@@ -13,6 +13,7 @@ import {
 import type { DefinitionCandidate } from '../api/client'
 import {
   assembleDefinitionsText,
+  extractUniquePos,
   formatSingleDefinition,
   hasBilingualDefinitions,
   normalizeDefinitionCandidates,
@@ -30,8 +31,12 @@ interface DefinitionBuilderProps {
   legacyDefinitions?: string[]
   orderedSourceIds: string[]
   currentDraft: string
+  includePosPrefix: boolean
+  templateMapsPos?: boolean
   exampleCountBySenseKey?: Record<string, number>
+  onIncludePosPrefixChange: (next: boolean) => void
   onSelectedItemsChange?: (items: NormalizedDefinitionItem[]) => void
+  onAutoSyncPos?: (nextPos: string) => void
   onApplyDefinition: (nextText: string) => void
   onOpenRawHtml: () => void
 }
@@ -48,8 +53,12 @@ export function DefinitionBuilder({
   legacyDefinitions,
   orderedSourceIds,
   currentDraft,
+  includePosPrefix,
+  templateMapsPos = false,
   exampleCountBySenseKey,
+  onIncludePosPrefixChange,
   onSelectedItemsChange,
+  onAutoSyncPos,
   onApplyDefinition,
   onOpenRawHtml,
 }: DefinitionBuilderProps) {
@@ -146,14 +155,22 @@ export function DefinitionBuilder({
     nextIds: string[],
     nextMode: DefinitionDisplayMode = displayMode,
     nextJoin: DefinitionJoinStyle = joinStyle,
+    nextIncludePos: boolean = includePosPrefix,
+    syncPosField = false,
   ) => {
     const resolved = nextIds
       .map((id) => itemById.get(id))
       .filter((x): x is NormalizedDefinitionItem => Boolean(x))
     if (resolved.length === 0) return
-    const assembled = assembleDefinitionsText(resolved, nextMode, nextJoin)
+    const assembled = assembleDefinitionsText(resolved, nextMode, nextJoin, nextIncludePos)
     if (assembled) {
       onApplyDefinition(assembled)
+    }
+    if (syncPosField) {
+      const nextPos = extractUniquePos(resolved)
+      if (nextPos) {
+        onAutoSyncPos?.(nextPos)
+      }
     }
   }
 
@@ -161,7 +178,7 @@ export function DefinitionBuilder({
     const exists = selectedIds.includes(id)
     const nextIds = exists ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]
     setSelectedIds(nextIds)
-    syncSelectedToEditor(nextIds)
+    syncSelectedToEditor(nextIds, displayMode, joinStyle, includePosPrefix, true)
   }
 
   const handleMoveSelected = (fromIdx: number, toIdx: number) => {
@@ -170,25 +187,33 @@ export function DefinitionBuilder({
     const [moved] = nextIds.splice(fromIdx, 1)
     nextIds.splice(toIdx, 0, moved)
     setSelectedIds(nextIds)
-    syncSelectedToEditor(nextIds)
+    syncSelectedToEditor(nextIds, displayMode, joinStyle, includePosPrefix, true)
   }
 
   const handleModeChange = (nextMode: DefinitionDisplayMode) => {
     setDisplayMode(nextMode)
     if (selectedIds.length > 0) {
-      syncSelectedToEditor(selectedIds, nextMode, joinStyle)
+      syncSelectedToEditor(selectedIds, nextMode, joinStyle, includePosPrefix)
     }
   }
 
   const handleJoinStyleChange = (nextJoin: DefinitionJoinStyle) => {
     setJoinStyle(nextJoin)
     if (selectedIds.length > 0) {
-      syncSelectedToEditor(selectedIds, displayMode, nextJoin)
+      syncSelectedToEditor(selectedIds, displayMode, nextJoin, includePosPrefix)
+    }
+  }
+
+  const handleTogglePosPrefix = () => {
+    const nextIncludePos = !includePosPrefix
+    onIncludePosPrefixChange(nextIncludePos)
+    if (selectedIds.length > 0) {
+      syncSelectedToEditor(selectedIds, displayMode, joinStyle, nextIncludePos)
     }
   }
 
   const handleInsertSingle = (item: NormalizedDefinitionItem) => {
-    const formatted = formatSingleDefinition(item, displayMode, true)
+    const formatted = formatSingleDefinition(item, displayMode, includePosPrefix)
     if (!formatted) return
     const sep = joinStyle === 'newline' ? '\n' : '; '
     const trimmed = currentDraft.trim()
@@ -263,6 +288,25 @@ export function DefinitionBuilder({
                 </button>
               ))}
             </div>
+          )}
+
+          {expanded && posOptions.length > 0 && (
+            <button
+              type="button"
+              onClick={handleTogglePosPrefix}
+              title={
+                templateMapsPos
+                  ? '当前 Anki 模板已映射独立 pos 字段，默认关闭释义词性前缀；点击可切换'
+                  : '控制勾选/插入义项时是否在释义前自动附带词性前缀'
+              }
+              className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition cursor-pointer ${
+                includePosPrefix
+                  ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-900'
+                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+              }`}
+            >
+              词性前缀:{includePosPrefix ? '开' : '关'}
+            </button>
           )}
 
           {expanded && (
@@ -389,7 +433,7 @@ export function DefinitionBuilder({
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {selectedItems.map((item, idx) => {
-                  const preview = formatSingleDefinition(item, displayMode, true)
+                  const preview = formatSingleDefinition(item, displayMode, includePosPrefix)
                   return (
                     <div
                       key={item.id}

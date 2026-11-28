@@ -117,15 +117,31 @@ export function assembleDefinitionsText(
   selectedItems: NormalizedDefinitionItem[],
   mode: DefinitionDisplayMode,
   joinStyle: DefinitionJoinStyle,
+  includePos = true,
 ): string {
   const formatted: string[] = []
   const seen = new Set<string>()
   for (const item of selectedItems) {
-    const line = formatSingleDefinition(item, mode, true)
+    const line = formatSingleDefinition(item, mode, includePos)
     if (line && !seen.has(line)) {
       seen.add(line)
       formatted.push(line)
     }
   }
   return formatted.join(joinStyle === 'newline' ? '\n' : '; ')
+}
+
+export function extractUniquePos(selectedItems: NormalizedDefinitionItem[]): string {
+  const unique: string[] = []
+  const seenLower = new Set<string>()
+  for (const item of selectedItems) {
+    const cleaned = item.pos?.trim()
+    if (!cleaned) continue
+    const lower = cleaned.toLowerCase()
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower)
+      unique.push(cleaned)
+    }
+  }
+  return unique.join(' / ')
 }

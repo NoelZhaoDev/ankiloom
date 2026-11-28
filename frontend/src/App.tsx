@@ -9,6 +9,7 @@ import {
   type IntakeSummary,
   type PronunciationCandidate,
   type RawHtmlEntry,
+  type SanitizedAppConfig,
 } from './api/client'
 import { IntakeModal } from './components/IntakeModal'
 import { QueueRail } from './components/QueueRail'
@@ -59,8 +60,10 @@ export default function App() {
   const [loading, setLoading] = useState(true)
 
   const [ipaDraft, setIpaDraft] = useState('')
+  const [posDraft, setPosDraft] = useState('')
   const [definitionDraft, setDefinitionDraft] = useState('')
   const [definitionError, setDefinitionError] = useState(false)
+  const [includePosPrefix, setIncludePosPrefix] = useState(true)
   const [examplePage, setExamplePage] = useState(0)
   const [exampleSortMode, setExampleSortMode] = useState<ExampleSortMode>('mixed')
   const [selectedSenseKeys, setSelectedSenseKeys] = useState<string[]>([])
@@ -79,10 +82,13 @@ export default function App() {
   const [rawEntries, setRawEntries] = useState<RawHtmlEntry[]>([])
   const [rawLoading, setRawLoading] = useState(false)
 
-  // TTS & runtime config synced on startup and config hot-reload
+  // TTS, Anki mappings & runtime config synced on startup and config hot-reload
   const [ttsEngine, setTtsEngine] = useState('edge_tts')
   const [ttsVoices, setTtsVoices] = useState<Record<string, string>>({})
   const [runtimeDefaultLang, setRuntimeDefaultLang] = useState('en')
+  const [ankiMappings, setAnkiMappings] = useState<
+    NonNullable<NonNullable<SanitizedAppConfig['anki']>['mappings']>
+  >({})
 
   // Rollback snapshots for reversing selected_fields when user toggles off an on_demand module
   const onDemandRollbackRef = useRef<Record<string, Record<string, OnDemandRollbackSnapshot>>>({})
@@ -181,6 +187,7 @@ export default function App() {
       if (cfg.runtime?.default_lang) {
         setRuntimeDefaultLang(cfg.runtime.default_lang)
       }
+      setAnkiMappings(cfg.anki?.mappings ?? {})
     } catch {
       // Non-fatal fallback to defaults
     }
@@ -226,16 +233,33 @@ export default function App() {
     void refreshTtsConfig()
   }, [refreshQueue, refreshAnkiStatus, refreshTtsConfig])
 
+  const currentLangAnkiMapping = useMemo(() => {
+    const langKey = (currentProposal?.lang || runtimeDefaultLang || 'en').trim().toLowerCase()
+    return ankiMappings[langKey] ?? null
+  }, [ankiMappings, currentProposal?.lang, runtimeDefaultLang])
+
+  const templateMapsPos = useMemo(() => {
+    const fields = currentLangAnkiMapping?.fields
+    if (!fields) return false
+    return Object.values(fields).some((tpl) => /\bselected_fields\.pos\b/.test(tpl))
+  }, [currentLangAnkiMapping])
+
+  useEffect(() => {
+    setIncludePosPrefix(!templateMapsPos)
+  }, [templateMapsPos, currentProposal?.lang])
+
   // Fast-path enrich when current proposal is still PENDING + subscribe SSE slow updates
   useEffect(() => {
     if (!currentProposal) {
       setIpaDraft('')
+      setPosDraft('')
       setDefinitionDraft('')
       setRawEntries([])
       return
     }
     const pid = currentProposal.proposal_id
     setIpaDraft(currentProposal.selected_fields.ipa)
+    setPosDraft(currentProposal.selected_fields.pos ?? '')
     setDefinitionDraft(currentProposal.selected_fields.definition)
     setDefinitionError(false)
     setExamplePage(0)
@@ -256,6 +280,7 @@ export default function App() {
           if (cancelled) return
           setQueue((prev) => prev.map((item) => (item.proposal_id === pid ? enriched : item)))
           setIpaDraft(enriched.selected_fields.ipa)
+          setPosDraft(enriched.selected_fields.pos ?? '')
           setDefinitionDraft(enriched.selected_fields.definition)
           if (enriched.parser_trace.open_raw_html) {
             setRightPaneOpen(true)
@@ -457,6 +482,26 @@ export default function App() {
       // Saved again before approve
     }
   }, [currentProposal, ipaDraft, patchCurrent])
+
+  const handlePosBlur = useCallback(async () => {
+    if (!currentProposal) return
+    if (posDraft === (currentProposal.selected_fields.pos ?? '')) return
+    try {
+      await patchCurrent({ pos: posDraft })
+    } catch {
+      // Saved again before approve
+    }
+  }, [currentProposal, patchCurrent, posDraft])
+
+  const handleAutoSyncPos = useCallback(
+    (nextPos: string) => {
+      setPosDraft(nextPos)
+      void patchCurrent({ pos: nextPos }).catch(() => {
+        // Saved again on blur/approve
+      })
+    },
+    [patchCurrent],
+  )
 
   const handleSelectIpaOnly = useCallback(
     async (ipaValue: string) => {
@@ -755,6 +800,9 @@ export default function App() {
       if (ipaDraft !== currentProposal.selected_fields.ipa) {
         pendingPatch.ipa = ipaDraft
       }
+      if (posDraft !== (currentProposal.selected_fields.pos ?? '')) {
+        pendingPatch.pos = posDraft
+      }
       if (Object.keys(pendingPatch).length > 0) {
         await api.patchProposal(pid, pendingPatch)
       }
@@ -763,7 +811,7 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : '确认失败', 'error')
     }
-  }, [advanceToNextReviewable, currentProposal, definitionDraft, ipaDraft, showToast])
+  }, [advanceToNextReviewable, currentProposal, definitionDraft, ipaDraft, posDraft, showToast])
 
   const handleSkip = useCallback(async () => {
     if (!currentProposal) return
@@ -1243,8 +1291,11 @@ export default function App() {
           batchTotal={queue.length}
           approvedCount={approvedCount}
           ipaDraft={ipaDraft}
+          posDraft={posDraft}
           definitionDraft={definitionDraft}
           definitionError={definitionError}
+          templateMapsPos={templateMapsPos}
+          includePosPrefix={includePosPrefix}
           examplePage={examplePage}
           exampleSortMode={exampleSortMode}
           displayedPronunciations={displayedPronunciations}
@@ -1269,6 +1320,10 @@ export default function App() {
           onIpaChange={setIpaDraft}
           onIpaBlur={handleIpaBlur}
           onSelectIpaOnly={handleSelectIpaOnly}
+          onPosChange={setPosDraft}
+          onPosBlur={handlePosBlur}
+          onAutoSyncPos={handleAutoSyncPos}
+          onIncludePosPrefixChange={setIncludePosPrefix}
           onDefinitionChange={(val) => {
             setDefinitionDraft(val)
             if (definitionError && val.trim()) setDefinitionError(false)
@@ -1309,6 +1364,7 @@ export default function App() {
         <ReferencePane
           proposal={currentProposal}
           ipaDraft={ipaDraft}
+          posDraft={posDraft}
           definitionDraft={definitionDraft}
           rawEntries={rawEntries}
           rawLoading={rawLoading}
