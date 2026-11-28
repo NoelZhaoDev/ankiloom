@@ -21,7 +21,7 @@ import {
 } from 'lucide-react'
 import type {
   CardProposal,
-  DeliveryMode,
+  DeliveryChannel,
   ExampleCandidate,
   PronunciationCandidate,
 } from '../api/client'
@@ -46,7 +46,7 @@ export interface OnDemandDictModuleState {
 
 interface ReviewStageProps {
   proposal: CardProposal | null
-  deliveryMode: DeliveryMode
+  deliveryChannel: DeliveryChannel
   loading: boolean
   batchTotal: number
   approvedCount: number
@@ -133,7 +133,7 @@ const MODULE_LABELS: { key: OnDemandModule; short: string; full: string }[] = [
 
 export function ReviewStage({
   proposal,
-  deliveryMode,
+  deliveryChannel,
   loading,
   batchTotal,
   approvedCount,
@@ -236,10 +236,10 @@ export function ReviewStage({
             </h1>
             <p className="text-xs text-stone-500 dark:text-stone-400 leading-relaxed">
               {batchTotal > 0
-                ? deliveryMode === 'apkg'
+                ? deliveryChannel === 'apkg'
                   ? '可随时打开左侧队列秒回微调，确认无误后打包导出 .apkg 导入手机或桌面 Anki。'
                   : '可随时点击左侧队列轨道中的任意词条或按 ↑/↓ 方向键秒回微调，确认无误后推送至 Anki。'
-                : deliveryMode === 'apkg'
+                : deliveryChannel === 'apkg'
                   ? '点击右上角「导入」投入生词，或通过快捷指令 / API 随手发送词头入队。'
                   : '点击右上角「导入」投入一批新词，或在「更多」菜单中拉取 Anki 返工旗标旧卡。'}
             </p>
@@ -248,15 +248,15 @@ export function ReviewStage({
             {approvedCount > 0 && (
               <button
                 type="button"
-                onClick={deliveryMode === 'apkg' ? onExportApkg : onPushAnki}
+                onClick={deliveryChannel === 'apkg' ? onExportApkg : onPushAnki}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 px-4 py-2 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white transition cursor-pointer"
               >
-                {deliveryMode === 'apkg' ? (
+                {deliveryChannel === 'apkg' ? (
                   <Package className="h-3.5 w-3.5" />
                 ) : (
                   <Send className="h-3.5 w-3.5" />
                 )}
-                {deliveryMode === 'apkg'
+                {deliveryChannel === 'apkg'
                   ? `导出 ${approvedCount} 张为 APKG`
                   : `推送 ${approvedCount} 张至 Anki`}
               </button>

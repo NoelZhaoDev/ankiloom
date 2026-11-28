@@ -6,6 +6,8 @@ export type ModuleMode = 'always' | 'fallback' | 'on_demand' | 'off'
 export type ModuleKey = 'ipa' | 'word_audio' | 'definition' | 'examples'
 export type DedupMode = 'strict' | 'warn' | 'off'
 export type DeliveryMode = 'ankiconnect' | 'apkg' | 'hybrid'
+export type DeliveryChannel = 'ankiconnect' | 'apkg'
+export type DeliveryModeSource = 'env' | 'yaml' | 'default'
 
 export interface AuthStatus {
   auth_required: boolean
@@ -166,10 +168,18 @@ export interface IntakeSummary {
 export interface AnkiStatus {
   online: boolean
   delivery_mode?: DeliveryMode
+  configured_mode?: DeliveryMode
+  mode_source?: DeliveryModeSource
+  effective_channel?: DeliveryChannel
+  anki_online?: boolean
+  api_version?: number | null
   apkg_ready?: boolean
+  can_push?: boolean
+  can_export_apkg?: boolean
   connect_url: string
   error_code: string | null
   message: string
+  reason?: string
 }
 
 export interface RawHtmlEntry {
@@ -186,7 +196,9 @@ export interface AnkiPreviewTemplate {
   deck?: string
   note_type: string
   card_name: string
-  source: 'config' | 'anki' | 'builtin'
+  source: 'config' | 'anki' | 'anki_cache' | 'builtin'
+  schema_source?: string
+  identity_exact?: boolean
   front: string
   back: string
   css: string
@@ -295,6 +307,7 @@ export interface SanitizedAppConfig {
   dictionaries: Record<string, LanguageDictionariesConfig>
   anki?: {
     delivery_mode?: DeliveryMode
+    delivery_mode_source?: DeliveryModeSource
     apkg_history_limit?: number
     mappings?: Record<
       string,
@@ -426,7 +439,8 @@ export const api = {
     })
   },
 
-  getAnkiStatus: () => requestJson<AnkiStatus>('/api/anki/status'),
+  getAnkiStatus: (force = false) =>
+    requestJson<AnkiStatus>(force ? '/api/anki/status?force=true' : '/api/anki/status'),
 
   listProposals: (params?: { status?: ProposalStatus; mode?: ProposalMode }) => {
     const qs = new URLSearchParams()
@@ -627,7 +641,6 @@ export const api = {
       voices?: Record<string, string>
     }
     anki?: {
-      delivery_mode?: DeliveryMode
       apkg_history_limit?: number
       mappings?: Record<
         string,

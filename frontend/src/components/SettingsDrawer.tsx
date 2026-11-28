@@ -17,9 +17,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
+  type AnkiStatus,
   type ConfigValidationDetail,
   type DedupMode,
-  type DeliveryMode,
+  type DeliveryChannel,
+  type DeliveryModeSource,
   type DictionarySourceConfig,
   type HealthCheckReport,
   type HealthProbeItem,
@@ -53,9 +55,34 @@ function effectiveModuleMode(src: DictionarySourceConfig, mod: ModuleKey): Modul
 interface SettingsDrawerProps {
   open: boolean
   activeLangHint?: string
+  ankiStatus: AnkiStatus | null
+  deliveryChannel: DeliveryChannel
+  onRefreshAnkiStatus: () => Promise<unknown>
   onClose: () => void
   onConfigReloaded: (message: string) => void
   onNotify?: (message: string, kind?: 'info' | 'warn' | 'error') => void
+}
+
+function deliveryModeSourceLabel(source: DeliveryModeSource): { text: string; badgeClass: string } {
+  if (source === 'env') {
+    return {
+      text: '.env / 环境变量锁定',
+      badgeClass:
+        'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800',
+    }
+  }
+  if (source === 'yaml') {
+    return {
+      text: 'config.local.yaml',
+      badgeClass:
+        'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800',
+    }
+  }
+  return {
+    text: '内置默认',
+    badgeClass:
+      'bg-stone-100 text-stone-600 border-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:border-stone-700',
+  }
 }
 
 function tierBadgeClass(tier: string): string {
@@ -83,6 +110,9 @@ function probeDotClass(status: HealthProbeItem['status']): string {
 export function SettingsDrawer({
   open,
   activeLangHint,
+  ankiStatus,
+  deliveryChannel,
+  onRefreshAnkiStatus,
   onClose,
   onConfigReloaded,
   onNotify,
@@ -97,7 +127,7 @@ export function SettingsDrawer({
   const [selectedModule, setSelectedModule] = useState<ModuleKey>('ipa')
   const [dirtyPriorityLangs, setDirtyPriorityLangs] = useState<Set<string>>(new Set())
   const [dirtyAnkiLangs, setDirtyAnkiLangs] = useState<Set<string>>(new Set())
-  const [dirtyDeliveryMode, setDirtyDeliveryMode] = useState(false)
+  const [probingDelivery, setProbingDelivery] = useState(false)
   const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [customVoiceMode, setCustomVoiceMode] = useState(false)
@@ -130,7 +160,6 @@ export function SettingsDrawer({
       setConfigDraft(cfg)
       setDirtyPriorityLangs(new Set())
       setDirtyAnkiLangs(new Set())
-      setDirtyDeliveryMode(false)
       setCustomVoiceMode(false)
       const availableLangs = Object.keys(cfg.dictionaries || {})
       const preferred =
@@ -356,12 +385,8 @@ export function SettingsDrawer({
         }
       }
       const ankiPayload: {
-        delivery_mode?: DeliveryMode
         mappings?: Record<string, { dedup_mode?: DedupMode }>
       } = {}
-      if (dirtyDeliveryMode && configDraft.anki?.delivery_mode) {
-        ankiPayload.delivery_mode = configDraft.anki.delivery_mode
-      }
       if (Object.keys(ankiMappingsToSend).length > 0) {
         ankiPayload.mappings = ankiMappingsToSend
       }
@@ -382,7 +407,6 @@ export function SettingsDrawer({
       setConfigDraft(updated)
       setDirtyPriorityLangs(new Set())
       setDirtyAnkiLangs(new Set())
-      setDirtyDeliveryMode(false)
       await loadRawConfig(false)
       onConfigReloaded('配置已保存并热重载（单词典缓存已保留）')
     } catch (err) {
@@ -393,7 +417,6 @@ export function SettingsDrawer({
   }, [
     configDraft,
     dirtyAnkiLangs,
-    dirtyDeliveryMode,
     dirtyPriorityLangs,
     loadRawConfig,
     onConfigReloaded,
@@ -1070,33 +1093,106 @@ export function SettingsDrawer({
                     </div>
 
                     <div className="space-y-2.5 text-xs">
-                      <label className="flex items-center justify-between gap-3">
-                        <span className="text-stone-600 dark:text-stone-300">Anki 输出模式</span>
-                        <select
-                          aria-label="Anki 输出模式"
-                          value={configDraft.anki?.delivery_mode ?? 'ankiconnect'}
-                          onChange={(e) => {
-                            const nextMode = e.target.value as DeliveryMode
-                            setConfigDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    anki: {
-                                      ...prev.anki,
-                                      delivery_mode: nextMode,
-                                    },
-                                  }
-                                : prev,
-                            )
-                            setDirtyDeliveryMode(true)
-                          }}
-                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
-                        >
-                          <option value="ankiconnect">ankiconnect（桌面直推 + Re-loom）</option>
-                          <option value="apkg">apkg（云端/移动端打包导出）</option>
-                          <option value="hybrid">hybrid（桌面直推 + APKG 双支持）</option>
-                        </select>
-                      </label>
+                      {/* Read-only Delivery Mode & Live Channel Status Card (V1.6) */}
+                      {(() => {
+                        const configuredMode =
+                          ankiStatus?.configured_mode ??
+                          configDraft.anki?.delivery_mode ??
+                          'hybrid'
+                        const modeSource: DeliveryModeSource =
+                          ankiStatus?.mode_source ??
+                          configDraft.anki?.delivery_mode_source ??
+                          'default'
+                        const sourceMeta = deliveryModeSourceLabel(modeSource)
+                        const isOnline = ankiStatus?.anki_online ?? ankiStatus?.online ?? false
+                        const isApkgCh = deliveryChannel === 'apkg'
+
+                        return (
+                          <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 p-3 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-stone-600 dark:text-stone-300 font-medium">
+                                  配置模式
+                                </span>
+                                <span className="rounded bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+                                  {configuredMode}
+                                </span>
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${sourceMeta.badgeClass}`}
+                                >
+                                  来源：{sourceMeta.text}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={probingDelivery}
+                                onClick={() => {
+                                  setProbingDelivery(true)
+                                  void onRefreshAnkiStatus().finally(() =>
+                                    setProbingDelivery(false),
+                                  )
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 disabled:opacity-50 transition cursor-pointer shrink-0"
+                              >
+                                {probingDelivery ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3 w-3" />
+                                )}
+                                立即重新检测
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2 text-[11px]">
+                              <div className="rounded-lg bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 px-2.5 py-1.5">
+                                <div className="text-[10px] text-stone-400 dark:text-stone-500">
+                                  当前生效通道
+                                </div>
+                                <div
+                                  className={`mt-0.5 font-medium flex items-center gap-1.5 ${
+                                    isApkgCh
+                                      ? 'text-sky-700 dark:text-sky-300'
+                                      : 'text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      isApkgCh ? 'bg-sky-500' : 'bg-emerald-500'
+                                    }`}
+                                  />
+                                  {isApkgCh ? 'APKG 导出' : 'AnkiConnect 直推'}
+                                </div>
+                              </div>
+                              <div className="rounded-lg bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 px-2.5 py-1.5">
+                                <div className="text-[10px] text-stone-400 dark:text-stone-500">
+                                  AnkiConnect 状态
+                                </div>
+                                <div className="mt-0.5 font-medium text-stone-700 dark:text-stone-200">
+                                  {configuredMode === 'apkg'
+                                    ? '已跳过探测'
+                                    : ankiStatus === null
+                                      ? '检测中...'
+                                      : isOnline
+                                        ? `在线 (v${ankiStatus.api_version ?? 6})`
+                                        : '不可达'}
+                                </div>
+                              </div>
+                            </div>
+
+                            {ankiStatus?.reason && (
+                              <p className="text-[11px] text-stone-500 dark:text-stone-400 leading-relaxed">
+                                {ankiStatus.reason}
+                              </p>
+                            )}
+
+                            <p className="text-[11px] text-stone-400 dark:text-stone-500 leading-relaxed border-t border-stone-200/70 dark:border-stone-800 pt-2">
+                              如需修改，请编辑 <code className="font-mono">config.local.yaml</code> 的{' '}
+                              <code className="font-mono">anki.delivery_mode</code> 或环境变量{' '}
+                              <code className="font-mono">ANKILOOM_DELIVERY_MODE</code>（环境变量优先）。
+                            </p>
+                          </div>
+                        )
+                      })()}
 
                       <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">

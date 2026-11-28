@@ -205,3 +205,31 @@ def test_v15_declutter_apkg_auth_gate_and_pwa_manifest() -> None:
     )
     assert "delivery_mode" in drawer_src
     assert "/api/intake/capture" in drawer_src
+
+
+def test_v16_adaptive_delivery_channel_and_readonly_settings_card() -> None:
+    """V1.6 M2 checks: useDeliveryChannel hook, Hybrid channel badge, read-only delivery status card."""
+    hook_path = FRONTEND_DIR / "src" / "hooks" / "useDeliveryChannel.ts"
+    assert hook_path.is_file()
+    hook_src = hook_path.read_text(encoding="utf-8")
+    for token in ("HYBRID_POLL_INTERVAL_MS", "visibilitychange", "focus", "effective_channel"):
+        assert token in hook_src
+
+    app_src = (FRONTEND_DIR / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert "useDeliveryChannel" in app_src
+    assert "deliveryChannel={delivery.channel}" in app_src
+
+    topbar_src = (FRONTEND_DIR / "src" / "components" / "TopBar.tsx").read_text(encoding="utf-8")
+    assert "Hybrid · 直推" in topbar_src
+    assert "Hybrid · APKG" in topbar_src
+    assert "canExportApkg && deliveryChannel === 'ankiconnect'" in topbar_src
+    assert "{canPush && (" in topbar_src
+
+    drawer_src = (FRONTEND_DIR / "src" / "components" / "SettingsDrawer.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert 'aria-label="Anki 输出模式"' not in drawer_src
+    assert "dirtyDeliveryMode" not in drawer_src
+    assert "立即重新检测" in drawer_src
+    assert "ANKILOOM_DELIVERY_MODE" in drawer_src
+    assert "delivery_mode_source" in drawer_src

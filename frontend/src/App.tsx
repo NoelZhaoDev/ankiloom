@@ -28,6 +28,7 @@ import {
 import { SettingsDrawer } from './components/SettingsDrawer'
 import { SnapshotModal } from './components/SnapshotModal'
 import { TopBar } from './components/TopBar'
+import { useDeliveryChannel } from './hooks/useDeliveryChannel'
 import { useHotkeys } from './hooks/useHotkeys'
 import { useTheme } from './hooks/useTheme'
 import { useViewportTier } from './hooks/useViewportTier'
@@ -111,7 +112,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false)
   const [authRequired, setAuthRequired] = useState(false)
   const [authenticated, setAuthenticated] = useState(true)
-  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('ankiconnect')
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('hybrid')
   const [leftPaneOpen, setLeftPaneOpen] = useState(() => viewportTier === 'wide')
   const [rightPaneOpen, setRightPaneOpen] = useState(() => viewportTier !== 'narrow')
   const [referenceTab, setReferenceTab] = useState<ReferenceTab>('raw')
@@ -252,22 +253,45 @@ export default function App() {
     }
   }, [])
 
-  const refreshAnkiStatus = useCallback(async () => {
+  const refreshAnkiStatus = useCallback(async (force = false): Promise<AnkiStatus | null> => {
     try {
-      const status = await api.getAnkiStatus()
+      const status = await api.getAnkiStatus(force)
       setAnkiStatus(status)
-      if (status.delivery_mode) {
-        setDeliveryMode(status.delivery_mode)
+      const nextMode = status.configured_mode ?? status.delivery_mode
+      if (nextMode) {
+        setDeliveryMode(nextMode)
       }
+      return status
     } catch {
-      setAnkiStatus({
+      const fallback: AnkiStatus = {
         online: false,
         connect_url: 'http://127.0.0.1:8765',
         error_code: 'E-ANKI-OFF',
         message: 'AnkiConnect 未连接',
-      })
+      }
+      setAnkiStatus(fallback)
+      return null
     }
   }, [])
+
+  const handleDeliveryChannelChange = useCallback(
+    (nextChannel: 'ankiconnect' | 'apkg') => {
+      showToast(
+        nextChannel === 'ankiconnect'
+          ? '已检测到桌面 Anki，已切换为直推通道'
+          : '未检测到桌面 Anki，已自动切换为 APKG 导出通道',
+      )
+    },
+    [showToast],
+  )
+
+  const delivery = useDeliveryChannel({
+    ankiStatus,
+    configuredMode: deliveryMode,
+    enabled: authChecked && (!authRequired || authenticated),
+    onRefresh: refreshAnkiStatus,
+    onChannelChange: handleDeliveryChannelChange,
+  })
 
   const refreshQueue = useCallback(async () => {
     setLoading(true)
@@ -1150,20 +1174,27 @@ export default function App() {
   const handlePushAnki = useCallback(async () => {
     setBusyAction('push')
     try {
+      if (delivery.isHybrid) {
+        const latest = await refreshAnkiStatus(false)
+        if (latest && latest.configured_mode === 'hybrid' && !latest.can_push) {
+          showToast('桌面 Anki 当前不可达，已切换为 APKG 导出通道，请点击「导出 APKG」', 'warn')
+          return
+        }
+      }
       const summary = await api.pushToAnki()
       showToast(
         summary.message,
         summary.failed_count > 0 || summary.error_code ? 'warn' : 'info',
       )
       await refreshQueue()
-      await refreshAnkiStatus()
+      await refreshAnkiStatus(true)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '推送至 Anki 失败', 'warn')
-      await refreshAnkiStatus()
+      await refreshAnkiStatus(true)
     } finally {
       setBusyAction(null)
     }
-  }, [refreshAnkiStatus, refreshQueue, showToast])
+  }, [delivery.isHybrid, refreshAnkiStatus, refreshQueue, showToast])
 
   const handleExportApkg = useCallback(async () => {
     setBusyAction('apkg')
@@ -1539,7 +1570,10 @@ export default function App() {
     <div className="h-dvh w-screen overflow-hidden flex flex-col bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100">
       <TopBar
         mode={currentProposal?.mode ?? 'create'}
-        deliveryMode={deliveryMode}
+        deliveryMode={delivery.configuredMode}
+        deliveryChannel={delivery.channel}
+        canPush={delivery.canPush}
+        canExportApkg={delivery.canExportApkg}
         authEnabled={authRequired}
         currentIndex={currentIndex}
         queueTotal={queue.length}
@@ -1581,7 +1615,7 @@ export default function App() {
         {/* Center Column: Core Assembly Workbench */}
         <ReviewStage
           proposal={currentProposal}
-          deliveryMode={deliveryMode}
+          deliveryChannel={delivery.channel}
           loading={loading}
           batchTotal={queue.length}
           approvedCount={approvedCount}
@@ -1708,8 +1742,10 @@ export default function App() {
       <IntakeModal
         open={intakeOpen}
         defaultLang={currentProposal?.lang ?? runtimeDefaultLang}
-        ankiOnline={deliveryMode === 'apkg' ? true : (ankiStatus?.online ?? false)}
-        onRefreshAnkiStatus={refreshAnkiStatus}
+        ankiOnline={delivery.channel === 'apkg' || delivery.ankiOnline}
+        onRefreshAnkiStatus={async () => {
+          await refreshAnkiStatus(true)
+        }}
         onClose={() => setIntakeOpen(false)}
         onImported={handleImported}
       />
@@ -1717,6 +1753,9 @@ export default function App() {
       <SettingsDrawer
         open={settingsDrawerOpen}
         activeLangHint={currentProposal?.lang}
+        ankiStatus={ankiStatus}
+        deliveryChannel={delivery.channel}
+        onRefreshAnkiStatus={() => refreshAnkiStatus(true)}
         onClose={() => setSettingsDrawerOpen(false)}
         onConfigReloaded={handleConfigReloaded}
         onNotify={showToast}

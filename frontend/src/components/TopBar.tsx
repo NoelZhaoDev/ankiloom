@@ -14,12 +14,15 @@ import {
   Sun,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import type { AnkiStatus, DeliveryMode, ProposalMode } from '../api/client'
+import type { AnkiStatus, DeliveryChannel, DeliveryMode, ProposalMode } from '../api/client'
 import type { ViewportTier } from '../hooks/useViewportTier'
 
 interface TopBarProps {
   mode: ProposalMode
   deliveryMode: DeliveryMode
+  deliveryChannel: DeliveryChannel
+  canPush: boolean
+  canExportApkg: boolean
   authEnabled: boolean
   currentIndex: number
   queueTotal: number
@@ -47,6 +50,9 @@ interface TopBarProps {
 export function TopBar({
   mode,
   deliveryMode,
+  deliveryChannel,
+  canPush,
+  canExportApkg,
   authEnabled,
   currentIndex,
   queueTotal,
@@ -91,30 +97,58 @@ export function TopBar({
     }
   }, [moreOpen])
 
+  const isApkgChannel = deliveryChannel === 'apkg'
   const isApkgOnly = deliveryMode === 'apkg'
   const isHybrid = deliveryMode === 'hybrid'
-  const supportsAnkiConnect = !isApkgOnly
 
-  const isOnline = ankiStatus?.online ?? false
+  const isOnline = ankiStatus?.anki_online ?? ankiStatus?.online ?? false
   const statusColor = isApkgOnly
-    ? 'bg-emerald-500'
+    ? 'bg-sky-500'
     : ankiStatus === null
       ? 'bg-stone-300 dark:bg-stone-600'
-      : isOnline
-        ? 'bg-emerald-500'
-        : 'bg-amber-400'
-  const statusTitle = isApkgOnly
-    ? 'APKG 离线导出模式（无需桌面 AnkiConnect）'
+      : isHybrid
+        ? isApkgChannel
+          ? 'bg-sky-500'
+          : 'bg-emerald-500'
+        : isOnline
+          ? 'bg-emerald-500'
+          : 'bg-amber-400'
+
+  const statusText = isApkgOnly
+    ? 'APKG 模式'
     : ankiStatus === null
-      ? '正在检测 AnkiConnect...'
-      : isOnline
-        ? `AnkiConnect 已连接 (${ankiStatus.connect_url})`
-        : ankiStatus.message || 'AnkiConnect 离线 (E-ANKI-OFF)'
+      ? isHybrid
+        ? 'Hybrid · 检测中'
+        : '检测中'
+      : isHybrid
+        ? isApkgChannel
+          ? 'Hybrid · APKG'
+          : 'Hybrid · 直推'
+        : isOnline
+          ? 'Anki 在线'
+          : 'Anki 离线'
+
+  const statusBadgeClass = isHybrid && ankiStatus !== null
+    ? isApkgChannel
+      ? 'text-sky-700 dark:text-sky-300'
+      : 'text-emerald-700 dark:text-emerald-300'
+    : 'text-stone-500 dark:text-stone-400'
+
+  const statusTitle =
+    ankiStatus?.reason ||
+    ankiStatus?.message ||
+    (isApkgOnly
+      ? 'APKG 离线导出模式（无需桌面 AnkiConnect）'
+      : ankiStatus === null
+        ? '正在检测 AnkiConnect...'
+        : isOnline
+          ? `AnkiConnect 已连接 (${ankiStatus.connect_url})`
+          : 'AnkiConnect 离线 (E-ANKI-OFF)')
 
   const showQueueToggle = viewportTier !== 'wide' || !queueDrawerOpen
 
   const handlePrimaryOutput = () => {
-    if (isApkgOnly) {
+    if (isApkgChannel) {
       onExportApkg()
     } else {
       onPushAnki()
@@ -164,20 +198,10 @@ export function TopBar({
 
         <span
           title={statusTitle}
-          className="inline-flex items-center gap-1.5 text-xs text-stone-500 dark:text-stone-400 cursor-default shrink-0"
+          className={`inline-flex items-center gap-1.5 text-xs cursor-default shrink-0 ${statusBadgeClass}`}
         >
           <span className={`h-2 w-2 rounded-full ${statusColor}`} />
-          <span className="hidden md:inline">
-            {isApkgOnly
-              ? 'APKG 模式'
-              : ankiStatus === null
-                ? '检测中'
-                : isOnline
-                  ? isHybrid
-                    ? 'Anki · Hybrid'
-                    : 'Anki 在线'
-                  : 'Anki 离线'}
-          </span>
+          <span className="hidden md:inline font-medium">{statusText}</span>
         </span>
       </div>
 
@@ -197,16 +221,16 @@ export function TopBar({
           type="button"
           disabled={busyAction !== null || approvedCount === 0}
           onClick={handlePrimaryOutput}
-          title={isApkgOnly ? '打包并下载 .apkg 文件导入手机或桌面 Anki' : '推送已确认卡片至 Anki'}
+          title={isApkgChannel ? '打包并下载 .apkg 文件导入手机或桌面 Anki' : '推送已确认卡片至 Anki'}
           className="inline-flex items-center gap-1 rounded-md bg-stone-900 dark:bg-stone-100 px-2 sm:px-2.5 py-1 text-xs font-medium text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-white disabled:bg-stone-300 dark:disabled:bg-stone-700 dark:disabled:text-stone-500 transition cursor-pointer"
         >
-          {isApkgOnly ? (
+          {isApkgChannel ? (
             <Package className="h-3.5 w-3.5" />
           ) : (
             <Send className="h-3.5 w-3.5" />
           )}
           <span className="hidden sm:inline">
-            {isApkgOnly
+            {isApkgChannel
               ? busyAction === 'apkg'
                 ? '打包中...'
                 : '导出 APKG'
@@ -257,7 +281,7 @@ export function TopBar({
 
           {moreOpen && (
             <div className="absolute right-0 mt-1.5 w-48 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 shadow-xl py-1.5 z-50 text-xs">
-              {isHybrid && (
+              {canExportApkg && deliveryChannel === 'ankiconnect' && (
                 <button
                   type="button"
                   disabled={busyAction !== null || approvedCount === 0}
@@ -277,7 +301,7 @@ export function TopBar({
                 </button>
               )}
 
-              {(isApkgOnly || isHybrid) && (
+              {canExportApkg && (
                 <button
                   type="button"
                   onClick={() => {
@@ -291,7 +315,7 @@ export function TopBar({
                 </button>
               )}
 
-              {supportsAnkiConnect && (
+              {canPush && (
                 <>
                   <button
                     type="button"

@@ -390,8 +390,10 @@ export function ReferencePane({
     previewTemplate?.source === 'config'
       ? '自定义配置'
       : previewTemplate?.source === 'anki'
-        ? 'Anki 模板'
-        : '内置模板'
+        ? 'Anki 实时'
+        : previewTemplate?.source === 'anki_cache'
+          ? 'Anki 缓存'
+          : '内置模板'
 
   const panelContent = (
     <aside
