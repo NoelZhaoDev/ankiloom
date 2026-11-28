@@ -94,8 +94,12 @@ candidates:                           # 候选池（多源并集去重，仅用�
       source_dict: "oald9"            # 词典 ID（V1.1+ 必填）
       source_label: "牛津高阶 9"       # 展示名（V1.1+ 必填）
   definitions: ["n. 纪录；唱片"]       # 向后兼容纯文本释义列表
-  definition_items:                   # V1.2 带来源元信息的释义候选列表
-    - text: "n. 纪录；唱片"
+  definition_items:                   # V1.2/V1.3 带词性、双解拆分与来源元信息的释义候选列表
+    - id: "def_1"
+      text: "纪录 — the best achievement in a sport"
+      pos: "n."
+      original_text: "the best achievement in a sport"
+      translation: "纪录"
       source: "ldoce6"
       source_dict: "ldoce6"
       source_label: "朗文 6"
@@ -309,6 +313,9 @@ anki:
       deck: "AnkiLoom::EN"
       note_type: "AnkiLoom_Basic"
       dedup_field: "Word"
+      # headword_field: "Word"                # V1.3 可选：首字段为 UID 时显式指定词头字段（缺省从 fields 反推）
+      dedup_mode: "strict"                    # V1.3 strict（默认）| warn（允许一词多卡并提示）| off
+      # allow_duplicate: false                # V1.3 可选：显式透传至 AnkiConnect addNote allowDuplicate
       tags: ["ankiloom", "lang::en"]
       fields:
         Word: "{{ selected_fields.headword }}"
@@ -340,6 +347,7 @@ anki:
 | 方法与路径 | 用途 | 关键行为与返回契约 |
 | :--- | :--- | :--- |
 | `GET /api/proposals/{id}?reaggregate=true` / `POST /api/proposals/{id}/reaggregate` | 快路径查询与配置热重载重聚合（V1.2） | 当 `reaggregate=true` 或调用 `POST /reaggregate` 时，按最新热重载配置重跑快路径 L1/L2 聚合刷新候选池与 `raw_html_refs`，**严禁覆盖人工编辑过的 `selected_fields`**，并广播 SSE |
+| `POST /api/proposals/{id}/clone` | 同词头拆新卡（V1.3） | 复用已缓存的候选池与 `raw_html_refs` 秒级生成新 `CREATE` 提案（`status=ENRICHED`、`allow_duplicate_push=true`，默认清空释义/例句选中态便于选第二义项），支持一词多卡 |
 | `DELETE /api/proposals/{id}` / `DELETE /api/proposals?status=SKIPPED` | 队列单条删除与批量清理跳过（V1.2） | 仅从 `proposals` 表移除队列项（拒绝批量删除 `SYNCED`），**严禁删除 `synced_headwords` 或触碰 Anki** |
 | `POST /api/proposals/{id}/enrich/{dict_id}` | 触发单本 `on_demand` 词典补充（V1.1/V1.2） | 支持可选请求体 `{ fields?: ["pronunciations", "definitions", "examples"] }`（缺省全量）；增量合并候选池并持久化记录 `on_demand_fields`，**严禁覆盖 `selected_fields`**，广播 SSE |
 | `DELETE /api/proposals/{id}/enrich/{dict_id}` | 持久化撤回 `on_demand` 词典补充（V1.2） | 支持可选 `?fields=...` 移除对应模块候选；若全部模块均移除则清理 `sources_used` 与 `raw_html_refs` 并重置 `triggered=false`，广播 SSE |
@@ -386,9 +394,10 @@ anki:
    * 展示当前批次全部非 `SYNCED` 词条、多段进度条与状态圆点（`预热中` / `待审` / `已过` / `跳过` / `异常`）。
    * 支持点击或按 `↑` / `↓` 秒回任意词条（含已过/已跳过状态）微调重审；提供宽屏折叠按钮、「隐藏已跳过 / 显示已跳过」、一键「清理跳过」及单条悬停删除按钮。
 3. **中栏：核心装配台（Review Stage）**：
-   * 词头 + **双主题高对比度彩色来源徽标**的 IPA/音调切换标签（兼容无音频纯文本音标点选高亮）+ 单词发音播放。
-   * **醒目可回退按需补充栏**：置于词头卡片下方，支持每本 `on_demand` 词典一键总开关以及「音 / 释 / 例」三模块独立开关（各模块标题栏同步提供快捷开关），点击一次持久化补充，再次点击持久化撤回并回退字段快照。
-   * **加高释义微调框**（`rows={5}`，支持垂直拖拽调整）。
+   * 词头 + 紧凑**行内 IPA 微调框** + **双主题高对比度彩色来源徽标**的聚合音标/口音胶囊（同词典共用同一 IPA 的英/美音频合并为单枚带 `UK/US 🔊` 按钮胶囊，点击 IPA 文本仅切音标、点击口音按钮切音并试听，兼容无音频纯文本音标）+ 单词发音播放。
+   * **醒目可回退按需补充栏**：置于词头卡片下方，仅针对词典实际设为 `on_demand` 的模块（`on_demand_available_fields`）展示一键总开关与「音 / 释 / 例」独立开关，点击一次持久化补充，再次点击持久化撤回且不误删混合模式词典的 `always` 模块。
+   * **加高释义微调框 + 默认折叠结构化义项装配器（V1.3）**：`textarea`（`rows={5}`，支持垂直拖拽调整）上方提供**默认折叠**的「结构化义项候选」条；展开后按词典来源、词性（POS）筛选，支持「双解 / 仅译文 / 仅原释」三态切换、勾选组装、拖拽排序与单条插入，单视图上限 12 条（超量截断并引导至右侧原词典逃生舱）。
+   * **轻量一词多卡与拆新卡（V1.3）**：词头操作栏提供「拆新卡」按钮，默认复用缓存将同词头新卡插入队列紧随当前词后；当 Anki 已有同词头卡片（`warn` 模式）或本批存在多张同词头卡时，审卡区与队列轨道同步展示轻量计数提示与多卡角标。
    * 编号 `1` 到 `5` 的候选例句卡片：支持默认多词典「混合排序」与「按词典分组」一键切换；多页翻页按钮显式展示 `[` / `]` 键帽（同时支持 `←` / `→` 方向键）；对非原生音频例句提供内联「编辑 / 试听 TTS」面板，可修改句文/译文并切换 TTS 音色即时合成试听与应用。
 4. **右栏：常驻参考与预览（Reference & Preview Pane）**：
    * **Tab 1：原词典排版** — 多词典来源渲染为独立可折叠手风琴卡片（支持「全部展开/折叠」），沙箱 `<iframe>`（`sandbox="allow-scripts"`）加载配套 CSS/JS 与深浅阅读基线样式，并经 `postMessage` 支持点击 `sound://` 试听原词典发音。
