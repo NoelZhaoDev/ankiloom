@@ -81,6 +81,7 @@ class PreviewFieldsRequest(BaseModel):
     example_text: str | None = None
     example_translation: str | None = None
     example_audio_uri: str | None = None
+    extra: dict[str, Any] | None = None
 
 
 class SnapshotExportRequest(BaseModel):
@@ -563,8 +564,12 @@ async def clone_proposal(
     reset_selection = True if body is None else body.reset_selection
     explicit_hint = body.context_hint if body is not None else None
 
+    mapping = container.config.anki.mapping_for_lang(source.lang)
+    editable_extra_keys = {item.key for item in mapping.editable_extra_fields}
     cloned_extra = {
-        k: v for k, v in source.selected_fields.extra.items() if k != "reloom_original"
+        k: v
+        for k, v in source.selected_fields.extra.items()
+        if k != "reloom_original" and (not reset_selection or k not in editable_extra_keys)
     }
     if reset_selection:
         cloned_selected = SelectedFields(
@@ -738,7 +743,8 @@ async def update_proposal_selection(
     if body.definition is not None:
         proposal.selected_fields.definition = body.definition
     if body.extra is not None:
-        proposal.selected_fields.extra.update(body.extra)
+        sanitized_extra = {k: v for k, v in body.extra.items() if k != "reloom_original"}
+        proposal.selected_fields.extra.update(sanitized_extra)
 
     if body.example_id is not None:
         matched = next(
@@ -1228,6 +1234,9 @@ async def preview_proposal_fields(
             draft.selected_fields.example_translation = body.example_translation
         if body.example_audio_uri is not None:
             draft.selected_fields.example_audio_uri = body.example_audio_uri or None
+        if body.extra is not None:
+            sanitized_extra = {k: v for k, v in body.extra.items() if k != "reloom_original"}
+            draft.selected_fields.extra.update(sanitized_extra)
 
     media_preview_map: dict[str, str] = {}
     if draft.selected_fields.word_audio_uri:

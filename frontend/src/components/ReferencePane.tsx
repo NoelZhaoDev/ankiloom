@@ -25,6 +25,7 @@ interface ReferencePaneProps {
   ipaDraft: string
   posDraft: string
   definitionDraft: string
+  extraDrafts: Record<string, string>
   rawEntries: RawHtmlEntry[]
   rawLoading: boolean
   activeTab: ReferenceTab
@@ -139,6 +140,7 @@ export function ReferencePane({
   ipaDraft,
   posDraft,
   definitionDraft,
+  extraDrafts,
   rawEntries,
   rawLoading,
   activeTab,
@@ -243,12 +245,15 @@ export function ReferencePane({
   const isCustomTemplate =
     previewTemplate !== null && previewTemplate.source !== 'builtin'
 
+  const extraDraftsSignature = useMemo(() => JSON.stringify(extraDrafts), [extraDrafts])
+
   useEffect(() => {
     if (!open || !proposal || activeTab !== 'preview') {
       return
     }
     let cancelled = false
     const timer = window.setTimeout(() => {
+      const hasExtraDrafts = Object.keys(extraDrafts).length > 0
       api
         .previewProposalFields(proposal.proposal_id, {
           pos: posDraft,
@@ -258,6 +263,7 @@ export function ReferencePane({
           example_text: proposal.selected_fields.example_text,
           example_translation: proposal.selected_fields.example_translation,
           example_audio_uri: proposal.selected_fields.example_audio_uri,
+          ...(hasExtraDrafts ? { extra: extraDrafts } : {}),
         })
         .then((res) => {
           if (!cancelled) setRenderedFields(res.fields)
@@ -275,6 +281,7 @@ export function ReferencePane({
     activeTab,
     configRevision,
     definitionDraft,
+    extraDraftsSignature,
     ipaDraft,
     open,
     posDraft,
@@ -304,6 +311,13 @@ export function ReferencePane({
 
   const notesValue = (() => {
     if (!proposal) return ''
+    if (extraDrafts.notes && extraDrafts.notes.trim() !== '') {
+      return extraDrafts.notes.trim()
+    }
+    const extraNotes = proposal.selected_fields.extra?.notes
+    if (extraNotes !== null && extraNotes !== undefined && String(extraNotes).trim() !== '') {
+      return String(extraNotes).trim()
+    }
     const rawNotes = proposal.raw_row?.notes
     if (rawNotes !== null && rawNotes !== undefined && String(rawNotes).trim() !== '') {
       return String(rawNotes).trim()

@@ -4,6 +4,7 @@
 > - V1.2（M1–M3）已完成逃生舱配套 CSS/JS、YAML 热重载自动缓存失效与重聚合、按需补充持久化分模块回退、声明式正则清洗/CEPD18 `/` 补全、导出快照指定目录、TTS 正式预览接口、例句混排、队列删除/折叠、暗色色板适配及自定义 Anki 模板实景预览；
 > - V1.3（M1–M4+）已完成结构化义项提取/双解切换与默认折叠限量装配器、词典多词条 `<hr>` 隔离与嵌套剥离、模块级独立调度/优先级（`module_modes`）与同 IPA 聚合胶囊/行内微调，以及解耦 `headword_field` 与 UID 首字段、`dedup_mode: strict|warn|off`、`allow_duplicate` 透传与同词头拆新卡（Clone）；
 > - V1.3.1（P0 体验修补）已完成：① 网页修改 YAML `anki` 段热重载与统一实景预览联动（内置/自定义模板统一走 `/preview-fields` + 沙箱 iframe）；② 设置抽屉 TTS 音色改为全量 `<select>` + 扩充 Edge-TTS 预设 +「自定义音色...」入口；③ 义项截断栏「打开原词典」改为幂等打开回调 `onEnsureRawHtmlOpen` 不再误关右栏。
+> - V1.4（M1–M3，P1 核心工作流增强）已完成：① `sense_key` 义项-例句联动置顶/打标与「仅看所选义项」防空屏筛选；② 独立可选 `selected_fields.pos` 字段制卡、自动提取/勾选同步、行内编辑与模板映射自动关闭释义词性前缀；③ 声明式 `editable_extra_fields` 默认折叠自维护字段编辑区、Re-loom 白名单反填/只读锁定与二次防空覆盖守卫。
 
 ---
 
@@ -20,25 +21,16 @@
 
 ---
 
-## P1：核心工作流增强（V1.4 候选）
+## P1：核心工作流增强（V1.4 已完成）
 
-### 4. 勾选结构化义项与例句候选池联动排序 / 筛选
-- **现状**：`L2CssParser` 的 `sense_block` 与 `L1JsonParser` 的 `senses` 均在同一块内提取义项与例句，但尚未打通关联键。
-- **规划方向**：为 `DefinitionCandidate` 与 `ExampleCandidate` 增量添加可选 `sense_key`（向下兼容旧缓存）；用户在 `DefinitionBuilder` 勾选义项后，例句池默认将匹配例句**优先置顶**并打标，同时提供「仅看所选义项例句」轻量切换开关（避免无例句义项导致列表空屏）。
+### 4. ~~勾选结构化义项与例句候选池联动排序 / 筛选~~（已完成）
+- **完成结果**：`DefinitionCandidate` 与 `ExampleCandidate` 增量新增可选 `sense_key`（向下兼容旧 `dict_cache.db`），`L2CssParser`（配置 `sense_block` 时）与 `L1JsonParser`（`senses` 块）按 `(dict_id, chunk_idx, sense_idx)` 绑定同块义项与例句，聚合跨典去重时保留/补全 `sense_key`；前端勾选义项后例句池自动将匹配例句置顶并标徽，支持「仅看所选义项 (N)」切换并在零匹配时自动回退全量列表防空屏。
 
-### 5. 支持将 `pos` 作为独立可选字段制卡
-- **现状**：`pos` 目前仅用于前端义项筛选与释义文本前缀，尚未暴露为 `selected_fields.pos` 供 Anki 模板独立映射。
-- **规划方向**：
-  - `SelectedFields` 增量新增可选 `pos: str = ""`（`AnkiLoom_Basic` 零改动，自定义模板可写 `POS: "{{ selected_fields.pos }}"`）；
-  - 首次解析与勾选义项时自动同步去重后的词性并支持轻改；
-  - 在 `DefinitionBuilder` 提供「释义是否附带词性前缀」开关（若当前模板已映射 `selected_fields.pos` 可自动默认关闭前缀，避免重复）。
+### 5. ~~支持将 `pos` 作为独立可选字段制卡~~（已完成）
+- **完成结果**：`SelectedFields` 增量新增可选 `pos: str = ""`（`AnkiLoom_Basic` 零改动），首次聚合自动按优先词典预填去重词性（`" / "` 拼接），勾选义项时自动同步并支持释义区行内轻改、实景预览联动与 Re-loom 反填；`DefinitionBuilder` 新增「词性前缀:开/关」开关，检测到当前语种模板映射了 `selected_fields.pos` 时自动默认关闭前缀避免重复。
 
-### 6. 允许在 AnkiLoom 中可选编辑用户自维护字段（如 `Notes` / 词源 / 助记）
-- **现状**：用户目前需在推送后切到桌面/移动端 Anki 补充个人笔记或词源字段，多端切换较繁琐。
-- **规划方向（严守 SSOT 与防覆盖铁律）**：
-  - 在 `anki.mappings.<lang>` 下新增声明式可选项 `editable_extra_fields`（存入 `selected_fields.extra`，缺省不配置则前端不展示，零拥挤）；
-  - 中栏提供**默认折叠**的自维护字段编辑区；
-  - `reloom_updatable_fields` 默认仍排除 `Notes`；仅当用户显式将其加入白名单时，Re-loom 拉取阶段必须先从 Anki 反填旧卡原文再允许增量编辑，杜绝空值覆盖历史手写笔记。
+### 6. ~~允许在 AnkiLoom 中可选编辑用户自维护字段（如 `Notes` / 词源 / 助记）~~（已完成）
+- **完成结果**：`anki.mappings.<lang>` 新增声明式可选 `editable_extra_fields`（缺省为空前端零渲染），默认 `Notes` 模板向后兼容升级为 `{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}`；中栏新增默认折叠 `ExtraFieldsEditor` 并与右侧实景预览实时联动；`reloom_updatable_fields` 默认仍排除 `Notes`（前端锁定只读、后端白名单拦截），仅显式加入白名单后允许基于 Anki 反填旧卡原文增量编辑，并增加推送前二次防空覆盖守卫。
 
 ---
 

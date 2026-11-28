@@ -32,6 +32,7 @@ import {
   getVoiceOptionsForLang,
 } from '../utils/ttsPreview'
 import { DefinitionBuilder } from './DefinitionBuilder'
+import { ExtraFieldsEditor, type ResolvedExtraFieldItem } from './ExtraFieldsEditor'
 
 export type OnDemandModule = 'pronunciations' | 'definitions' | 'examples'
 
@@ -52,6 +53,8 @@ interface ReviewStageProps {
   definitionError: boolean
   templateMapsPos: boolean
   includePosPrefix: boolean
+  extraFieldConfigs: ResolvedExtraFieldItem[]
+  extraDrafts: Record<string, string>
   examplePage: number
   exampleSortMode: ExampleSortMode
   displayedPronunciations: PronunciationCandidate[]
@@ -83,6 +86,9 @@ interface ReviewStageProps {
   onDefinitionChange: (val: string) => void
   onDefinitionBlur: () => void
   onApplyStructuredDefinition: (val: string) => void
+  onExtraFieldChange: (key: string, val: string) => void
+  onExtraFieldBlur: (key: string) => void
+  onRestoreReloomExtraField: (key: string) => void
   onSelectedDefinitionItemsChange: (items: NormalizedDefinitionItem[]) => void
   onToggleOnlySenseMatchedExamples: () => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
@@ -132,6 +138,8 @@ export function ReviewStage({
   definitionError,
   templateMapsPos,
   includePosPrefix,
+  extraFieldConfigs,
+  extraDrafts,
   examplePage,
   exampleSortMode,
   displayedPronunciations,
@@ -163,6 +171,9 @@ export function ReviewStage({
   onDefinitionChange,
   onDefinitionBlur,
   onApplyStructuredDefinition,
+  onExtraFieldChange,
+  onExtraFieldBlur,
+  onRestoreReloomExtraField,
   onSelectedDefinitionItemsChange,
   onToggleOnlySenseMatchedExamples,
   onSelectPronunciation,
@@ -957,6 +968,17 @@ export function ReviewStage({
             </p>
           )}
         </section>
+
+        {/* Optional Collapsed-By-Default User-Maintained Extra Fields (Notes / Etymology / Mnemonic) */}
+        <ExtraFieldsEditor
+          proposalId={proposal.proposal_id}
+          mode={proposal.mode}
+          fields={extraFieldConfigs}
+          drafts={extraDrafts}
+          onChange={onExtraFieldChange}
+          onBlur={onExtraFieldBlur}
+          onRestoreReloomField={onRestoreReloomExtraField}
+        />
 
         {/* Candidate Examples 1-5 */}
         <section className="space-y-2.5">

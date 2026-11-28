@@ -77,11 +77,12 @@ selected_fields:                      # 审核确认后准备输出的装配字�
   headword: "record"
   ipa: "/ˈrek.ɔːd/"
   word_audio_uri: "mdd://ldoce6/record_us_n.mp3"
+  pos: "n."                           # V1.4 可选独立词性字段（AnkiLoom_Basic 零改动，自定义模板可映射）
   definition: "n. 纪录；唱片"
   example_text: "She broke the world record in 2024."
   example_translation: "她在 2024 年打破了世界纪录。"
   example_audio_uri: "mdd://ldoce6/ex_88421.mp3"
-  extra:                              # 语种或领域扩展字段（如 pitch_accent）
+  extra:                              # 语种扩展或声明式 editable_extra_fields（如 notes / etymology）
     pitch_accent: null
 
 candidates:                           # 候选池（多源并集去重，仅用于工作台试听与点选）
@@ -94,12 +95,13 @@ candidates:                           # 候选池（多源并集去重，仅用�
       source_dict: "oald9"            # 词典 ID（V1.1+ 必填）
       source_label: "牛津高阶 9"       # 展示名（V1.1+ 必填）
   definitions: ["n. 纪录；唱片"]       # 向后兼容纯文本释义列表
-  definition_items:                   # V1.2/V1.3 带词性、双解拆分与来源元信息的释义候选列表
+  definition_items:                   # V1.2/V1.3/V1.4 带词性、双解拆分、sense_key 与来源元信息的释义候选列表
     - id: "def_1"
       text: "纪录 — the best achievement in a sport"
       pos: "n."
       original_text: "the best achievement in a sport"
       translation: "纪录"
+      sense_key: "ldoce6:c1:s1"       # V1.4 可选义项-例句关联键（向下兼容旧缓存）
       source: "ldoce6"
       source_dict: "ldoce6"
       source_label: "朗文 6"
@@ -108,6 +110,7 @@ candidates:                           # 候选池（多源并集去重，仅用�
       text: "She broke the world record in 2024."
       translation: "她在 2024 年打破了世界纪录。"
       audio_uri: "mdd://ldoce6/ex_88421.mp3"
+      sense_key: "ldoce6:c1:s1"       # V1.4 可选义项关联键，勾选义项时优先置顶并支持筛选
       source: "ldoce6"
       source_dict: "ldoce6"
       source_label: "朗文 6"
@@ -326,7 +329,7 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
+        Notes: "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}"
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"
@@ -334,6 +337,12 @@ anki:
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
+      # V1.4 可选：声明式用户自维护字段（缺省为空不渲染；Re-loom 非白名单字段锁定只读，白名单字段先反填原文防空覆盖）
+      # editable_extra_fields:
+      #   - key: "notes"
+      #     label: "个人笔记 / Notes"
+      #     multiline: true
+      #     anki_field: "Notes"
       # V1.2 可选自定义实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
       # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
       # preview:

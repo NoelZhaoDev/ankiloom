@@ -338,6 +338,16 @@ class AnkiSyncService:
                 ex_text = _strip_anki_sound_tags(raw_ex) if ex_field == ex_audio_field else raw_ex
                 ex_trans = _field_val(ex_trans_field)
 
+            pulled_extra: dict[str, str] = {}
+            reloom_orig_extra: dict[str, str] = {}
+            for extra_cfg in mapping.editable_extra_fields:
+                target_anki_field = mapping.resolve_anki_field_for_extra(extra_cfg)
+                if not target_anki_field:
+                    continue
+                raw_extra_val = _field_val(target_anki_field)
+                pulled_extra[extra_cfg.key] = raw_extra_val
+                reloom_orig_extra[extra_cfg.key] = raw_extra_val
+
             reloom_original: dict[str, Any] = {
                 "ipa": ipa_val,
                 "word_audio_uri": word_audio_uri,
@@ -346,6 +356,7 @@ class AnkiSyncService:
                 "example_text": ex_text,
                 "example_translation": ex_trans,
                 "example_audio_uri": example_audio_uri,
+                "extra": reloom_orig_extra,
             }
 
             proposal = CardProposal(
@@ -363,7 +374,7 @@ class AnkiSyncService:
                     example_text=ex_text,
                     example_translation=ex_trans,
                     example_audio_uri=example_audio_uri,
-                    extra={"reloom_original": reloom_original},
+                    extra={**pulled_extra, "reloom_original": reloom_original},
                 ),
             )
             to_create.append(proposal)
@@ -550,6 +561,30 @@ class AnkiSyncService:
 
         # AGENTS.md §1 Anti-Overwrite Iron Rule: strict whitelist filtering!
         safe_fields = self.mapper.filter_reloom_fields(rendered_fields, mapping)
+
+        # Defense-in-depth: never let an uninitialized editable_extra_field overwrite
+        # an existing non-empty Anki field with an empty string (e.g. mid-session config edit).
+        live_fields = valid_note.get("fields") or {}
+        for extra_cfg in mapping.editable_extra_fields:
+            target_anki_field = mapping.resolve_anki_field_for_extra(extra_cfg)
+            if not target_anki_field or target_anki_field not in safe_fields:
+                continue
+            if extra_cfg.key in proposal.selected_fields.extra:
+                continue
+            if safe_fields[target_anki_field].strip():
+                continue
+            live_obj = live_fields.get(target_anki_field)
+            live_val = str(live_obj.get("value", "")).strip() if isinstance(live_obj, dict) else ""
+            if live_val:
+                logger.warning(
+                    "Skipped empty overwrite of reloom extra field '%s' on note %s "
+                    "(key '%s' was not initialized)",
+                    target_anki_field,
+                    note_id,
+                    extra_cfg.key,
+                )
+                safe_fields.pop(target_anki_field, None)
+
         await self.client.update_note_fields(note_id, safe_fields)
 
         card_ids = [int(c) for c in (valid_note.get("cards") or proposal.anki_card_ids)]

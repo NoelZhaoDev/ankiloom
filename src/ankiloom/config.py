@@ -29,6 +29,8 @@ FallbackCondition = Literal[
 
 _SELECTED_HEADWORD_REF_RE = re.compile(r"\bselected_fields\.headword\b")
 _SELECTED_POS_REF_RE = re.compile(r"\bselected_fields\.pos\b")
+_EXTRA_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_EXTRA_KEYS = frozenset({"reloom_original"})
 
 DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
@@ -38,7 +40,7 @@ DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Sentence": "{{ selected_fields.example_text }}",
     "SentenceTrans": "{{ selected_fields.example_translation }}",
     "SentenceAudio": "{{ selected_fields.example_audio_uri | to_anki_sound }}",
-    "Notes": "{{ raw_row.notes or proposal.context_hint or '' }}",
+    "Notes": "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}",
 }
 
 DEFAULT_RELOOM_UPDATABLE_FIELDS: list[str] = [
@@ -415,6 +417,31 @@ class AnkiPreviewConfig(BaseModel):
     css_file: str | None = None
 
 
+class EditableExtraFieldConfig(BaseModel):
+    """Declarative optional user-maintained field stored in `selected_fields.extra`."""
+
+    key: str = Field(min_length=1)
+    label: str = ""
+    multiline: bool = True
+    placeholder: str = ""
+    anki_field: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_extra_field(self) -> EditableExtraFieldConfig:
+        self.key = self.key.strip()
+        if not _EXTRA_KEY_RE.match(self.key):
+            raise ValueError(
+                f"Invalid editable extra field key '{self.key}': must match ^[A-Za-z_][A-Za-z0-9_]*$"
+            )
+        if self.key in _RESERVED_EXTRA_KEYS:
+            raise ValueError(f"Editable extra field key '{self.key}' is reserved for internal use")
+        self.label = self.label.strip() or self.key
+        self.placeholder = self.placeholder.strip()
+        if self.anki_field is not None:
+            self.anki_field = self.anki_field.strip() or None
+        return self
+
+
 class AnkiMappingConfig(BaseModel):
     deck: str
     note_type: str = "AnkiLoom_Basic"
@@ -427,7 +454,19 @@ class AnkiMappingConfig(BaseModel):
     reloom_updatable_fields: list[str] = Field(
         default_factory=lambda: list(DEFAULT_RELOOM_UPDATABLE_FIELDS)
     )
+    editable_extra_fields: list[EditableExtraFieldConfig] = Field(default_factory=list)
     preview: AnkiPreviewConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_unique_extra_keys(self) -> AnkiMappingConfig:
+        seen: set[str] = set()
+        for item in self.editable_extra_fields:
+            if item.key in seen:
+                raise ValueError(
+                    f"Duplicate editable_extra_fields key '{item.key}' in Anki mapping"
+                )
+            seen.add(item.key)
+        return self
 
     def resolved_headword_field(self) -> str:
         """Resolve the Anki field storing the headword (decoupled from UID first-field dedup_field)."""
@@ -461,6 +500,22 @@ class AnkiMappingConfig(BaseModel):
     def maps_pos_field(self) -> bool:
         """Return True when any mapped Anki field references `selected_fields.pos`."""
         return any(_SELECTED_POS_REF_RE.search(t) for t in self.fields.values())
+
+    def resolve_anki_field_for_extra(self, field_cfg: EditableExtraFieldConfig) -> str | None:
+        """Resolve the Anki field mapped to `selected_fields.extra.<key>`."""
+        if field_cfg.anki_field:
+            return field_cfg.anki_field
+        pattern = re.compile(
+            rf"\bselected_fields\.extra(?:\.{re.escape(field_cfg.key)}\b|\[['\"]{re.escape(field_cfg.key)}['\"]\])"
+        )
+        for field_name, template_str in self.fields.items():
+            if pattern.search(template_str):
+                return field_name
+        return None
+
+    def is_extra_field_reloom_updatable(self, field_cfg: EditableExtraFieldConfig) -> bool:
+        target = self.resolve_anki_field_for_extra(field_cfg)
+        return bool(target and target in self.reloom_updatable_fields)
 
 
 def default_anki_mappings() -> dict[str, AnkiMappingConfig]:

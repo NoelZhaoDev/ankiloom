@@ -12,6 +12,7 @@ import {
   type SanitizedAppConfig,
 } from './api/client'
 import { IntakeModal } from './components/IntakeModal'
+import type { ResolvedExtraFieldItem } from './components/ExtraFieldsEditor'
 import { QueueRail } from './components/QueueRail'
 import { ReferencePane, type ReferenceTab } from './components/ReferencePane'
 import {
@@ -49,6 +50,29 @@ function isReviewableStatus(status: CardProposal['status']): boolean {
   return status === 'PENDING' || status === 'ENRICHED' || status === 'ERROR'
 }
 
+function escapeRegExp(val: string): string {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function resolveAnkiFieldForExtraKey(
+  fields: Record<string, string> | undefined,
+  key: string,
+  explicitAnkiField?: string | null,
+): string | null {
+  if (explicitAnkiField && explicitAnkiField.trim()) {
+    return explicitAnkiField.trim()
+  }
+  if (!fields) return null
+  const escaped = escapeRegExp(key)
+  const re = new RegExp(`\\bselected_fields\\.extra(?:\\.${escaped}\\b|\\[['"]${escaped}['"]\\])`)
+  for (const [fieldName, tpl] of Object.entries(fields)) {
+    if (re.test(tpl)) {
+      return fieldName
+    }
+  }
+  return null
+}
+
 export default function App() {
   const viewportTier = useViewportTier()
   const { isDark, toggleTheme } = useTheme()
@@ -64,6 +88,8 @@ export default function App() {
   const [definitionDraft, setDefinitionDraft] = useState('')
   const [definitionError, setDefinitionError] = useState(false)
   const [includePosPrefix, setIncludePosPrefix] = useState(true)
+  const [extraDrafts, setExtraDrafts] = useState<Record<string, string>>({})
+  const dirtyExtraKeysRef = useRef<Set<string>>(new Set())
   const [examplePage, setExamplePage] = useState(0)
   const [exampleSortMode, setExampleSortMode] = useState<ExampleSortMode>('mixed')
   const [selectedSenseKeys, setSelectedSenseKeys] = useState<string[]>([])
@@ -244,9 +270,103 @@ export default function App() {
     return Object.values(fields).some((tpl) => /\bselected_fields\.pos\b/.test(tpl))
   }, [currentLangAnkiMapping])
 
+  const resolvedExtraFields = useMemo<ResolvedExtraFieldItem[]>(() => {
+    const rawList = currentLangAnkiMapping?.editable_extra_fields ?? []
+    if (rawList.length === 0) return []
+    const updatableSet = new Set(currentLangAnkiMapping?.reloom_updatable_fields ?? [])
+    const reloomOrigExtra =
+      currentProposal?.mode === 'reloom' &&
+      currentProposal.selected_fields.extra &&
+      typeof currentProposal.selected_fields.extra === 'object' &&
+      typeof currentProposal.selected_fields.extra.reloom_original === 'object' &&
+      currentProposal.selected_fields.extra.reloom_original !== null
+        ? ((
+            currentProposal.selected_fields.extra.reloom_original as {
+              extra?: Record<string, string>
+            }
+          ).extra ?? {})
+        : {}
+
+    return rawList.map((cfg) => {
+      const ankiField = resolveAnkiFieldForExtraKey(
+        currentLangAnkiMapping?.fields,
+        cfg.key,
+        cfg.anki_field,
+      )
+      const reloomUpdatable = Boolean(ankiField && updatableSet.has(ankiField))
+      const originalValue =
+        currentProposal?.mode === 'reloom' &&
+        Object.prototype.hasOwnProperty.call(reloomOrigExtra, cfg.key)
+          ? String(reloomOrigExtra[cfg.key] ?? '')
+          : undefined
+      return {
+        key: cfg.key,
+        label: cfg.label || cfg.key,
+        multiline: cfg.multiline,
+        placeholder: cfg.placeholder ?? '',
+        ankiField,
+        reloomUpdatable,
+        originalValue,
+      }
+    })
+  }, [currentLangAnkiMapping, currentProposal])
+
   useEffect(() => {
     setIncludePosPrefix(!templateMapsPos)
   }, [templateMapsPos, currentProposal?.lang])
+
+  // Sync extraDrafts cleanly when switching proposal or hot-reloading editable_extra_fields config
+  const extraFieldKeysSig = useMemo(
+    () => resolvedExtraFields.map((f) => f.key).join('|'),
+    [resolvedExtraFields],
+  )
+  const lastExtraProposalIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!currentProposal || resolvedExtraFields.length === 0) {
+      lastExtraProposalIdRef.current = currentProposal?.proposal_id ?? null
+      dirtyExtraKeysRef.current.clear()
+      setExtraDrafts({})
+      return
+    }
+    const isNewProposal = lastExtraProposalIdRef.current !== currentProposal.proposal_id
+    lastExtraProposalIdRef.current = currentProposal.proposal_id
+    if (isNewProposal) {
+      dirtyExtraKeysRef.current.clear()
+    }
+    const storedExtra = currentProposal.selected_fields.extra ?? {}
+    setExtraDrafts((prev) => {
+      const next: Record<string, string> = {}
+      for (const field of resolvedExtraFields) {
+        if (!isNewProposal && dirtyExtraKeysRef.current.has(field.key) && field.key in prev) {
+          next[field.key] = prev[field.key]
+          continue
+        }
+        if (
+          Object.prototype.hasOwnProperty.call(storedExtra, field.key) &&
+          storedExtra[field.key] !== null &&
+          storedExtra[field.key] !== undefined
+        ) {
+          next[field.key] = String(storedExtra[field.key])
+        } else if (currentProposal.mode === 'create') {
+          if (field.key === 'notes') {
+            const rawNotes = currentProposal.raw_row?.notes
+            next[field.key] =
+              rawNotes !== null && rawNotes !== undefined && String(rawNotes).trim() !== ''
+                ? String(rawNotes)
+                : (currentProposal.context_hint ?? '')
+          } else {
+            const rawCol = currentProposal.raw_row?.[field.key]
+            next[field.key] =
+              rawCol !== null && rawCol !== undefined ? String(rawCol) : ''
+          }
+        } else {
+          next[field.key] = ''
+        }
+      }
+      return next
+    })
+  }, [currentProposal?.proposal_id, extraFieldKeysSig])
 
   // Fast-path enrich when current proposal is still PENDING + subscribe SSE slow updates
   useEffect(() => {
@@ -501,6 +621,43 @@ export default function App() {
       })
     },
     [patchCurrent],
+  )
+
+  const handleExtraFieldChange = useCallback((key: string, val: string) => {
+    dirtyExtraKeysRef.current.add(key)
+    setExtraDrafts((prev) => ({ ...prev, [key]: val }))
+  }, [])
+
+  const handleExtraFieldBlur = useCallback(
+    async (key: string) => {
+      if (!currentProposal || !dirtyExtraKeysRef.current.has(key)) return
+      const nextVal = extraDrafts[key] ?? ''
+      try {
+        await patchCurrent({ extra: { [key]: nextVal } })
+        dirtyExtraKeysRef.current.delete(key)
+      } catch {
+        // Flushed again before approve
+      }
+    },
+    [currentProposal, extraDrafts, patchCurrent],
+  )
+
+  const handleRestoreReloomExtraField = useCallback(
+    async (key: string) => {
+      if (!currentProposal || currentProposal.mode !== 'reloom') return
+      const target = resolvedExtraFields.find((f) => f.key === key)
+      if (!target || target.originalValue === undefined) return
+      const origVal = target.originalValue
+      setExtraDrafts((prev) => ({ ...prev, [key]: origVal }))
+      dirtyExtraKeysRef.current.delete(key)
+      try {
+        await patchCurrent({ extra: { [key]: origVal } })
+        showToast(`已恢复原卡「${target.label}」内容`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '恢复原卡字段失败', 'error')
+      }
+    },
+    [currentProposal, patchCurrent, resolvedExtraFields, showToast],
   )
 
   const handleSelectIpaOnly = useCallback(
@@ -803,15 +960,31 @@ export default function App() {
       if (posDraft !== (currentProposal.selected_fields.pos ?? '')) {
         pendingPatch.pos = posDraft
       }
+      if (dirtyExtraKeysRef.current.size > 0) {
+        const extraPatch: Record<string, string> = {}
+        for (const key of dirtyExtraKeysRef.current) {
+          extraPatch[key] = extraDrafts[key] ?? ''
+        }
+        pendingPatch.extra = extraPatch
+      }
       if (Object.keys(pendingPatch).length > 0) {
         await api.patchProposal(pid, pendingPatch)
+        dirtyExtraKeysRef.current.clear()
       }
       const approved = await api.approveProposal(pid)
       advanceToNextReviewable(approved)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '确认失败', 'error')
     }
-  }, [advanceToNextReviewable, currentProposal, definitionDraft, ipaDraft, posDraft, showToast])
+  }, [
+    advanceToNextReviewable,
+    currentProposal,
+    definitionDraft,
+    extraDrafts,
+    ipaDraft,
+    posDraft,
+    showToast,
+  ])
 
   const handleSkip = useCallback(async () => {
     if (!currentProposal) return
@@ -1296,6 +1469,8 @@ export default function App() {
           definitionError={definitionError}
           templateMapsPos={templateMapsPos}
           includePosPrefix={includePosPrefix}
+          extraFieldConfigs={resolvedExtraFields}
+          extraDrafts={extraDrafts}
           examplePage={examplePage}
           exampleSortMode={exampleSortMode}
           displayedPronunciations={displayedPronunciations}
@@ -1330,6 +1505,9 @@ export default function App() {
           }}
           onDefinitionBlur={handleDefinitionBlur}
           onApplyStructuredDefinition={handleApplyStructuredDefinition}
+          onExtraFieldChange={handleExtraFieldChange}
+          onExtraFieldBlur={(key) => void handleExtraFieldBlur(key)}
+          onRestoreReloomExtraField={(key) => void handleRestoreReloomExtraField(key)}
           onSelectedDefinitionItemsChange={handleSelectedDefinitionItemsChange}
           onToggleOnlySenseMatchedExamples={() => {
             setOnlySenseMatchedExamples((prev) => !prev)
@@ -1366,6 +1544,7 @@ export default function App() {
           ipaDraft={ipaDraft}
           posDraft={posDraft}
           definitionDraft={definitionDraft}
+          extraDrafts={extraDrafts}
           rawEntries={rawEntries}
           rawLoading={rawLoading}
           activeTab={referenceTab}

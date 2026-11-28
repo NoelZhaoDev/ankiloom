@@ -221,6 +221,14 @@ export interface SanitizedLLMProvider {
   warmup_on_startup: boolean
 }
 
+export interface EditableExtraFieldConfig {
+  key: string
+  label: string
+  multiline: boolean
+  placeholder: string
+  anki_field?: string | null
+}
+
 export interface SanitizedAppConfig {
   version: string
   config_path?: string
@@ -258,6 +266,7 @@ export interface SanitizedAppConfig {
         allow_duplicate?: boolean | null
         fields?: Record<string, string>
         reloom_updatable_fields?: string[]
+        editable_extra_fields?: EditableExtraFieldConfig[]
       }
     >
   }

@@ -143,17 +143,18 @@ anki:
       # allow_duplicate: false                  # 可选：显式控制 addNote allowDuplicate（缺省 strict=false，warn/off=true）
       tags: ["ankiloom", "lang::en"]
       fields:
-        # id: "{{ proposal.proposal_id }}".     # 可选：
+        # id: "{{ proposal.proposal_id }}"      # 可选：自定义模板首字段为 UID 时启用
         Word: "{{ selected_fields.headword }}"
         IPA: "{{ selected_fields.ipa }}"
         WordAudio: "{{ selected_fields.word_audio_uri | to_anki_sound }}"
+        # POS: "{{ selected_fields.pos }}"      # V1.4 可选：独立词性字段（映射后前端自动默认关闭释义词性前缀）
         Meaning: "{{ selected_fields.definition }}"
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        # 优先透传自定义列 notes，缺省自动回退至进料核心列 context_hint，后续在 Anki 复习期自由维护
-        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
-      # Re-loom 旧卡返工白名单：严禁包含 Notes 等用户手写字段
+        # 优先使用工作台手填的 extra.notes，缺省自动回退至进料自定义列 notes 或核心列 context_hint
+        Notes: "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}"
+      # Re-loom 旧卡返工白名单：默认严禁包含 Notes 等用户手写字段；仅显式加入后才允许返工反填并更新
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"
@@ -161,6 +162,13 @@ anki:
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
+      # V1.4 可选：在工作台中栏提供默认折叠的自维护字段编辑区（缺省为空不展示，零拥挤）
+      # editable_extra_fields:
+      #   - key: "notes"                        # 存入 selected_fields.extra.notes
+      #     label: "个人笔记 / Notes"
+      #     multiline: true                     # true=多行文本框，false=单行输入框
+      #     placeholder: "记录语境、助记或个人笔记..."
+      #     anki_field: "Notes"                 # 可选：缺省自动从 fields 中反推引用 selected_fields.extra.<key> 的字段
       # 可选自定义 Anki 实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
       # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
       # preview:
@@ -181,7 +189,7 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        Notes: "{{ raw_row.notes or proposal.context_hint or '' }}"
+        Notes: "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}"
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"
