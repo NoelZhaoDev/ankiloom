@@ -12,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 
 from ankiloom.anki.apkg_exporter import ApkgExporter
 from ankiloom.anki.client import AnkiConnectClient
+from ankiloom.anki.delivery import DeliveryStateService
+from ankiloom.anki.model_schema import ModelSchemaResolver
 from ankiloom.anki.sync_service import AnkiSyncService
 from ankiloom.api.auth import ApiTokenAuthMiddleware
 from ankiloom.api.routes import router as api_router
@@ -40,6 +42,8 @@ class AppContainer:
     tts_service: TTSService
     media_resolver: MediaResolver
     anki_client: AnkiConnectClient
+    delivery: DeliveryStateService
+    schema_resolver: ModelSchemaResolver
     anki_sync: AnkiSyncService
     apkg_exporter: ApkgExporter
     snapshot_exporter: SnapshotExporter
@@ -57,6 +61,12 @@ class AppContainer:
         self.media_resolver.config = new_config
         self.media_resolver.transcode_cache_dir = Path(new_config.storage.tts_cache_dir) / "transcoded"
         self.anki_client.config = new_config.anki
+        self.delivery.update_config(new_config)
+        self.schema_resolver.update_config(
+            new_config,
+            base_dir=self.config_manager.write_path.parent,
+            cache_dir=Path(new_config.storage.anki_schema_cache_dir),
+        )
         self.anki_sync.config = new_config
         self.anki_sync.client.config = new_config.anki
         self.anki_sync.provisioner.config = new_config.anki
@@ -96,6 +106,14 @@ def build_container(
     aggregator = DictionaryAggregator(config, cache_repo, llm_client=resolved_llm)
     resolved_tts = tts_service or TTSService(config.tts, config.storage.tts_cache_dir)
     resolved_anki_client = anki_client or AnkiConnectClient(config.anki)
+    delivery = DeliveryStateService(config, resolved_anki_client)
+    schema_resolver = ModelSchemaResolver(
+        config,
+        resolved_anki_client,
+        delivery,
+        base_dir=config_manager.write_path.parent,
+        cache_dir=Path(config.storage.anki_schema_cache_dir),
+    )
     resolved_media = media_resolver or MediaResolver(
         config,
         resolved_tts,
@@ -113,6 +131,7 @@ def build_container(
         resolved_media,
         mapper=anki_sync.mapper,
         config_base_dir=config_manager.write_path.parent,
+        schema_resolver=schema_resolver,
     )
     snapshot_exporter = SnapshotExporter(config, resolved_anki_client)
     event_bus = ProposalEventBus()
@@ -130,6 +149,7 @@ def build_container(
         anki_count_checker=anki_sync.count_existing_headwords,
         dedup_mode_resolver=lambda lang: anki_sync.config.anki.mapping_for_lang(lang).dedup_mode,
         delivery_mode_resolver=lambda: anki_sync.config.anki.delivery_mode,
+        effective_channel_resolver=delivery.get_effective_channel,
     )
     return AppContainer(
         config=config,
@@ -141,6 +161,8 @@ def build_container(
         tts_service=resolved_tts,
         media_resolver=resolved_media,
         anki_client=resolved_anki_client,
+        delivery=delivery,
+        schema_resolver=schema_resolver,
         anki_sync=anki_sync,
         apkg_exporter=apkg_exporter,
         snapshot_exporter=snapshot_exporter,

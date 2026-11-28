@@ -22,16 +22,7 @@ from fastapi.responses import (
 from jinja2 import TemplateError
 from pydantic import BaseModel, Field
 
-from ankiloom.anki.apkg_exporter import (
-    _build_field_aware_fallback_templates,
-    load_exported_anki_schema,
-)
 from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
-from ankiloom.anki.provisioner import (
-    ANKILOOM_BASIC_CSS,
-    ANKILOOM_BASIC_MODEL,
-    ANKILOOM_BASIC_TEMPLATES,
-)
 from ankiloom.anki.sync_service import PushSummary
 from ankiloom.api.auth import (
     SESSION_COOKIE_NAME,
@@ -192,10 +183,16 @@ def _probe_dict_sqlite_sync(sqlite_path: str) -> tuple[str, str]:
 @router.get("/health")
 async def health(request: Request) -> dict[str, Any]:
     container = _get_container(request)
+    state = await container.delivery.get()
     return {
         "status": "ok",
         "default_lang": container.config.runtime.default_lang,
-        "delivery_mode": container.config.anki.delivery_mode,
+        "delivery_mode": state.configured_mode,
+        "mode_source": state.mode_source,
+        "effective_channel": state.effective_channel,
+        "anki_online": state.anki_online,
+        "can_push": state.can_push,
+        "can_export_apkg": state.can_export_apkg,
         "auth_required": container.config.auth.enabled,
         "ffmpeg_available": container.media_resolver.is_ffmpeg_available(),
         "tts_enabled": container.config.tts.enabled,
@@ -210,37 +207,36 @@ async def health_check(request: Request) -> dict[str, Any]:
 
     async def _check_anki() -> dict[str, Any]:
         t0 = time.perf_counter()
-        if container.config.anki.delivery_mode == "apkg":
+        state = await container.delivery.get(force=True)
+        latency = int((time.perf_counter() - t0) * 1000)
+        if state.configured_mode == "apkg":
             return {
                 "name": "Anki 输出 (APKG)",
                 "status": "ok",
                 "latency_ms": 0,
                 "detail": f"APKG 离线导出模式（已禁用 AnkiConnect · 输出目录 {container.config.storage.apkg_export_dir}）",
             }
-        try:
-            ver = await asyncio.wait_for(
-                container.anki_client.version(), timeout=HEALTH_CHECK_ITEM_TIMEOUT_SEC
-            )
+        if state.anki_online:
+            mode_note = "（Hybrid · 直推）" if state.configured_mode == "hybrid" else ""
             return {
                 "name": "AnkiConnect",
                 "status": "ok",
-                "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "detail": f"v{ver} · {container.config.anki.connect_url}",
+                "latency_ms": latency,
+                "detail": f"v{state.api_version} · {state.connect_url}{mode_note}",
             }
-        except TimeoutError:
+        if state.configured_mode == "hybrid":
             return {
-                "name": "AnkiConnect",
-                "status": "error",
-                "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "detail": f"连接超时 (>3s) · {container.config.anki.connect_url}",
+                "name": "Anki 输出 (Hybrid)",
+                "status": "warn",
+                "latency_ms": latency,
+                "detail": f"{state.reason}（{state.connect_url} 不可达）",
             }
-        except (AnkiOfflineError, AnkiRpcError) as exc:
-            return {
-                "name": "AnkiConnect",
-                "status": "error",
-                "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "detail": str(exc),
-            }
+        return {
+            "name": "AnkiConnect",
+            "status": "error",
+            "latency_ms": latency,
+            "detail": state.reason,
+        }
 
     async def _check_tts() -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -367,6 +363,12 @@ async def update_config(
     """Comment-preserving structured config update + atomic save + hot reload."""
     container = _get_container(request)
     payload = body.model_dump(exclude_none=True)
+    warnings: list[str] = []
+    if isinstance(payload.get("anki"), dict) and "delivery_mode" in payload["anki"]:
+        payload["anki"] = {k: v for k, v in payload["anki"].items() if k != "delivery_mode"}
+        warnings.append(
+            "anki.delivery_mode 为只读项，已忽略修改；如需修改请编辑 config.local.yaml 或环境变量 ANKILOOM_DELIVERY_MODE。"
+        )
     try:
         new_cfg = await container.config_manager.save_structured_update(
             payload, current_config=container.config
@@ -375,7 +377,10 @@ async def update_config(
         raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
 
     container.reload_config(new_cfg)
-    return container.config_manager.get_sanitized_config(container.config)
+    result = container.config_manager.get_sanitized_config(container.config)
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 @router.get("/config/raw", response_class=PlainTextResponse)
@@ -1310,27 +1315,40 @@ async def stream_media(
 # ---------------------------------------------------------------------------
 
 
-def _require_ankiconnect_mode(container: Any, action_label: str) -> None:
-    if container.config.anki.delivery_mode == "apkg":
+async def _require_ankiconnect_mode(container: Any, action_label: str) -> None:
+    state = await container.delivery.get()
+    if state.configured_mode == "apkg":
         raise HTTPException(
             status_code=400,
             detail={
                 "error_code": ErrorCode.E_MODE_UNSUPPORTED,
-                "message": f"当前为 APKG 离线导出模式，{action_label}仅在桌面 AnkiConnect 或 Hybrid 模式可用。",
+                "message": f"当前为 APKG 离线导出模式，{action_label}仅在桌面 AnkiConnect 或 Hybrid 在线模式可用。",
+            },
+        )
+    if not state.can_push:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_code": ErrorCode.E_ANKI_OFF,
+                "message": f"AnkiConnect 不可达，当前已切换为 APKG 导出通道；{action_label}需要桌面 Anki 在线。",
             },
         )
 
 
 @router.get("/anki/status")
-async def anki_status(request: Request) -> dict[str, Any]:
+async def anki_status(
+    request: Request,
+    force: Annotated[bool, Query()] = False,
+) -> dict[str, Any]:
     container = _get_container(request)
-    return await container.anki_sync.check_status()
+    state = await container.delivery.get(force=force)
+    return state.to_status_dict()
 
 
 @router.post("/anki/init")
 async def anki_init(request: Request) -> dict[str, Any]:
     container = _get_container(request)
-    _require_ankiconnect_mode(container, "初始化桌面 Anki 牌组与模板")
+    await _require_ankiconnect_mode(container, "初始化桌面 Anki 牌组与模板")
     try:
         res = await container.anki_sync.ensure_anki_ready()
     except AnkiOfflineError as exc:
@@ -1348,7 +1366,7 @@ async def anki_init(request: Request) -> dict[str, Any]:
 @router.post("/anki/pull-flagged", response_model=IntakeSummary)
 async def anki_pull_flagged(request: Request) -> IntakeSummary:
     container = _get_container(request)
-    _require_ankiconnect_mode(container, "Re-loom 旧卡旗标返工")
+    await _require_ankiconnect_mode(container, "Re-loom 旧卡旗标返工")
     try:
         summary = await container.anki_sync.pull_flagged_for_reloom()
     except AnkiOfflineError as exc:
@@ -1367,7 +1385,7 @@ async def anki_pull_flagged(request: Request) -> IntakeSummary:
 @router.post("/anki/push", response_model=PushSummary)
 async def anki_push(request: Request) -> PushSummary:
     container = _get_container(request)
-    _require_ankiconnect_mode(container, "AnkiConnect 直推")
+    await _require_ankiconnect_mode(container, "AnkiConnect 直推")
     return await container.anki_sync.push_approved()
 
 
@@ -1415,19 +1433,6 @@ async def anki_resolve_conflict(body: ResolveConflictRequest, request: Request) 
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-def _read_optional_template_file(file_path: str | None, *, base_dir: Path | None) -> str | None:
-    if not file_path or not file_path.strip():
-        return None
-    raw_p = Path(file_path.strip()).expanduser()
-    candidates = [raw_p]
-    if not raw_p.is_absolute() and base_dir is not None:
-        candidates.insert(0, base_dir / raw_p)
-    for cand in candidates:
-        if cand.is_file():
-            return cand.read_text(encoding="utf-8")
-    return None
 
 
 @router.get("/dicts/{dict_id}/s/{ticket}/assets/{asset_path:path}")
@@ -1491,149 +1496,38 @@ async def get_anki_preview_template(
     request: Request,
     lang: Annotated[str, Query()] = "en",
 ) -> dict[str, Any]:
-    """Resolve Anki card template & CSS for live preview:
-    1. YAML `anki.mappings.<lang>.preview` (inline or local file)
-    2. Live AnkiConnect `modelTemplates` + `modelStyling` when note_type != AnkiLoom_Basic
-    3. Built-in `AnkiLoom_Basic` fallback
+    """Resolve Anki card template & CSS for live preview via unified ModelSchemaResolver:
+    preview -> schema_file -> live AnkiConnect -> disk cache -> field-aware fallback / builtin.
     """
     container = _get_container(request)
     mapping = container.config.anki.mapping_for_lang(lang)
-    base_dir = (
-        container.config_manager.write_path.parent
-        if container.config_manager.write_path is not None
-        else Path.cwd()
+    resolved = await container.schema_resolver.resolve(mapping, purpose="preview")
+
+    preferred_name = mapping.preview.card_name if mapping.preview else None
+    chosen_tmpl = next(
+        (t for t in resolved.templates if preferred_name and t.get("Name") == preferred_name),
+        resolved.templates[0],
     )
 
-    builtin_front = ANKILOOM_BASIC_TEMPLATES[0]["Front"]
-    builtin_back = ANKILOOM_BASIC_TEMPLATES[0]["Back"]
-    builtin_css = ANKILOOM_BASIC_CSS
-
-    # Priority 1: Explicit YAML preview config
-    preview_cfg = mapping.preview
-    if preview_cfg is not None:
-        cfg_front = preview_cfg.front or _read_optional_template_file(
-            preview_cfg.front_file, base_dir=base_dir
-        )
-        cfg_back = preview_cfg.back or _read_optional_template_file(
-            preview_cfg.back_file, base_dir=base_dir
-        )
-        cfg_css = preview_cfg.css or _read_optional_template_file(
-            preview_cfg.css_file, base_dir=base_dir
-        )
-        if cfg_front is not None or cfg_back is not None or cfg_css is not None:
-            return {
-                "lang": lang.strip().lower() or "en",
-                "deck": mapping.deck,
-                "note_type": mapping.note_type,
-                "card_name": preview_cfg.card_name or "Custom",
-                "source": "config",
-                "front": cfg_front if cfg_front is not None else builtin_front,
-                "back": cfg_back if cfg_back is not None else builtin_back,
-                "css": cfg_css if cfg_css is not None else builtin_css,
-                "fields": mapping.fields,
-                "maps_pos": mapping.maps_pos_field(),
-            }
-
-    # Priority 1.5: Exported real Anki Note Type schema JSON (works offline in cloud APKG mode!)
-    schema = load_exported_anki_schema(mapping.schema_file, base_dir=base_dir)
-    if schema is not None:
-        raw_tmpls = schema.get("templates")
-        chosen_name = "Custom"
-        chosen_front = builtin_front
-        chosen_back = builtin_back
-        preferred_name = preview_cfg.card_name if preview_cfg else None
-        if isinstance(raw_tmpls, list) and raw_tmpls:
-            chosen_obj = next(
-                (
-                    t
-                    for t in raw_tmpls
-                    if isinstance(t, dict)
-                    and preferred_name
-                    and (t.get("Name") == preferred_name or t.get("name") == preferred_name)
-                ),
-                raw_tmpls[0],
-            )
-            if isinstance(chosen_obj, dict):
-                chosen_name = str(chosen_obj.get("Name") or chosen_obj.get("name") or "Custom")
-                chosen_front = str(chosen_obj.get("Front") or chosen_obj.get("qfmt") or builtin_front)
-                chosen_back = str(chosen_obj.get("Back") or chosen_obj.get("afmt") or builtin_back)
-        return {
-            "lang": lang.strip().lower() or "en",
-            "deck": mapping.deck,
-            "note_type": str(schema.get("model_name") or mapping.note_type),
-            "card_name": chosen_name,
-            "source": "config",
-            "front": chosen_front,
-            "back": chosen_back,
-            "css": str(schema.get("css") if schema.get("css") is not None else builtin_css),
-            "fields": mapping.fields,
-            "maps_pos": mapping.maps_pos_field(),
-        }
-
-    # Priority 2: Live AnkiConnect template fetch for non-builtin note types (skipped in apkg-only mode)
-    if (
-        container.config.anki.delivery_mode != "apkg"
-        and mapping.note_type
-        and mapping.note_type != ANKILOOM_BASIC_MODEL
-    ):
-        try:
-            templates, styling = await asyncio.wait_for(
-                asyncio.gather(
-                    container.anki_client.model_templates(mapping.note_type),
-                    container.anki_client.model_styling(mapping.note_type),
-                ),
-                timeout=2.0,
-            )
-            if templates:
-                preferred_name = preview_cfg.card_name if preview_cfg else None
-                chosen_name = (
-                    preferred_name
-                    if (preferred_name and preferred_name in templates)
-                    else next(iter(templates))
-                )
-                chosen = templates[chosen_name]
-                front = chosen.get("Front") or chosen.get("qfmt") or builtin_front
-                back = chosen.get("Back") or chosen.get("afmt") or builtin_back
-                return {
-                    "lang": lang.strip().lower() or "en",
-                    "deck": mapping.deck,
-                    "note_type": mapping.note_type,
-                    "card_name": chosen_name,
-                    "source": "anki",
-                    "front": front,
-                    "back": back,
-                    "css": styling or builtin_css,
-                    "fields": mapping.fields,
-                    "maps_pos": mapping.maps_pos_field(),
-                }
-        except (TimeoutError, AnkiOfflineError, AnkiRpcError):
-            pass
-
-    # Priority 3: Field-aware fallback for custom note_types, or built-in AnkiLoom_Basic
-    if mapping.note_type and mapping.note_type != ANKILOOM_BASIC_MODEL:
-        fb = _build_field_aware_fallback_templates(mapping)[0]
-        return {
-            "lang": lang.strip().lower() or "en",
-            "deck": mapping.deck,
-            "note_type": mapping.note_type,
-            "card_name": fb["Name"],
-            "source": "builtin",
-            "front": fb["Front"],
-            "back": fb["Back"],
-            "css": builtin_css,
-            "fields": mapping.fields,
-            "maps_pos": mapping.maps_pos_field(),
-        }
-
+    source_map = {
+        "preview": "config",
+        "schema_file": "config",
+        "anki_live": "anki",
+        "anki_cache": "anki_cache",
+        "builtin": "builtin",
+        "fallback": "builtin",
+    }
     return {
         "lang": lang.strip().lower() or "en",
         "deck": mapping.deck,
-        "note_type": mapping.note_type or ANKILOOM_BASIC_MODEL,
-        "card_name": ANKILOOM_BASIC_TEMPLATES[0]["Name"],
-        "source": "builtin",
-        "front": builtin_front,
-        "back": builtin_back,
-        "css": builtin_css,
+        "note_type": resolved.name,
+        "card_name": chosen_tmpl.get("Name") or "Card 1",
+        "source": source_map.get(resolved.source, "builtin"),
+        "schema_source": resolved.source,
+        "identity_exact": resolved.identity_exact,
+        "front": chosen_tmpl.get("Front") or "",
+        "back": chosen_tmpl.get("Back") or "",
+        "css": resolved.css,
         "fields": mapping.fields,
         "maps_pos": mapping.maps_pos_field(),
     }
@@ -1708,7 +1602,7 @@ async def snapshot_export(
     body: Annotated[SnapshotExportRequest | None, Body()] = None,
 ) -> SnapshotResult:
     container = _get_container(request)
-    _require_ankiconnect_mode(container, "导出 Anki 全量快照")
+    await _require_ankiconnect_mode(container, "导出 Anki 全量快照")
     custom_dir = body.export_dir.strip() if (body and body.export_dir) else None
     custom_decks = body.decks if (body and body.decks) else None
     try:

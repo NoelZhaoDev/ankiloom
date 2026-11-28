@@ -70,7 +70,13 @@ class AnkiConnectClient:
         return data["result"]
 
     async def version(self) -> int:
-        return int(await self.invoke("version"))
+        res = await self.invoke("version")
+        if isinstance(res, int):
+            return res
+        try:
+            return int(res)
+        except (TypeError, ValueError):
+            return self.config.api_version
 
     async def deck_names(self) -> list[str]:
         return list(await self.invoke("deckNames") or [])

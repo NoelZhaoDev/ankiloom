@@ -235,6 +235,8 @@ class ConfigManager:
                 "api_token_configured": current_config.auth.enabled,
                 "cookie_max_age_days": current_config.auth.cookie_max_age_days,
             }
+        if "anki" in data and isinstance(data["anki"], dict):
+            data["anki"]["delivery_mode_source"] = current_config.anki.delivery_mode_source
         data["config_path"] = str(self.write_path)
         return data
 
@@ -415,8 +417,7 @@ class ConfigManager:
                 if not isinstance(anki_doc, CommentedMap):
                     anki_doc = CommentedMap()
                     doc["anki"] = anki_doc
-                if "delivery_mode" in anki_in and anki_in["delivery_mode"]:
-                    anki_doc["delivery_mode"] = str(anki_in["delivery_mode"]).strip().lower()
+                # V1.6: delivery_mode is read-only in structured updates (edit YAML or env var instead)
                 if "apkg_history_limit" in anki_in and anki_in["apkg_history_limit"] is not None:
                     anki_doc["apkg_history_limit"] = int(anki_in["apkg_history_limit"])
                 mappings_in = anki_in.get("mappings")

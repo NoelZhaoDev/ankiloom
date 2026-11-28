@@ -1,6 +1,6 @@
 # AnkiLoom 配置文件模板（复制为 config.local.yaml 后按需修改）
 # 零配置约定：不创建 config.local.yaml 时，系统也自带完整默认值（AnkiLoom::EN / JA 与 AnkiLoom_Basic）
-version: "1.5"
+version: "1.6"
 
 storage:
   # 可选默认进料路径；网页端也支持直接选择 .xlsx/.csv 文件或纯文本批量粘贴
@@ -8,6 +8,7 @@ storage:
   intake_sheet_name: null                       # 为空时默认读取首个工作表
   snapshot_export_dir: "./data/snapshots"
   apkg_export_dir: "./data/exports"             # V1.5 APKG 导出历史留存目录（防移动端下载中断丢卡）
+  anki_schema_cache_dir: "./data/anki_schema"   # V1.6 Anki 真实模板 schema 自动缓存目录
   sqlite_state_db: "./data/workbench.db"
   sqlite_dict_cache_db: "./data/dict_cache.db"
   tts_cache_dir: "./data/tts_cache"
@@ -134,7 +135,7 @@ dictionaries:
 # 对接已有自定义 Anki 模板时，可运行 `uv run ankiloom inspect-anki --model "<模板名>"` 查看精确字段名，
 # 并建议将 auto_provision 设为 false、仅在 fields 中映射需由 AnkiLoom 接管的核心字段。
 anki:
-  delivery_mode: "ankiconnect"                  # ankiconnect（桌面直推）| apkg（云端/移动打包）| hybrid（双支持）
+  delivery_mode: "hybrid"                       # hybrid（智能自适应：在线直推、离线 APKG）| ankiconnect（桌面直推）| apkg（纯离线打包）
   apkg_history_limit: 20                        # 服务端保留最近 N 次 .apkg 导出批次供随时重新下载
   connect_url: "http://127.0.0.1:8765"
   api_version: 6

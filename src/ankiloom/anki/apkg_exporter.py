@@ -18,14 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from ankiloom.anki.mapper import AnkiFieldMapper
-from ankiloom.anki.provisioner import (
-    ANKILOOM_BASIC_CSS,
-    ANKILOOM_BASIC_FIELDS,
-    ANKILOOM_BASIC_MODEL,
-    ANKILOOM_BASIC_MODEL_ID,
-    ANKILOOM_BASIC_TEMPLATES,
+from ankiloom.anki.model_schema import (
+    ModelSchemaResolver,
+    ResolvedModelSchema,
+    _build_field_aware_fallback_templates,
+    load_exported_anki_schema,
+    stable_anki_id,
 )
-from ankiloom.config import AnkiMappingConfig, AppConfig
+from ankiloom.anki.provisioner import ANKILOOM_BASIC_MODEL_ID
+from ankiloom.config import AppConfig
 from ankiloom.db.workbench_repo import WorkbenchRepo
 from ankiloom.media.resolver import MediaNotFoundError, MediaResolver
 from ankiloom.models import (
@@ -40,18 +41,20 @@ from ankiloom.models import (
 logger = logging.getLogger(__name__)
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_SELECTED_ATTR_RE = re.compile(r"\bselected_fields\.([A-Za-z_][A-Za-z0-9_]*)\b")
 _BASE91_ALPHABET = (
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     "!#$%&()*+,-./:;<=>?@[]^_`{|}~"
 )
 
-
-def stable_anki_id(namespace: str) -> int:
-    """Derive a deterministic positive 53-bit integer ID from a stable namespace string."""
-    digest = hashlib.sha256(namespace.encode("utf-8")).digest()
-    raw = int.from_bytes(digest[:7], "big") & ((1 << 53) - 1)
-    return max(100000, raw)
+__all__ = [
+    "ApkgExporter",
+    "compute_field_checksum",
+    "deterministic_guid",
+    "load_exported_anki_schema",
+    "stable_anki_id",
+    "strip_html_for_sort_field",
+    "_build_field_aware_fallback_templates",
+]
 
 
 def deterministic_guid(seed: str) -> str:
@@ -77,223 +80,36 @@ def compute_field_checksum(sort_field_plain: str) -> int:
 
 
 @dataclass
-class _ResolvedModelSpec:
-    model_id: int
-    name: str
-    field_names: list[str]
-    templates: list[dict[str, str]]
-    css: str
-
-
-@dataclass
 class _PreparedApkgNote:
     proposal: CardProposal
     deck_name: str
     deck_id: int
-    model: _ResolvedModelSpec
+    model: ResolvedModelSchema
     guid: str
     ordered_values: list[str]
     tags: list[str]
 
 
-def load_exported_anki_schema(
-    schema_file: str | None, *, base_dir: Path | None = None
-) -> dict[str, Any] | None:
-    """Load an optional JSON schema exported via `ankiloom inspect-anki --model ... --export-schema`."""
-    raw = _read_optional_file(schema_file, base_dir=base_dir)
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        logger.warning("Failed to parse Anki schema file '%s': %s", schema_file, exc)
-        return None
-    return parsed if isinstance(parsed, dict) else None
+def _format_schema_source_note(schema: ResolvedModelSchema) -> str:
+    if schema.source == "anki_live":
+        suffix = "model_id 精确对齐" if schema.identity_exact else "实时模板"
+        return f"Anki 实时 `{schema.name}`（{suffix}）"
+    if schema.source == "schema_file":
+        suffix = "model_id 精确对齐" if schema.identity_exact else "schema 文件"
+        return f"schema 文件 `{schema.name}`（{suffix}）"
+    if schema.source == "anki_cache":
+        suffix = "model_id 精确对齐" if schema.identity_exact else "本地缓存"
+        return f"本地缓存 `{schema.name}`（{suffix}）"
+    if schema.source == "builtin":
+        return f"内置 `{schema.name}`"
+    if schema.source == "preview":
+        return f"自定义预览 `{schema.name}`（哈希 ID）"
+    return f"字段回退 `{schema.name}`（哈希 ID）"
 
 
-def _build_field_aware_fallback_templates(mapping: AnkiMappingConfig) -> list[dict[str, str]]:
-    """Generate clean Front/Back card templates referencing the custom mapping's actual field names.
-
-    Prevents custom note types (e.g. fields `lemma`, `sense`, `example`) from inheriting
-    AnkiLoom_Basic's hardcoded `{{Word}}` / `{{Meaning}}` placeholders when no preview/schema is set.
-    """
-    field_names = list(mapping.fields.keys())
-    if not field_names:
-        return list(ANKILOOM_BASIC_TEMPLATES)
-
-    def _find_field(attr: str) -> str | None:
-        for fname, tpl in mapping.fields.items():
-            if attr in _SELECTED_ATTR_RE.findall(tpl):
-                return fname
-        return None
-
-    hw_f = mapping.resolved_headword_field()
-    if hw_f not in mapping.fields:
-        hw_f = _find_field("headword") or field_names[0]
-    ipa_f = _find_field("ipa")
-    waud_f = _find_field("word_audio_uri")
-    pos_f = _find_field("pos")
-    def_f = _find_field("definition")
-    ex_f = _find_field("example_text")
-    extr_f = _find_field("example_translation")
-    eaud_f = _find_field("example_audio_uri")
-
-    used = {f for f in (hw_f, ipa_f, waud_f, pos_f, def_f, ex_f, extr_f, eaud_f) if f}
-    extra_back_fields = [
-        f
-        for f in field_names
-        if f not in used and "proposal.proposal_id" not in (mapping.fields.get(f) or "")
-    ]
-
-    front_parts = [f'<div class="al-word">{{{{{hw_f}}}}}</div>']
-    meta_parts: list[str] = []
-    if ipa_f and ipa_f != hw_f:
-        meta_parts.append(f"{{{{#{ipa_f}}}}}<span>{{{{{ipa_f}}}}}</span>{{{{/{ipa_f}}}}}")
-    if waud_f and waud_f not in {hw_f, ipa_f}:
-        meta_parts.append(f"{{{{#{waud_f}}}}}<span>{{{{{waud_f}}}}}</span>{{{{/{waud_f}}}}}")
-    if meta_parts:
-        front_parts.append(f'<div class="al-meta">{"".join(meta_parts)}</div>')
-
-    back_parts = ["{{FrontSide}}", '<hr class="al-divider" />']
-    if pos_f:
-        back_parts.append(f'{{{{#{pos_f}}}}}<div class="al-pos">{{{{{pos_f}}}}}</div>{{{{/{pos_f}}}}}')
-    if def_f:
-        back_parts.append(f'<div class="al-meaning">{{{{{def_f}}}}}</div>')
-    if ex_f:
-        sent_line = (
-            f'  <div class="al-sentence">{{{{{ex_f}}}}} {{{{{eaud_f}}}}}</div>'
-            if (eaud_f and eaud_f != ex_f)
-            else f'  <div class="al-sentence">{{{{{ex_f}}}}}</div>'
-        )
-        ex_block = [f"{{{{#{ex_f}}}}}", '<div class="al-sentence-box">', sent_line]
-        if extr_f and extr_f != ex_f:
-            ex_block.append(
-                f'  {{{{#{extr_f}}}}}<div class="al-trans">{{{{{extr_f}}}}}</div>{{{{/{extr_f}}}}}'
-            )
-        ex_block.extend(["</div>", f"{{{{/{ex_f}}}}}"])
-        back_parts.append("\n".join(ex_block))
-    for ef in extra_back_fields:
-        back_parts.append(f'{{{{#{ef}}}}}<div class="al-notes">{{{{{ef}}}}}</div>{{{{/{ef}}}}}')
-
-    return [
-        {
-            "Name": "Card 1",
-            "Front": "\n".join(front_parts),
-            "Back": "\n".join(back_parts),
-        }
-    ]
-
-
-def _resolve_model_spec(
-    mapping: AnkiMappingConfig, *, base_dir: Path | None = None
-) -> _ResolvedModelSpec:
-    note_type = (mapping.note_type or ANKILOOM_BASIC_MODEL).strip() or ANKILOOM_BASIC_MODEL
-
-    # Priority 1: Exported real Anki Note Type schema (preserves exact model_id, full fields, templates & CSS)
-    schema = load_exported_anki_schema(mapping.schema_file, base_dir=base_dir)
-    if schema is not None:
-        schema_fields = [str(f) for f in (schema.get("fields") or []) if str(f).strip()]
-        schema_name = str(schema.get("model_name") or schema.get("name") or note_type).strip() or note_type
-        raw_mid = schema.get("model_id")
-        try:
-            schema_mid = int(raw_mid) if raw_mid is not None else None
-        except (TypeError, ValueError):
-            schema_mid = None
-
-        schema_templates: list[dict[str, str]] = []
-        raw_tmpls = schema.get("templates")
-        if isinstance(raw_tmpls, list):
-            for idx, item in enumerate(raw_tmpls):
-                if isinstance(item, dict):
-                    schema_templates.append(
-                        {
-                            "Name": str(item.get("Name") or item.get("name") or f"Card {idx + 1}"),
-                            "Front": str(item.get("Front") or item.get("qfmt") or ""),
-                            "Back": str(item.get("Back") or item.get("afmt") or ""),
-                        }
-                    )
-        elif isinstance(raw_tmpls, dict):
-            for t_name, item in raw_tmpls.items():
-                if isinstance(item, dict):
-                    schema_templates.append(
-                        {
-                            "Name": str(t_name),
-                            "Front": str(item.get("Front") or item.get("qfmt") or ""),
-                            "Back": str(item.get("Back") or item.get("afmt") or ""),
-                        }
-                    )
-
-        field_names = schema_fields or list(mapping.fields.keys()) or list(ANKILOOM_BASIC_FIELDS)
-        model_id = schema_mid or stable_anki_id(f"ankiloom:model:{schema_name}:{','.join(field_names)}")
-        templates = schema_templates or _build_field_aware_fallback_templates(mapping)
-        css = str(schema.get("css") if schema.get("css") is not None else ANKILOOM_BASIC_CSS)
-        return _ResolvedModelSpec(
-            model_id=model_id,
-            name=schema_name,
-            field_names=field_names,
-            templates=templates,
-            css=css,
-        )
-
-    # Priority 2: Built-in AnkiLoom_Basic uses its fixed 11-field contract & model_id
-    if note_type == ANKILOOM_BASIC_MODEL:
-        field_names = list(ANKILOOM_BASIC_FIELDS)
-        for extra_k in mapping.fields:
-            if extra_k not in field_names:
-                field_names.append(extra_k)
-        model_id = (
-            ANKILOOM_BASIC_MODEL_ID
-            if field_names == ANKILOOM_BASIC_FIELDS
-            else stable_anki_id(f"ankiloom:model:{note_type}:{','.join(field_names)}")
-        )
-        default_templates = list(ANKILOOM_BASIC_TEMPLATES)
-    else:
-        field_names = list(mapping.fields.keys()) or list(ANKILOOM_BASIC_FIELDS)
-        model_id = stable_anki_id(f"ankiloom:model:{note_type}:{','.join(field_names)}")
-        default_templates = _build_field_aware_fallback_templates(mapping)
-
-    front = default_templates[0]["Front"]
-    back = default_templates[0]["Back"]
-    card_name = default_templates[0]["Name"]
-    css = ANKILOOM_BASIC_CSS
-
-    if mapping.preview is not None:
-        preview = mapping.preview
-        if preview.card_name:
-            card_name = preview.card_name
-        cfg_front = preview.front or _read_optional_file(preview.front_file, base_dir=base_dir)
-        cfg_back = preview.back or _read_optional_file(preview.back_file, base_dir=base_dir)
-        cfg_css = preview.css or _read_optional_file(preview.css_file, base_dir=base_dir)
-        if cfg_front is not None:
-            front = cfg_front
-        if cfg_back is not None:
-            back = cfg_back
-        if cfg_css is not None:
-            css = cfg_css
-
-    return _ResolvedModelSpec(
-        model_id=model_id,
-        name=note_type,
-        field_names=field_names,
-        templates=[{"Name": card_name, "Front": front, "Back": back}],
-        css=css,
-    )
-
-
-def _read_optional_file(raw_path: str | None, *, base_dir: Path | None) -> str | None:
-    if not raw_path or not raw_path.strip():
-        return None
-    candidate = Path(raw_path.strip()).expanduser()
-    paths = [candidate]
-    if not candidate.is_absolute() and base_dir is not None:
-        paths.insert(0, base_dir / candidate)
-    for path in paths:
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
-    return None
-
-
-def _build_model_json_entry(spec: _ResolvedModelSpec, *, now_sec: int, default_deck_id: int) -> dict[str, Any]:
+def _build_model_json_entry(
+    spec: ResolvedModelSchema, *, now_sec: int, default_deck_id: int
+) -> dict[str, Any]:
     fields_meta = [
         {
             "name": fname,
@@ -581,12 +397,19 @@ class ApkgExporter:
         *,
         mapper: AnkiFieldMapper | None = None,
         config_base_dir: Path | None = None,
+        schema_resolver: ModelSchemaResolver | None = None,
     ) -> None:
         self.config = config
         self.repo = repo
         self.media_resolver = media_resolver
         self.mapper = mapper or AnkiFieldMapper()
         self.config_base_dir = config_base_dir
+        self.schema_resolver = schema_resolver or ModelSchemaResolver(
+            config,
+            client=None,
+            delivery=None,
+            base_dir=config_base_dir,
+        )
 
     async def export_approved(self) -> ApkgExportSummary:
         approved = await self.repo.list_proposals(statuses=[ProposalStatus.APPROVED])
@@ -606,6 +429,8 @@ class ApkgExporter:
         prepared_notes: list[_PreparedApkgNote] = []
         media_blobs: dict[str, bytes] = {}
         decks_seen: list[str] = []
+        model_memo: dict[tuple[str, str], ResolvedModelSchema] = {}
+        used_schemas: list[ResolvedModelSchema] = []
 
         for proposal in exportable:
             mapping = self.config.anki.mapping_for_lang(proposal.lang)
@@ -613,7 +438,12 @@ class ApkgExporter:
             rendered = self.mapper.render_fields(
                 proposal, mapping, media_filename_map=media_filename_map
             )
-            model_spec = _resolve_model_spec(mapping, base_dir=self.config_base_dir)
+            memo_key = (proposal.lang.strip().lower() or "en", mapping.note_type or "")
+            model_spec = model_memo.get(memo_key)
+            if model_spec is None:
+                model_spec = await self.schema_resolver.resolve(mapping, purpose="export")
+                model_memo[memo_key] = model_spec
+                used_schemas.append(model_spec)
             ordered_values = [rendered.get(fname, "") for fname in model_spec.field_names]
 
             deck_name = mapping.deck.strip() or f"AnkiLoom::{proposal.lang.upper()}"
@@ -680,6 +510,9 @@ class ApkgExporter:
                 logger.warning("Failed to remove pruned APKG %s: %s", old_batch.file_path, exc)
 
         msg = f"已打包 {saved_batch.card_count} 张卡片（含 {saved_batch.media_count} 个音频）为 {filename}"
+        if used_schemas:
+            unique_notes = list(dict.fromkeys(_format_schema_source_note(s) for s in used_schemas))
+            msg += f"；模板：{' / '.join(unique_notes)}"
         if skipped_reloom > 0:
             msg += f"；已跳过 {skipped_reloom} 张旧卡返工条目"
 

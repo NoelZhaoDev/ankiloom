@@ -24,8 +24,8 @@ services:
     environment:
       ANKILOOM_HOST: "0.0.0.0"
       ANKILOOM_PORT: "8766"
-      # 输出模式：ankiconnect（桌面直推）| apkg（云端/移动打包）| hybrid（双支持）
-      ANKILOOM_DELIVERY_MODE: "${ANKILOOM_DELIVERY_MODE:-ankiconnect}"
+      # 可选覆盖输出模式：留空则以 config.local.yaml（默认 hybrid）为准；设为 ankiconnect / apkg / hybrid 可强制锁定
+      ANKILOOM_DELIVERY_MODE: "${ANKILOOM_DELIVERY_MODE:-}"
       # 桌面 Docker 访问宿主机 AnkiConnect（Linux 依赖下方 extra_hosts）
       ANKILOOM_ANKI_CONNECT_URL: "${ANKILOOM_ANKI_CONNECT_URL:-http://host.docker.internal:8765}"
       # 可选云端安全门禁口令（留空关闭门禁，设值则自动保护 /api/* 与 Web 界面）

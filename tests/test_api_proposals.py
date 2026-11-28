@@ -287,6 +287,7 @@ async def test_api_intake_offline_anki_requires_explicit_confirmation(
     tmp_path: Path, synthetic_xlsx_file: Path
 ) -> None:
     from ankiloom.anki.client import AnkiConnectClient
+    from ankiloom.config import AnkiConfig
 
     cfg = AppConfig(
         storage=StorageConfig(
@@ -294,7 +295,8 @@ async def test_api_intake_offline_anki_requires_explicit_confirmation(
             sqlite_dict_cache_db=str(tmp_path / "cache_offline.db"),
             tts_cache_dir=str(tmp_path / "tts"),
             local_media_dir=str(tmp_path / "media"),
-        )
+        ),
+        anki=AnkiConfig(delivery_mode="ankiconnect"),
     )
 
     def offline_anki(_req: httpx.Request) -> httpx.Response:

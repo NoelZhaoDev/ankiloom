@@ -805,6 +805,7 @@ def inspect_anki(
 ) -> None:
     """Read-only inspection of local Anki decks, note types, and field names via AnkiConnect."""
     from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
+    from ankiloom.anki.model_schema import _atomic_write_json, fetch_live_model_schema
     from ankiloom.config import load_config
 
     if export_schema is not None and not model:
@@ -827,45 +828,38 @@ def inspect_anki(
         if model:
             if model not in models:
                 raise KeyError(f"Note Type '{model}' not found in Anki (available: {models})")
-            fields = await client.model_field_names(model)
-            templates = await client.model_templates(model)
-            out["selected_model"] = {
-                "name": model,
-                "fields": fields,
-                "default_dedup_field": fields[0] if fields else None,
-                "card_templates": list(templates.keys()),
-            }
             if export_schema is not None:
-                model_ids = await client.model_names_and_ids()
-                css = await client.model_styling(model)
-                out["exported_schema"] = {
-                    "model_name": model,
-                    "model_id": model_ids.get(model),
+                exported = await fetch_live_model_schema(client, model, timeout=cfg.anki.timeout_sec)
+                if exported is None:
+                    raise KeyError(f"Unable to fetch schema for Note Type '{model}'")
+                fields = list(exported.get("fields") or [])
+                card_templates = [str(t.get("Name") or "") for t in (exported.get("templates") or [])]
+                out["selected_model"] = {
+                    "name": model,
                     "fields": fields,
-                    "templates": [
-                        {
-                            "Name": t_name,
-                            "Front": t_obj.get("Front") or t_obj.get("qfmt") or "",
-                            "Back": t_obj.get("Back") or t_obj.get("afmt") or "",
-                        }
-                        for t_name, t_obj in templates.items()
-                    ],
-                    "css": css,
+                    "default_dedup_field": fields[0] if fields else None,
+                    "card_templates": card_templates,
+                }
+                out["exported_schema"] = exported
+            else:
+                fields = await client.model_field_names(model)
+                templates = await client.model_templates(model)
+                out["selected_model"] = {
+                    "name": model,
+                    "fields": fields,
+                    "default_dedup_field": fields[0] if fields else None,
+                    "card_templates": list(templates.keys()),
                 }
         return out
 
     try:
         data = asyncio.run(_fetch())
-    except (AnkiOfflineError, AnkiRpcError, KeyError) as exc:
+    except (AnkiOfflineError, AnkiRpcError, KeyError, TimeoutError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
     if export_schema is not None and "exported_schema" in data:
-        export_schema.parent.mkdir(parents=True, exist_ok=True)
-        export_schema.write_text(
-            json.dumps(data["exported_schema"], ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _atomic_write_json(export_schema, data["exported_schema"])
         data["exported_schema_path"] = str(export_schema)
 
     if json_output:

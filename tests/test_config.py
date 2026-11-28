@@ -106,8 +106,9 @@ llm:
 def test_repo_config_template_loads_cleanly() -> None:
     template_path = Path(__file__).resolve().parents[1] / "config.template.yaml"
     cfg = load_config(template_path)
-    assert cfg.version == "1.5"
-    assert cfg.anki.delivery_mode == "ankiconnect"
+    assert cfg.version == "1.6"
+    assert cfg.anki.delivery_mode == "hybrid"
+    assert cfg.anki.delivery_mode_source == "yaml"
     assert "en" in cfg.dictionaries
     assert "ja" in cfg.dictionaries
     assert cfg.anki.mappings["en"].deck == "AnkiLoom::EN"

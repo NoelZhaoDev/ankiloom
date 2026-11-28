@@ -29,6 +29,7 @@ AnkiDedupChecker = Callable[[str, list[str]], Awaitable[set[str]]]
 AnkiCountChecker = Callable[[str, list[str]], Awaitable[dict[str, int]]]
 DedupModeResolver = Callable[[str], str]
 DeliveryModeResolver = Callable[[], str]
+EffectiveChannelResolver = Callable[[], Awaitable[str]]
 
 
 def _clean_cell(val: Any) -> str:
@@ -167,6 +168,7 @@ class IntakeService:
         anki_count_checker: AnkiCountChecker | None = None,
         dedup_mode_resolver: DedupModeResolver | None = None,
         delivery_mode_resolver: DeliveryModeResolver | None = None,
+        effective_channel_resolver: EffectiveChannelResolver | None = None,
     ) -> None:
         self.repo = repo
         self.default_lang = default_lang.strip().lower() or "en"
@@ -174,6 +176,7 @@ class IntakeService:
         self.anki_count_checker = anki_count_checker
         self.dedup_mode_resolver = dedup_mode_resolver
         self.delivery_mode_resolver = delivery_mode_resolver
+        self.effective_channel_resolver = effective_channel_resolver
 
     async def import_file(
         self,
@@ -262,6 +265,7 @@ class IntakeService:
         known_by_lang: dict[str, set[str]] = {}
         anki_counts_by_lang: dict[str, dict[str, int]] = {}
         used_offline_fallback = False
+        used_hybrid_offline_local = False
         warn_offline = False
 
         delivery_mode = (
@@ -269,7 +273,14 @@ class IntakeService:
             if self.delivery_mode_resolver is not None
             else "ankiconnect"
         )
-        is_apkg_only = delivery_mode == "apkg"
+        if self.effective_channel_resolver is not None:
+            effective_channel = (await self.effective_channel_resolver()).strip().lower()
+        else:
+            effective_channel = "apkg" if delivery_mode == "apkg" else "ankiconnect"
+
+        use_local_channel = effective_channel == "apkg"
+        if use_local_channel and delivery_mode == "hybrid":
+            used_hybrid_offline_local = True
 
         for lang, hw_list in by_lang_headwords.items():
             mode = (
@@ -288,7 +299,7 @@ class IntakeService:
 
             if mode == "warn":
                 known_by_lang[lang] = set()
-                if is_apkg_only:
+                if use_local_channel:
                     local_known = await self.repo.get_known_headwords(lang)
                     anki_counts_by_lang[lang] = {
                         hw_norm: 1 for hw_norm in local_known
@@ -303,8 +314,13 @@ class IntakeService:
                             if int(v) > 0
                         }
                     except AnkiOfflineError:
-                        warn_offline = True
-                        anki_counts_by_lang[lang] = {}
+                        if delivery_mode == "hybrid":
+                            used_hybrid_offline_local = True
+                            local_known = await self.repo.get_known_headwords(lang)
+                            anki_counts_by_lang[lang] = {hw_norm: 1 for hw_norm in local_known}
+                        else:
+                            warn_offline = True
+                            anki_counts_by_lang[lang] = {}
                 elif self.anki_dedup_checker is not None:
                     try:
                         remote_known = await self.anki_dedup_checker(lang, hw_list)
@@ -312,26 +328,36 @@ class IntakeService:
                             normalize_headword(w): 1 for w in remote_known
                         }
                     except AnkiOfflineError:
-                        warn_offline = True
-                        anki_counts_by_lang[lang] = {}
+                        if delivery_mode == "hybrid":
+                            used_hybrid_offline_local = True
+                            local_known = await self.repo.get_known_headwords(lang)
+                            anki_counts_by_lang[lang] = {hw_norm: 1 for hw_norm in local_known}
+                        else:
+                            warn_offline = True
+                            anki_counts_by_lang[lang] = {}
                 else:
                     anki_counts_by_lang[lang] = {}
                 continue
 
-            # mode == "strict" (default V1.2 SSOT contract; APKG mode uses local history directly)
+            # mode == "strict" (APKG & hybrid-offline channel use local history without 503;
+            # ankiconnect mode enforces live SSOT and raises AnkiOfflineError unless allowed)
             anki_counts_by_lang[lang] = {}
-            if is_apkg_only or self.anki_dedup_checker is None:
+            if use_local_channel or self.anki_dedup_checker is None:
                 known_by_lang[lang] = await self.repo.get_known_headwords(lang)
                 continue
 
             try:
                 remote_known = await self.anki_dedup_checker(lang, hw_list)
             except AnkiOfflineError:
-                if not allow_offline_fallback:
+                if delivery_mode == "hybrid":
+                    used_hybrid_offline_local = True
+                    known_by_lang[lang] = await self.repo.get_known_headwords(lang)
+                elif not allow_offline_fallback:
                     raise
-                used_offline_fallback = True
-                # Offline fallback: preserve and enforce full local history (active + synced)
-                known_by_lang[lang] = await self.repo.get_known_headwords(lang)
+                else:
+                    used_offline_fallback = True
+                    # Offline fallback: preserve and enforce full local history (active + synced)
+                    known_by_lang[lang] = await self.repo.get_known_headwords(lang)
             else:
                 # Online SSOT: active local queue + live Anki deck state (allows re-importing deleted cards)
                 active_known = await self.repo.get_active_headwords(lang)
@@ -385,7 +411,9 @@ class IntakeService:
         else:
             summary.message = f"成功导入 {summary.imported_count} 词"
 
-        if used_offline_fallback:
+        if used_hybrid_offline_local:
+            summary.message += "（Anki 不可达，已按本地历史去重）"
+        elif used_offline_fallback:
             summary.message += "（Anki 离线，已按本地历史记录去重）"
         elif warn_offline:
             summary.message += "（Anki 离线，暂未统计已有同词头卡片数）"

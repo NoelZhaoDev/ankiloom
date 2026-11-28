@@ -165,7 +165,7 @@ def test_optional_auth_gate_disabled_vs_enabled_bearer_cookie_and_logout(tmp_pat
         assert client.get("/api/proposals").status_code == 401
 
 
-def test_structured_config_updates_delivery_mode_preserving_comments_and_token(
+def test_structured_config_ignores_readonly_delivery_mode_preserving_comments_and_token(
     tmp_path: Path,
 ) -> None:
     secret = "keep-this-token"
@@ -173,20 +173,25 @@ def test_structured_config_updates_delivery_mode_preserving_comments_and_token(
     with TestClient(app) as client:
         upd = client.put(
             "/api/config",
-            json={"anki": {"delivery_mode": "apkg"}},
+            json={"anki": {"delivery_mode": "apkg", "apkg_history_limit": 12}},
             headers={"Authorization": f"Bearer {secret}"},
         )
         assert upd.status_code == 200
-        assert upd.json()["anki"]["delivery_mode"] == "apkg"
-        assert upd.json()["auth"]["enabled"] is True
+        body = upd.json()
+        # V1.6: delivery_mode is read-only via PUT /api/config and emits a warning
+        assert body["anki"]["delivery_mode"] == "ankiconnect"
+        assert body["anki"]["apkg_history_limit"] == 12
+        assert body["auth"]["enabled"] is True
+        assert body.get("warnings") and any("delivery_mode" in w for w in body["warnings"])
 
-        # Verify comments and api_token were preserved in YAML on disk
+        # Verify comments, original delivery_mode, and api_token were preserved in YAML on disk
         raw_disk = cfg_path.read_text(encoding="utf-8")
         assert "# User comments must survive structured updates" in raw_disk
-        assert "delivery_mode: apkg" in raw_disk or "delivery_mode: 'apkg'" in raw_disk
+        assert "delivery_mode: 'ankiconnect'" in raw_disk or "delivery_mode: ankiconnect" in raw_disk
+        assert "apkg_history_limit: 12" in raw_disk
         assert secret in raw_disk
 
-        # Live runtime hot-reloaded to apkg mode
+        # Live runtime remains ankiconnect
         st = client.get("/api/anki/status", headers={"Authorization": f"Bearer {secret}"}).json()
-        assert st["delivery_mode"] == "apkg"
-        assert st["apkg_ready"] is True
+        assert st["delivery_mode"] == "ankiconnect"
+        assert st["apkg_ready"] is False

@@ -384,3 +384,117 @@ def test_hybrid_mode_apkg_skips_reloom_and_prunes_old_batches(tmp_path: Path) ->
         assert [h["batch_id"] for h in hist] == [created_batches[2], created_batches[1]]
         # Oldest batch file pruned from disk
         assert client.get(f"/api/anki/exports/{created_batches[0]}/download").status_code == 404
+
+
+def test_hybrid_online_apkg_export_aligns_live_eng_model_id_and_fields(tmp_path: Path) -> None:
+    """V1.6 M1: Hybrid online APKG export fetches live `eng` schema so model_id & field order match Anki."""
+    from ankiloom.config import AnkiMappingConfig
+
+    live_fields = ["id", "lemma", "ipa", "pos", "sense", "example", "extra_unmapped"]
+    live_model_id = 1712345678901
+
+    class _LiveEngAnkiClient(AnkiConnectClient):
+        async def version(self) -> int:
+            return 6
+
+        async def find_notes(self, query: str) -> list[int]:
+            return []
+
+        async def model_names_and_ids(self) -> dict[str, int]:
+            return {"eng": live_model_id}
+
+        async def model_field_names(self, model_name: str) -> list[str]:
+            assert model_name == "eng"
+            return list(live_fields)
+
+        async def model_templates(self, model_name: str) -> dict[str, dict[str, str]]:
+            assert model_name == "eng"
+            return {
+                "EngCard": {
+                    "Front": "<div class='live-eng'>{{lemma}}</div>",
+                    "Back": "{{FrontSide}}<hr><div class='live-sense'>{{sense}}</div>",
+                }
+            }
+
+        async def model_styling(self, model_name: str) -> str:
+            assert model_name == "eng"
+            return ".live-eng { font-size: 32px; }"
+
+    schema_cache_dir = tmp_path / "anki_schema"
+    cfg = AppConfig(
+        storage=StorageConfig(
+            sqlite_state_db=str(tmp_path / "wb_live.db"),
+            sqlite_dict_cache_db=str(tmp_path / "cache_live.db"),
+            tts_cache_dir=str(tmp_path / "tts_live"),
+            apkg_export_dir=str(tmp_path / "exports_live"),
+            anki_schema_cache_dir=str(schema_cache_dir),
+        ),
+        tts=TTSConfig(enabled=False),
+        anki=AnkiConfig(
+            delivery_mode="hybrid",
+            mappings={
+                "en": AnkiMappingConfig(
+                    deck="英语",
+                    note_type="eng",
+                    dedup_field="id",
+                    headword_field="lemma",
+                    fields={
+                        "id": "{{ proposal.proposal_id }}",
+                        "lemma": "{{ selected_fields.headword }}",
+                        "ipa": "{{ selected_fields.ipa }}",
+                        "pos": "{{ selected_fields.pos }}",
+                        "sense": "{{ selected_fields.definition }}",
+                        "example": "{{ selected_fields.example_text }}",
+                    },
+                )
+            },
+        ),
+    )
+    app = create_app(cfg, anki_client=_LiveEngAnkiClient(cfg.anki))
+
+    with TestClient(app) as client:
+        r = client.post("/api/intake/paste", json={"text": "ephemeral", "lang": "en"})
+        assert r.status_code == 200
+        pid = r.json()["proposal_ids"][0]
+        client.get(f"/api/proposals/{pid}")
+        client.patch(f"/api/proposals/{pid}", json={"pos": "adj.", "definition": "短暂的"})
+        assert client.post(f"/api/proposals/{pid}/approve").status_code == 200
+
+        exp = client.post("/api/anki/export-apkg").json()
+        assert exp["card_count"] == 1
+        assert "Anki 实时 `eng`（model_id 精确对齐）" in exp["message"]
+
+        # Cache file data/anki_schema/eng.json was written atomically
+        cached_file = schema_cache_dir / "eng.json"
+        assert cached_file.is_file()
+        cached_json = json.loads(cached_file.read_text(encoding="utf-8"))
+        assert cached_json["model_id"] == live_model_id
+        assert cached_json["fields"] == live_fields
+
+        dl = client.get(exp["download_url"])
+        apkg_file = tmp_path / "live_eng.apkg"
+        apkg_file.write_bytes(dl.content)
+
+    with zipfile.ZipFile(apkg_file, "r") as zf:
+        db_path = tmp_path / "live_eng.anki2"
+        db_path.write_bytes(zf.read("collection.anki2"))
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        models = json.loads(conn.execute("SELECT models FROM col WHERE id = 1").fetchone()[0])
+        assert str(live_model_id) in models
+        eng_model = models[str(live_model_id)]
+        assert eng_model["name"] == "eng"
+        assert [f["name"] for f in eng_model["flds"]] == live_fields
+        assert eng_model["tmpls"][0]["qfmt"] == "<div class='live-eng'>{{lemma}}</div>"
+        assert eng_model["css"] == ".live-eng { font-size: 32px; }"
+
+        note_row = conn.execute("SELECT mid, flds FROM notes").fetchone()
+        assert note_row[0] == live_model_id
+        flds = note_row[1].split("\x1f")
+        assert len(flds) == len(live_fields)
+        assert flds[1] == "ephemeral"
+        assert flds[4] == "短暂的"
+        assert flds[6] == ""
+    finally:
+        conn.close()

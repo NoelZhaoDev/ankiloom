@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, RootModel, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, RootModel, model_validator
 from pydantic_core import PydanticUndefined
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -21,6 +21,7 @@ ModuleKey = Literal["ipa", "word_audio", "definition", "examples"]
 MODULE_KEYS: tuple[ModuleKey, ...] = ("ipa", "word_audio", "definition", "examples")
 DedupMode = Literal["strict", "warn", "off"]
 DeliveryMode = Literal["ankiconnect", "apkg", "hybrid"]
+ModeSource = Literal["env", "yaml", "default"]
 FallbackCondition = Literal[
     "ipa_empty",
     "word_audio_empty",
@@ -129,6 +130,7 @@ class StorageConfig(BaseModel):
     intake_sheet_name: str | None = None
     snapshot_export_dir: str = "./data/snapshots"
     apkg_export_dir: str = "./data/exports"
+    anki_schema_cache_dir: str = "./data/anki_schema"
     sqlite_state_db: str = "./data/workbench.db"
     sqlite_dict_cache_db: str = "./data/dict_cache.db"
     tts_cache_dir: str = "./data/tts_cache"
@@ -555,7 +557,7 @@ class AuthConfig(BaseModel):
 
 
 class AnkiConfig(BaseModel):
-    delivery_mode: DeliveryMode = "ankiconnect"
+    delivery_mode: DeliveryMode = "hybrid"
     apkg_history_limit: int = Field(default=20, ge=1, le=200)
     connect_url: str = "http://127.0.0.1:8765"
     api_version: int = 6
@@ -563,6 +565,11 @@ class AnkiConfig(BaseModel):
     reloom_flag: int = 2
     auto_provision: bool = True
     mappings: dict[str, AnkiMappingConfig] = Field(default_factory=default_anki_mappings)
+    _delivery_mode_source: ModeSource = PrivateAttr(default="default")
+
+    @property
+    def delivery_mode_source(self) -> ModeSource:
+        return self._delivery_mode_source
 
     def mapping_for_lang(self, lang: str) -> AnkiMappingConfig:
         norm = lang.strip().lower() or "en"
@@ -577,7 +584,7 @@ class AnkiConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    version: str = "1.5"
+    version: str = "1.6"
     storage: StorageConfig = Field(default_factory=StorageConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
@@ -587,9 +594,12 @@ class AppConfig(BaseModel):
     anki: AnkiConfig = Field(default_factory=AnkiConfig)
 
 
-def _apply_env_overrides(data: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
-    """Apply container-friendly ANKILOOM_* env overrides (os.environ > .env > YAML)."""
+def _apply_env_overrides(
+    data: dict[str, Any], env: Mapping[str, str]
+) -> tuple[dict[str, Any], set[str]]:
+    """Apply container-friendly ANKILOOM_* env overrides (os.environ > YAML > default)."""
     merged = dict(data)
+    overridden_keys: set[str] = set()
 
     def _ensure_section(name: str) -> dict[str, Any]:
         sec = merged.get(name)
@@ -599,15 +609,20 @@ def _apply_env_overrides(data: dict[str, Any], env: Mapping[str, str]) -> dict[s
 
     if env.get("ANKILOOM_HOST", "").strip():
         _ensure_section("runtime")["host"] = env["ANKILOOM_HOST"].strip()
+        overridden_keys.add("runtime.host")
     if env.get("ANKILOOM_PORT", "").strip():
         _ensure_section("runtime")["port"] = int(env["ANKILOOM_PORT"].strip())
+        overridden_keys.add("runtime.port")
     if env.get("ANKILOOM_DELIVERY_MODE", "").strip():
         _ensure_section("anki")["delivery_mode"] = env["ANKILOOM_DELIVERY_MODE"].strip().lower()
+        overridden_keys.add("anki.delivery_mode")
     if env.get("ANKILOOM_ANKI_CONNECT_URL", "").strip():
         _ensure_section("anki")["connect_url"] = env["ANKILOOM_ANKI_CONNECT_URL"].strip()
+        overridden_keys.add("anki.connect_url")
     if env.get("ANKILOOM_API_TOKEN", "").strip():
         _ensure_section("auth")["api_token"] = env["ANKILOOM_API_TOKEN"].strip()
-    return merged
+        overridden_keys.add("auth.api_token")
+    return merged, overridden_keys
 
 
 def resolve_config_paths(config_path: str | Path | None = None) -> tuple[Path | None, Path]:
@@ -642,12 +657,30 @@ def validate_config_mapping(
         parsed = {}
     if not isinstance(parsed, Mapping):
         raise ValueError("Invalid YAML root object: expected a mapping")
+
+    raw_anki = parsed.get("anki")
+    has_yaml_delivery_mode = (
+        isinstance(raw_anki, Mapping)
+        and raw_anki.get("delivery_mode") is not None
+        and bool(str(raw_anki.get("delivery_mode")).strip())
+    )
+
     env_lookup = _build_env_lookup(config_file)
     interpolated = _interpolate_env(dict(parsed), env=env_lookup)
     # Direct ANKILOOM_* overrides only read real os.environ (e.g. Docker container env),
     # so workspace .env never silently overrides explicit YAML edits or pollutes tests.
-    overridden = _apply_env_overrides(interpolated, env=os.environ)
-    return AppConfig.model_validate(overridden)
+    overridden, overridden_keys = _apply_env_overrides(interpolated, env=os.environ)
+
+    if "anki.delivery_mode" in overridden_keys:
+        mode_source: ModeSource = "env"
+    elif has_yaml_delivery_mode:
+        mode_source = "yaml"
+    else:
+        mode_source = "default"
+
+    cfg = AppConfig.model_validate(overridden)
+    cfg.anki._delivery_mode_source = mode_source
+    return cfg
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
