@@ -16,12 +16,18 @@ ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 
 TriggerMode = Literal["always", "fallback", "on_demand"]
+ModuleMode = Literal["always", "fallback", "on_demand", "off"]
+ModuleKey = Literal["ipa", "word_audio", "definition", "examples"]
+MODULE_KEYS: tuple[ModuleKey, ...] = ("ipa", "word_audio", "definition", "examples")
+DedupMode = Literal["strict", "warn", "off"]
 FallbackCondition = Literal[
     "ipa_empty",
     "word_audio_empty",
     "definition_empty",
     "examples_empty",
 ]
+
+_SELECTED_HEADWORD_REF_RE = re.compile(r"\bselected_fields\.headword\b")
 
 DEFAULT_ANKI_FIELDS: dict[str, str] = {
     "Word": "{{ selected_fields.headword }}",
@@ -194,6 +200,7 @@ class FieldTransformConfig(BaseModel):
     multi_match: Literal["split", "join"] = "split"
     join_with: str = " "
     inherit_previous: bool = False
+    exclude_selectors: list[str] = Field(default_factory=list)
     regex_rules: list[RegexReplaceRule] = Field(default_factory=list)
 
 
@@ -203,6 +210,7 @@ class DictionarySourceConfig(BaseModel):
     enabled: bool = True
     tier: Literal["L1_JSON", "L2_CSS", "L3_LLM"]
     trigger_mode: TriggerMode = "always"
+    module_modes: dict[ModuleKey, ModuleMode] = Field(default_factory=dict)
     fallback_when: list[FallbackCondition] = Field(default_factory=list)
     raw_sqlite_path: str = Field(min_length=1)
     parser_version: str = "1.0.0"
@@ -213,6 +221,31 @@ class DictionarySourceConfig(BaseModel):
     css_files: list[str] = Field(default_factory=list)
     js_files: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_module_modes(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        raw_modes = data.get("module_modes")
+        if not isinstance(raw_modes, Mapping):
+            return data
+        normalized: dict[str, Any] = {}
+        # Expand optional shorthand aliases while letting explicit ipa/word_audio win
+        pron_shorthand = raw_modes.get("pronunciations")
+        if pron_shorthand is not None:
+            normalized["ipa"] = pron_shorthand
+            normalized["word_audio"] = pron_shorthand
+        for raw_k, raw_v in raw_modes.items():
+            key = str(raw_k).strip().lower()
+            if key == "pronunciations":
+                continue
+            if key == "definitions":
+                key = "definition"
+            normalized[key] = raw_v
+        copied = dict(data)
+        copied["module_modes"] = normalized
+        return copied
+
     @model_validator(mode="after")
     def _default_label(self) -> DictionarySourceConfig:
         self.id = self.id.strip()
@@ -221,6 +254,27 @@ class DictionarySourceConfig(BaseModel):
         else:
             self.label = self.label.strip()
         return self
+
+    def effective_module_mode(self, module: ModuleKey) -> ModuleMode:
+        """Return effective scheduling mode for a single module (defaults to trigger_mode)."""
+        return self.module_modes.get(module, self.trigger_mode)
+
+    def modules_with_mode(self, mode: ModuleMode) -> set[ModuleKey]:
+        return {m for m in MODULE_KEYS if self.effective_module_mode(m) == mode}
+
+    def on_demand_candidate_modules(self) -> list[str]:
+        """Map per-field on_demand modules to API/UI candidate buckets (pronunciations/definitions/examples)."""
+        out: list[str] = []
+        if (
+            self.effective_module_mode("ipa") == "on_demand"
+            or self.effective_module_mode("word_audio") == "on_demand"
+        ):
+            out.append("pronunciations")
+        if self.effective_module_mode("definition") == "on_demand":
+            out.append("definitions")
+        if self.effective_module_mode("examples") == "on_demand":
+            out.append("examples")
+        return out
 
     def effective_cache_version(self) -> str:
         """Derive cache key version from parser_version + parse-affecting config fields.
@@ -364,12 +418,44 @@ class AnkiMappingConfig(BaseModel):
     deck: str
     note_type: str = "AnkiLoom_Basic"
     dedup_field: str = "Word"
+    headword_field: str | None = None
+    dedup_mode: DedupMode = "strict"
+    allow_duplicate: bool | None = None
     tags: list[str] = Field(default_factory=lambda: ["ankiloom"])
     fields: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_ANKI_FIELDS))
     reloom_updatable_fields: list[str] = Field(
         default_factory=lambda: list(DEFAULT_RELOOM_UPDATABLE_FIELDS)
     )
     preview: AnkiPreviewConfig | None = None
+
+    def resolved_headword_field(self) -> str:
+        """Resolve the Anki field storing the headword (decoupled from UID first-field dedup_field)."""
+        if self.headword_field and self.headword_field.strip():
+            return self.headword_field.strip()
+        for field_name, template_str in self.fields.items():
+            if _SELECTED_HEADWORD_REF_RE.search(template_str):
+                return field_name
+        return self.dedup_field.strip() or "Word"
+
+    def resolved_dedup_query_field(self) -> str:
+        """Resolve the Anki field to query for existing headwords (handles UID first-field templates)."""
+        if self.headword_field and self.headword_field.strip():
+            return self.headword_field.strip()
+        dedup = self.dedup_field.strip()
+        if dedup and dedup in self.fields:
+            if _SELECTED_HEADWORD_REF_RE.search(self.fields[dedup]):
+                return dedup
+            # dedup_field is mapped to a non-headword template (e.g. UUID/proposal_id): query headword field
+            return self.resolved_headword_field()
+        if dedup and dedup != "Word":
+            return dedup
+        return self.resolved_headword_field()
+
+    def effective_allow_duplicate(self) -> bool:
+        """Return whether AnkiConnect addNote should pass allowDuplicate=True."""
+        if self.allow_duplicate is not None:
+            return self.allow_duplicate
+        return self.dedup_mode != "strict"
 
 
 def default_anki_mappings() -> dict[str, AnkiMappingConfig]:

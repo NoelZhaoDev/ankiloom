@@ -75,6 +75,11 @@ def _compute_l2_selector_hits(raw_html: str, selectors: dict[str, str]) -> dict[
         if sel:
             hits[key] = sum(len(scope.select(sel)) for scope in sense_scopes)
 
+    pos_sel = selectors.get("pos")
+    if pos_sel:
+        scoped_pos_hits = sum(len(scope.select(pos_sel)) for scope in sense_scopes)
+        hits["pos"] = scoped_pos_hits if scoped_pos_hits > 0 else len(soup.select(pos_sel))
+
     ex_block_sel = selectors.get("example_block")
     ex_scopes: list[Any] = []
     if ex_block_sel:
@@ -667,8 +672,26 @@ def test_parse(
             source.selectors.get("definition") or source.selectors.get("definition_translation")
         ):
             diagnostics.append("No definitions extracted despite configured definition selector")
+        long_pos = [
+            item.pos for item in parsed.definition_items if item.pos and len(item.pos) > 24
+        ]
+        if long_pos:
+            diagnostics.append(
+                f"POS label looks unusually long ({len(long_pos[0])} chars): "
+                f"'{long_pos[0][:30]}...' — consider narrowing selectors.pos"
+            )
         if not exs_out and source.selectors.get("example_block"):
             diagnostics.append("No examples extracted despite configured example_block selector")
+
+        def_items_out = [
+            {
+                "text": item.text,
+                "pos": item.pos,
+                "original_text": item.original_text,
+                "translation": item.translation,
+            }
+            for item in parsed.definition_items
+        ]
 
         results_out.append(
             {
@@ -680,6 +703,7 @@ def test_parse(
                 "selector_hits": selector_hits,
                 "pronunciations": prons_out,
                 "definitions": parsed.definitions,
+                "definition_items": def_items_out,
                 "examples": exs_out,
                 "warnings": parsed.warnings,
                 "diagnostics": diagnostics,
@@ -734,8 +758,14 @@ def test_parse(
                 variant_tag = f" [{p['variant']}]" if p["variant"] else ""
                 typer.echo(f"    - {p['value'] or '(audio only)'}{variant_tag}{audio_tag}")
             typer.echo(f"  definitions ({len(item['definitions'])}):")
-            for d in item["definitions"][:5]:
-                typer.echo(f"    - {d}")
+            def_items_cli = item.get("definition_items") or []
+            if def_items_cli:
+                for d_item in def_items_cli[:5]:
+                    pos_prefix = f"[{d_item['pos']}] " if d_item.get("pos") else ""
+                    typer.echo(f"    - {pos_prefix}{d_item['text']}")
+            else:
+                for d in item["definitions"][:5]:
+                    typer.echo(f"    - {d}")
             typer.echo(f"  examples ({len(item['examples'])}):")
             for ex in item["examples"][:5]:
                 trans = f" | trans={ex['translation']}" if ex["translation"] else ""

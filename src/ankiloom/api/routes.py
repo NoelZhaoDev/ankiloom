@@ -5,6 +5,7 @@ import json
 import mimetypes
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlencode
@@ -31,6 +32,7 @@ from ankiloom.models import (
     OnDemandEnrichResult,
     ProposalMode,
     ProposalStatus,
+    SelectedFields,
     utc_now_iso,
 )
 from ankiloom.scheduler.queue import PrefetchPriority
@@ -94,11 +96,17 @@ class ResolveConflictRequest(BaseModel):
     existing_note_id: int | None = None
 
 
+class CloneProposalRequest(BaseModel):
+    context_hint: str | None = None
+    reset_selection: bool = True
+
+
 class StructuredConfigUpdateRequest(BaseModel):
     dictionaries: dict[str, Any] | None = None
     llm: dict[str, Any] | None = None
     tts: dict[str, Any] | None = None
     runtime: dict[str, Any] | None = None
+    anki: dict[str, Any] | None = None
 
 
 def _get_container(request: Request):
@@ -531,6 +539,74 @@ async def reaggregate_proposal_fast(proposal_id: str, request: Request) -> CardP
     updated = await container.workbench_repo.update_proposal(proposal)
     container.event_bus.publish(updated)
     return updated
+
+
+@router.post("/proposals/{proposal_id}/clone", response_model=CardProposal)
+async def clone_proposal(
+    proposal_id: str,
+    request: Request,
+    body: Annotated[CloneProposalRequest | None, Body()] = None,
+) -> CardProposal:
+    """Clone an existing proposal for the same headword, reusing its cached candidate pool instantly."""
+    container = _get_container(request)
+    source = await container.workbench_repo.get_proposal(proposal_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    if source.status == ProposalStatus.PENDING:
+        source = await container.aggregator.enrich_proposal(source, allow_slow_l3=False)
+        source = await container.workbench_repo.update_proposal(source)
+
+    reset_selection = True if body is None else body.reset_selection
+    explicit_hint = body.context_hint if body is not None else None
+
+    if reset_selection:
+        cloned_selected = SelectedFields(
+            headword=source.selected_fields.headword,
+            ipa=source.selected_fields.ipa,
+            word_audio_uri=source.selected_fields.word_audio_uri,
+            definition="",
+            example_text="",
+            example_translation="",
+            example_audio_uri=None,
+            extra=dict(source.selected_fields.extra),
+        )
+        cloned_hint = explicit_hint if explicit_hint is not None else None
+    else:
+        cloned_selected = source.selected_fields.model_copy(deep=True)
+        cloned_hint = explicit_hint if explicit_hint is not None else source.context_hint
+
+    existing_cnt = source.existing_anki_count
+    if source.mode == ProposalMode.RELOOM or source.status == ProposalStatus.SYNCED:
+        existing_cnt = max(existing_cnt, 1)
+
+    now = utc_now_iso()
+    cloned = CardProposal(
+        proposal_id=str(uuid.uuid4()),
+        mode=ProposalMode.CREATE,
+        domain=source.domain,
+        lang=source.lang,
+        context_hint=cloned_hint,
+        status=ProposalStatus.ENRICHED,
+        anki_note_id=None,
+        anki_card_ids=[],
+        raw_row=dict(source.raw_row),
+        selected_fields=cloned_selected,
+        candidates=source.candidates.model_copy(deep=True),
+        raw_html_refs=[ref.model_copy(deep=True) for ref in source.raw_html_refs],
+        available_on_demand_dicts=[
+            opt.model_copy(deep=True) for opt in source.available_on_demand_dicts
+        ],
+        parser_trace=source.parser_trace.model_copy(deep=True),
+        existing_anki_count=existing_cnt,
+        allow_duplicate_push=True,
+        error_code=None,
+        error_message=None,
+        created_at=now,
+        updated_at=now,
+    )
+    container.aggregator.sync_on_demand_options(cloned)
+    return await container.workbench_repo.create_proposal(cloned)
 
 
 @router.post("/proposals/{proposal_id}/enrich", response_model=CardProposal)

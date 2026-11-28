@@ -62,7 +62,13 @@ dictionaries:
     #    label: "牛津高阶 9"
     #    enabled: true
     #    tier: "L2_CSS"                         # L1_JSON | L2_CSS | L3_LLM
-    #    trigger_mode: "always"                 # always | fallback | on_demand
+    #    trigger_mode: "always"                 # always | fallback | on_demand（各模块缺省继承此值）
+    #    # 可选：按模块独立覆盖触发模式（always | fallback | on_demand | off）
+    #    # module_modes:
+    #    #   ipa: "on_demand"
+    #    #   word_audio: "on_demand"
+    #    #   definition: "always"
+    #    #   examples: "always"
     #    raw_sqlite_path: "./data/dicts/oald9.sqlite"
     #    assets_dir: "./RealDict/OALD9"         # 可选：逃生舱加载同目录配套 .css / .js / 图片资源
     #    css_files: []                          # 留空时自动加载 assets_dir 下的全部 .css
@@ -73,8 +79,9 @@ dictionaries:
     #      ipa: ".PronCodes .PRON"
     #      word_audio: "a.speaker[href^='sound://']"
     #      sense_block: ".Sense"
+    #      pos: ".POS"                          # 可选：词性标签选择器（支持 sense_block 内或前置/祖先词性节点）
     #      definition: ".DEF"
-    #      definition_translation: ".DEFCN"     # 可选：双解词典中文释义（自动拼为「译文 — 原文」）
+    #      definition_translation: ".DEFCN"     # 可选：双解词典中文释义（前端支持双解/仅译文/仅原释切换）
     #      example_block: ".EXAMPLE"
     #      example_text: ".EX_EN"               # 可选：例句原文子节点（缺省取 example_block 去音频/译文后的文本）
     #      example_translation: ".EX_CN"        # 可选：例句译文子节点
@@ -131,8 +138,12 @@ anki:
       deck: "AnkiLoom::EN"
       note_type: "AnkiLoom_Basic"
       dedup_field: "Word"
+      # headword_field: "Word"                  # 可选：自定义模板首字段为 UID 时，显式指定词头字段（缺省自动从 fields 反推）
+      dedup_mode: "strict"                      # strict（严格去重）| warn（允许一词多卡并提示）| off（关闭去重）
+      # allow_duplicate: false                  # 可选：显式控制 addNote allowDuplicate（缺省 strict=false，warn/off=true）
       tags: ["ankiloom", "lang::en"]
       fields:
+        # id: "{{ proposal.proposal_id }}".     # 可选：
         Word: "{{ selected_fields.headword }}"
         IPA: "{{ selected_fields.ipa }}"
         WordAudio: "{{ selected_fields.word_audio_uri | to_anki_sound }}"

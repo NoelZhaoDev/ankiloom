@@ -63,6 +63,16 @@ def _stamp_source_metadata(
         )
         for p in entry.pronunciations
     ]
+    def_items = [
+        d.model_copy(
+            update={
+                "source": source.id,
+                "source_dict": source.id,
+                "source_label": source.label,
+            }
+        )
+        for d in entry.definition_items
+    ]
     exs = [
         ex.model_copy(
             update={
@@ -73,16 +83,90 @@ def _stamp_source_metadata(
         )
         for ex in entry.examples
     ]
-    return entry.model_copy(update={"pronunciations": prons, "examples": exs})
-
-
-def _compute_empty_conditions(parsed_by_id: dict[str, ParsedDictEntry]) -> set[str]:
-    has_ipa = any(p.value.strip() for e in parsed_by_id.values() for p in e.pronunciations)
-    has_word_audio = any(
-        bool(p.audio_uri) for e in parsed_by_id.values() for p in e.pronunciations
+    return entry.model_copy(
+        update={
+            "pronunciations": prons,
+            "definition_items": def_items,
+            "examples": exs,
+        }
     )
-    has_def = any(d.strip() for e in parsed_by_id.values() for d in e.definitions)
-    has_ex = any(ex.text.strip() for e in parsed_by_id.values() for ex in e.examples)
+
+
+def _extract_entry_definition_items(
+    entry: ParsedDictEntry, source_id: str, source_label: str
+) -> list[DefinitionCandidate]:
+    """Return structured DefinitionCandidates, falling back smoothly for legacy dict_cache entries."""
+    if entry.definition_items:
+        return [
+            item.model_copy(
+                update={
+                    "text": item.text.strip(),
+                    "source": source_id,
+                    "source_dict": source_id,
+                    "source_label": source_label,
+                }
+            )
+            for item in entry.definition_items
+            if item.text.strip()
+        ]
+
+    fallback_items: list[DefinitionCandidate] = []
+    for raw in entry.definitions:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        translation: str | None = None
+        original_text: str | None = None
+        if " — " in cleaned:
+            left, right = cleaned.split(" — ", 1)
+            translation = left.strip() or None
+            original_text = right.strip() or None
+        fallback_items.append(
+            DefinitionCandidate(
+                text=cleaned,
+                original_text=original_text,
+                translation=translation,
+                source=source_id,
+                source_dict=source_id,
+                source_label=source_label,
+            )
+        )
+    return fallback_items
+
+
+def _compute_empty_conditions(
+    parsed_by_id: dict[str, ParsedDictEntry],
+    active_modules_by_source: dict[str, set[str]] | None = None,
+) -> set[str]:
+    def _is_active(sid: str, mod: str) -> bool:
+        if active_modules_by_source is None:
+            return True
+        return mod in active_modules_by_source.get(sid, set())
+
+    has_ipa = any(
+        p.value.strip()
+        for sid, e in parsed_by_id.items()
+        if _is_active(sid, "ipa")
+        for p in e.pronunciations
+    )
+    has_word_audio = any(
+        bool(p.audio_uri)
+        for sid, e in parsed_by_id.items()
+        if _is_active(sid, "word_audio")
+        for p in e.pronunciations
+    )
+    has_def = any(
+        d.strip()
+        for sid, e in parsed_by_id.items()
+        if _is_active(sid, "definition")
+        for d in e.definitions
+    )
+    has_ex = any(
+        ex.text.strip()
+        for sid, e in parsed_by_id.items()
+        if _is_active(sid, "examples")
+        for ex in e.examples
+    )
 
     empty: set[str] = set()
     if not has_ipa:
@@ -200,16 +284,41 @@ class DictionaryAggregator:
                 triggered=(s.id in triggered),
             )
             for s in enabled_sources
-            if s.trigger_mode == "on_demand"
+            if s.on_demand_candidate_modules()
         ]
 
+    def list_on_demand_available_fields(self, lang: str) -> dict[str, list[str]]:
+        enabled_sources = self.config.dictionaries.sources_for_lang(lang, enabled_only=True)
+        out: dict[str, list[str]] = {}
+        for s in enabled_sources:
+            mods = s.on_demand_candidate_modules()
+            if mods:
+                out[s.id] = mods
+        return out
+
     def sync_on_demand_options(self, proposal: CardProposal) -> CardProposal:
-        """Refresh available_on_demand_dicts on a proposal from current hot-reloaded config."""
-        already_triggered = set(proposal.parser_trace.sources_used) | {
-            opt.id for opt in proposal.available_on_demand_dicts if opt.triggered
+        """Refresh available_on_demand_dicts & on_demand_available_fields from hot-reloaded config."""
+        enabled_sources = self.config.dictionaries.sources_for_lang(
+            proposal.lang, enabled_only=True
+        )
+        source_by_id = {s.id: s for s in enabled_sources}
+        already_triggered: set[str] = {
+            sid for sid, mods in proposal.parser_trace.on_demand_fields.items() if mods
         }
+        # Preserve legacy compatibility for pure on_demand dicts without explicit on_demand_fields
+        for sid in proposal.parser_trace.sources_used:
+            src = source_by_id.get(sid)
+            if src is not None and not src.modules_with_mode("always") and not src.modules_with_mode("fallback"):
+                already_triggered.add(sid)
+        for opt in proposal.available_on_demand_dicts:
+            if opt.triggered:
+                already_triggered.add(opt.id)
+
         proposal.available_on_demand_dicts = self.list_on_demand_options(
             proposal.lang, triggered_ids=already_triggered
+        )
+        proposal.parser_trace.on_demand_available_fields = self.list_on_demand_available_fields(
+            proposal.lang
         )
         return proposal
 
@@ -219,16 +328,17 @@ class DictionaryAggregator:
         *,
         allow_slow_l3: bool = True,
     ) -> CardProposal:
-        """Execute 4-step V1.1 multi-source scheduling and aggregate into CardProposal."""
+        """Execute 4-step V1.1/V1.3 per-module multi-source scheduling and aggregate into CardProposal."""
         headword = proposal.selected_fields.headword
         lang = proposal.lang.strip().lower()
 
         # Step 1: Language routing (only enabled sources for this lang)
         enabled_sources = self.config.dictionaries.sources_for_lang(lang, enabled_only=True)
-        always_sources = [s for s in enabled_sources if s.trigger_mode == "always"]
-        fallback_sources = [s for s in enabled_sources if s.trigger_mode == "fallback"]
+        always_sources = [s for s in enabled_sources if s.modules_with_mode("always")]
+        fallback_sources = [s for s in enabled_sources if s.modules_with_mode("fallback")]
 
         parsed_by_id: dict[str, ParsedDictEntry] = {}
+        active_modules_by_source: dict[str, set[str]] = {}
         any_cache_hit = False
         all_cache_hits = True
         tiers_used: list[str] = []
@@ -238,7 +348,9 @@ class DictionaryAggregator:
         sources_used: list[str] = []
         pending_l3_dicts: list[str] = []
 
-        def _record_outcome(outcome: _SourceParseOutcome) -> None:
+        def _record_outcome(
+            outcome: _SourceParseOutcome, *, activate_modules: set[str] | None = None
+        ) -> None:
             nonlocal any_cache_hit, all_cache_hits, open_raw_html
             if outcome.warning:
                 warnings.append(outcome.warning)
@@ -250,6 +362,10 @@ class DictionaryAggregator:
                 return
             entry = outcome.entry
             parsed_by_id[outcome.source.id] = entry
+            if activate_modules:
+                active_modules_by_source.setdefault(outcome.source.id, set()).update(
+                    activate_modules
+                )
             if outcome.source.id not in sources_used:
                 sources_used.append(outcome.source.id)
             any_cache_hit = any_cache_hit or outcome.cache_hit
@@ -265,7 +381,7 @@ class DictionaryAggregator:
             ):
                 raw_html_refs.append(entry.raw_html_ref)
 
-        # Step 2: `always` parallel pool (concurrent L1/L2, and L3 when allowed or cached)
+        # Step 2: `always` parallel pool (sources having >=1 module in `always`)
         if always_sources:
             always_outcomes = await asyncio.gather(
                 *(
@@ -279,15 +395,22 @@ class DictionaryAggregator:
                 )
             )
             for outcome in always_outcomes:
-                _record_outcome(outcome)
+                _record_outcome(
+                    outcome,
+                    activate_modules=set(outcome.source.modules_with_mode("always")),
+                )
 
-        # Step 3: `fallback` conditional pool (evaluated after always pool finishes)
+        # Step 3: `fallback` conditional pool (sources having >=1 module in `fallback`)
         for src in fallback_sources:
-            empty_conditions = _compute_empty_conditions(parsed_by_id)
+            empty_conditions = _compute_empty_conditions(parsed_by_id, active_modules_by_source)
             required_conditions = (
                 set(src.fallback_when) if src.fallback_when else set(_ALL_FALLBACK_CONDITIONS)
             )
             if not (required_conditions & empty_conditions):
+                continue
+            fb_mods = set(src.modules_with_mode("fallback"))
+            if src.id in parsed_by_id:
+                active_modules_by_source.setdefault(src.id, set()).update(fb_mods)
                 continue
             outcome = await self._parse_source(
                 src,
@@ -295,9 +418,9 @@ class DictionaryAggregator:
                 context_hint=proposal.context_hint,
                 allow_slow_l3=allow_slow_l3,
             )
-            _record_outcome(outcome)
+            _record_outcome(outcome, activate_modules=fb_mods)
 
-        # Aggregate candidate pool with field-level priority ordering & dedup
+        # Aggregate candidate pool with field-level priority ordering, per-module gating & dedup
         ipa_order = self._ordered_source_ids(lang, "ipa", enabled_sources)
         word_audio_order = self._ordered_source_ids(lang, "word_audio", enabled_sources)
         def_order = self._ordered_source_ids(lang, "definition", enabled_sources)
@@ -315,36 +438,46 @@ class DictionaryAggregator:
             entry = parsed_by_id.get(sid)
             if not entry:
                 continue
+            active_mods = active_modules_by_source.get(sid, set())
+            allow_ipa = "ipa" in active_mods
+            allow_audio = "word_audio" in active_mods
+            if not allow_ipa and not allow_audio:
+                continue
             for p in entry.pronunciations:
-                dedup_key = (p.value.strip(), p.audio_uri)
+                val = p.value.strip() if allow_ipa else ""
+                uri = p.audio_uri if allow_audio else None
+                if not val and not uri:
+                    continue
+                dedup_key = (val, uri)
                 if dedup_key not in seen_prons:
                     seen_prons.add(dedup_key)
-                    pronunciations.append(p)
+                    pronunciations.append(
+                        p if (allow_ipa and allow_audio) else p.model_copy(
+                            update={"value": val, "audio_uri": uri}
+                        )
+                    )
 
-        # Definitions: union ordered by definition priority (with per-source provenance)
+        # Definitions: union ordered by definition priority (with structured POS & bilingual provenance)
         definitions: list[str] = []
         definition_items: list[DefinitionCandidate] = []
         seen_defs: set[str] = set()
         source_by_id = {s.id: s for s in enabled_sources}
+        def_seq = 1
         for sid in def_order:
             entry = parsed_by_id.get(sid)
-            if not entry:
+            if not entry or "definition" not in active_modules_by_source.get(sid, set()):
                 continue
             src_cfg = source_by_id.get(sid)
             src_label = src_cfg.label if src_cfg else sid
-            for d in entry.definitions:
-                cleaned = d.strip()
+            for item in _extract_entry_definition_items(entry, sid, src_label):
+                cleaned = item.text.strip()
                 if cleaned and cleaned not in seen_defs:
                     seen_defs.add(cleaned)
                     definitions.append(cleaned)
                     definition_items.append(
-                        DefinitionCandidate(
-                            text=cleaned,
-                            source=sid,
-                            source_dict=sid,
-                            source_label=src_label,
-                        )
+                        item.model_copy(update={"id": f"def_{def_seq}", "text": cleaned})
                     )
+                    def_seq += 1
 
         # Examples: union + normalized dedup (prefer audio_uri, then higher priority) + priority/audio sort
         ex_rank = {sid: idx for idx, sid in enumerate(ex_order)}
@@ -353,7 +486,7 @@ class DictionaryAggregator:
 
         for sid in ex_order:
             entry = parsed_by_id.get(sid)
-            if not entry:
+            if not entry or "examples" not in active_modules_by_source.get(sid, set()):
                 continue
             rank = ex_rank.get(sid, len(ex_order))
             for ex in entry.examples:
@@ -423,12 +556,19 @@ class DictionaryAggregator:
             examples.append(ex.model_copy(update={"id": f"ex_{ex_seq}"}))
 
         # Preserve any existing LLM-generated or previously triggered on_demand candidates
-        existing_on_demand_ids = {
-            s.id for s in enabled_sources if s.trigger_mode == "on_demand"
-        }
+        on_demand_avail_map = self.list_on_demand_available_fields(lang)
+        existing_on_demand_ids = set(on_demand_avail_map.keys())
+        prior_on_demand_fields = proposal.parser_trace.on_demand_fields
         next_seq = len(examples) + 1
         for existing_ex in proposal.candidates.examples:
-            if existing_ex.source_dict in ("llm_generated", *existing_on_demand_ids):
+            is_od_ex = existing_ex.source_dict in existing_on_demand_ids and (
+                "examples" in prior_on_demand_fields.get(existing_ex.source_dict, [])
+                or (
+                    existing_ex.source_dict not in prior_on_demand_fields
+                    and "examples" in on_demand_avail_map.get(existing_ex.source_dict, [])
+                )
+            )
+            if existing_ex.source_dict == "llm_generated" or is_od_ex:
                 norm_key = normalize_example_text(existing_ex.text)
                 if norm_key and norm_key not in seen_norm_examples:
                     seen_norm_examples.add(norm_key)
@@ -436,19 +576,36 @@ class DictionaryAggregator:
                     next_seq += 1
 
         for existing_p in proposal.candidates.pronunciations:
-            if existing_p.source_dict in existing_on_demand_ids:
+            is_od_pron = existing_p.source_dict in existing_on_demand_ids and (
+                "pronunciations" in prior_on_demand_fields.get(existing_p.source_dict, [])
+                or (
+                    existing_p.source_dict not in prior_on_demand_fields
+                    and "pronunciations" in on_demand_avail_map.get(existing_p.source_dict, [])
+                )
+            )
+            if is_od_pron:
                 dedup_key = (existing_p.value.strip(), existing_p.audio_uri)
                 if dedup_key not in seen_prons:
                     seen_prons.add(dedup_key)
                     pronunciations.append(existing_p)
 
         for existing_d in proposal.candidates.definition_items:
-            if existing_d.source_dict in existing_on_demand_ids:
+            is_od_def = existing_d.source_dict in existing_on_demand_ids and (
+                "definitions" in prior_on_demand_fields.get(existing_d.source_dict, [])
+                or (
+                    existing_d.source_dict not in prior_on_demand_fields
+                    and "definitions" in on_demand_avail_map.get(existing_d.source_dict, [])
+                )
+            )
+            if is_od_def:
                 cleaned = existing_d.text.strip()
                 if cleaned and cleaned not in seen_defs:
                     seen_defs.add(cleaned)
                     definitions.append(cleaned)
-                    definition_items.append(existing_d)
+                    definition_items.append(
+                        existing_d.model_copy(update={"id": f"def_{def_seq}", "text": cleaned})
+                    )
+                    def_seq += 1
 
         for existing_ref in proposal.raw_html_refs:
             if existing_ref.dict_id in existing_on_demand_ids and not any(
@@ -469,7 +626,7 @@ class DictionaryAggregator:
         if not proposal.selected_fields.ipa:
             for sid in ipa_order:
                 entry = parsed_by_id.get(sid)
-                if not entry:
+                if not entry or "ipa" not in active_modules_by_source.get(sid, set()):
                     continue
                 for p in entry.pronunciations:
                     if p.value.strip():
@@ -481,7 +638,7 @@ class DictionaryAggregator:
         if not proposal.selected_fields.word_audio_uri:
             for sid in word_audio_order:
                 entry = parsed_by_id.get(sid)
-                if not entry:
+                if not entry or "word_audio" not in active_modules_by_source.get(sid, set()):
                     continue
                 for p in entry.pronunciations:
                     if p.audio_uri:
@@ -493,7 +650,11 @@ class DictionaryAggregator:
         if not proposal.selected_fields.definition:
             for sid in def_order:
                 entry = parsed_by_id.get(sid)
-                if not entry or not entry.definitions:
+                if (
+                    not entry
+                    or not entry.definitions
+                    or "definition" not in active_modules_by_source.get(sid, set())
+                ):
                     continue
                 top_defs = [d.strip() for d in entry.definitions if d.strip()][:3]
                 if top_defs:
@@ -507,18 +668,22 @@ class DictionaryAggregator:
             proposal.selected_fields.example_audio_uri = first_ex.audio_uri
 
         # Step 4: Expose available on_demand dicts for frontend supplement buttons
-        already_triggered = set(sources_used) | {
-            opt.id for opt in proposal.available_on_demand_dicts if opt.triggered
+        preserved_on_demand_fields: dict[str, list[str]] = {}
+        for k, v in prior_on_demand_fields.items():
+            allowed_od = set(on_demand_avail_map.get(k, []))
+            kept = [m for m in v if m in allowed_od]
+            if kept:
+                preserved_on_demand_fields[k] = kept
+
+        already_triggered = set(preserved_on_demand_fields.keys()) | {
+            opt.id
+            for opt in proposal.available_on_demand_dicts
+            if opt.triggered and opt.id in existing_on_demand_ids
         }
         proposal.available_on_demand_dicts = self.list_on_demand_options(
             lang, triggered_ids=already_triggered
         )
 
-        preserved_on_demand_fields = {
-            k: list(v)
-            for k, v in proposal.parser_trace.on_demand_fields.items()
-            if k in existing_on_demand_ids and v
-        }
         proposal.parser_trace = ParserTrace(
             tier_used=tiers_used[0] if tiers_used else None,
             cache_hit=any_cache_hit and all_cache_hits and bool(parsed_by_id) and not pending_l3_dicts,
@@ -527,6 +692,7 @@ class DictionaryAggregator:
             sources_used=sources_used,
             pending_l3_dicts=pending_l3_dicts,
             on_demand_fields=preserved_on_demand_fields,
+            on_demand_available_fields=on_demand_avail_map,
         )
 
         if proposal.status == ProposalStatus.PENDING:
@@ -546,20 +712,21 @@ class DictionaryAggregator:
         Supports optional granular `fields` subset: pronunciations | definitions | examples.
         """
         valid_fields = {"pronunciations", "definitions", "examples"}
-        if fields:
-            selected_fields_set = {f.strip().lower() for f in fields if f.strip()}
-            unknown = selected_fields_set - valid_fields
-            if unknown:
-                raise ValueError(f"Unsupported on-demand fields: {sorted(unknown)}")
-        else:
-            selected_fields_set = set(valid_fields)
-
         lang = proposal.lang.strip().lower()
         source = self.config.dictionaries.get_source(dict_id, lang=lang)
         if source is None:
             raise KeyError(f"Dictionary '{dict_id}' is not configured for language '{lang}'")
         if not source.enabled:
             raise ValueError(f"Dictionary '{dict_id}' is currently disabled")
+
+        if fields:
+            selected_fields_set = {f.strip().lower() for f in fields if f.strip()}
+            unknown = selected_fields_set - valid_fields
+            if unknown:
+                raise ValueError(f"Unsupported on-demand fields: {sorted(unknown)}")
+        else:
+            od_mods = source.on_demand_candidate_modules()
+            selected_fields_set = set(od_mods) if od_mods else set(valid_fields)
 
         outcome = await self._parse_source(
             source,
@@ -583,33 +750,48 @@ class DictionaryAggregator:
             if entry.open_raw_html:
                 proposal.parser_trace.open_raw_html = True
 
-            # Merge pronunciations without clobbering existing ones
+            # Merge pronunciations without clobbering existing ones (respecting off half if only one is enabled)
             if "pronunciations" in selected_fields_set:
+                allow_ipa = source.effective_module_mode("ipa") != "off"
+                allow_audio = source.effective_module_mode("word_audio") != "off"
+                if not allow_ipa and not allow_audio:
+                    allow_ipa = allow_audio = True
                 seen_prons = {
                     (p.value.strip(), p.audio_uri) for p in proposal.candidates.pronunciations
                 }
                 for p in entry.pronunciations:
-                    key = (p.value.strip(), p.audio_uri)
+                    val = p.value.strip() if allow_ipa else ""
+                    uri = p.audio_uri if allow_audio else None
+                    if not val and not uri:
+                        continue
+                    key = (val, uri)
                     if key not in seen_prons:
                         seen_prons.add(key)
-                        proposal.candidates.pronunciations.append(p)
-                        added_prons.append(p)
+                        cand = (
+                            p
+                            if (allow_ipa and allow_audio)
+                            else p.model_copy(update={"value": val, "audio_uri": uri})
+                        )
+                        proposal.candidates.pronunciations.append(cand)
+                        added_prons.append(cand)
 
-            # Merge definitions (with per-source provenance)
+            # Merge definitions (with structured POS & bilingual provenance)
             if "definitions" in selected_fields_set:
                 seen_defs = {d.strip() for d in proposal.candidates.definitions}
-                for d in entry.definitions:
-                    cleaned = d.strip()
+                existing_def_ids = {d.id for d in proposal.candidates.definition_items if d.id}
+                next_def_seq = len(proposal.candidates.definition_items) + 1
+                for item in _extract_entry_definition_items(entry, source.id, source.label):
+                    cleaned = item.text.strip()
                     if cleaned and cleaned not in seen_defs:
                         seen_defs.add(cleaned)
+                        while f"def_{next_def_seq}" in existing_def_ids:
+                            next_def_seq += 1
+                        new_def_id = f"def_{next_def_seq}"
+                        existing_def_ids.add(new_def_id)
+                        next_def_seq += 1
                         proposal.candidates.definitions.append(cleaned)
                         proposal.candidates.definition_items.append(
-                            DefinitionCandidate(
-                                text=cleaned,
-                                source=source.id,
-                                source_dict=source.id,
-                                source_label=source.label,
-                            )
+                            item.model_copy(update={"id": new_def_id, "text": cleaned})
                         )
                         added_defs.append(cleaned)
 
@@ -687,13 +869,24 @@ class DictionaryAggregator:
     ) -> CardProposal:
         """Persistently remove candidates contributed by an on_demand dictionary (all or subset of fields)."""
         valid_fields = {"pronunciations", "definitions", "examples"}
+        source = self.config.dictionaries.get_source(dict_id, lang=proposal.lang)
+        has_auto_modules = bool(
+            source is not None
+            and (source.modules_with_mode("always") or source.modules_with_mode("fallback"))
+        )
         if fields:
             remove_set = {f.strip().lower() for f in fields if f.strip()}
             unknown = remove_set - valid_fields
             if unknown:
                 raise ValueError(f"Unsupported on-demand fields: {sorted(unknown)}")
         else:
-            remove_set = set(valid_fields)
+            active_od = proposal.parser_trace.on_demand_fields.get(dict_id)
+            if active_od:
+                remove_set = set(active_od)
+            elif source is not None and source.on_demand_candidate_modules():
+                remove_set = set(source.on_demand_candidate_modules())
+            else:
+                remove_set = set(valid_fields)
 
         if "pronunciations" in remove_set:
             proposal.candidates.pronunciations = [
@@ -732,13 +925,14 @@ class DictionaryAggregator:
             proposal.parser_trace.on_demand_fields[dict_id] = remaining
         else:
             proposal.parser_trace.on_demand_fields.pop(dict_id, None)
-            proposal.parser_trace.sources_used = [
-                sid for sid in proposal.parser_trace.sources_used if sid != dict_id
-            ]
-            proposal.raw_html_refs = [
-                ref for ref in proposal.raw_html_refs if ref.dict_id != dict_id
-            ]
-            # Also clear triggered flag before syncing from sources_used
+            if not has_auto_modules:
+                proposal.parser_trace.sources_used = [
+                    sid for sid in proposal.parser_trace.sources_used if sid != dict_id
+                ]
+                proposal.raw_html_refs = [
+                    ref for ref in proposal.raw_html_refs if ref.dict_id != dict_id
+                ]
+            # Clear triggered flag before syncing
             for opt in proposal.available_on_demand_dicts:
                 if opt.id == dict_id:
                     opt.triggered = False

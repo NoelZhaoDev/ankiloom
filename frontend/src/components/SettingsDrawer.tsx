@@ -16,14 +16,34 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   type ConfigValidationDetail,
+  type DedupMode,
   type DictionarySourceConfig,
   type HealthCheckReport,
   type HealthProbeItem,
   type LanguageDictionariesConfig,
+  type ModuleKey,
+  type ModuleMode,
   type SanitizedAppConfig,
-  type TriggerMode,
 } from '../api/client'
 import { VOICE_PRESETS } from '../utils/ttsPreview'
+
+const MODULE_TABS: { key: ModuleKey; label: string; short: string }[] = [
+  { key: 'ipa', label: '音标 IPA', short: 'IPA' },
+  { key: 'word_audio', label: '单词发音', short: '音' },
+  { key: 'definition', label: '释义', short: '释' },
+  { key: 'examples', label: '例句', short: '例' },
+]
+
+function moduleModeLabel(mode: ModuleMode): string {
+  if (mode === 'always') return '自动'
+  if (mode === 'on_demand') return '按需'
+  if (mode === 'fallback') return '兜底'
+  return '关闭'
+}
+
+function effectiveModuleMode(src: DictionarySourceConfig, mod: ModuleKey): ModuleMode {
+  return src.module_modes?.[mod] ?? src.trigger_mode
+}
 
 interface SettingsDrawerProps {
   open: boolean
@@ -69,7 +89,9 @@ export function SettingsDrawer({
   const [loadingConfig, setLoadingConfig] = useState(false)
   const [savingVisual, setSavingVisual] = useState(false)
   const [selectedLang, setSelectedLang] = useState<string>('en')
+  const [selectedModule, setSelectedModule] = useState<ModuleKey>('ipa')
   const [dirtyPriorityLangs, setDirtyPriorityLangs] = useState<Set<string>>(new Set())
+  const [dirtyAnkiLangs, setDirtyAnkiLangs] = useState<Set<string>>(new Set())
   const [dragIndex, setDragIndex] = useState<number | null>(null)
 
   const [checkingHealth, setCheckingHealth] = useState(false)
@@ -99,6 +121,7 @@ export function SettingsDrawer({
       const cfg = await api.getConfig()
       setConfigDraft(cfg)
       setDirtyPriorityLangs(new Set())
+      setDirtyAnkiLangs(new Set())
       const availableLangs = Object.keys(cfg.dictionaries || {})
       const preferred =
         (activeLangHint && availableLangs.includes(activeLangHint) && activeLangHint) ||
@@ -218,18 +241,74 @@ export function SettingsDrawer({
     [],
   )
 
-  const handleMoveSource = useCallback(
+  const orderedModuleSources = useMemo(() => {
+    const sources = currentLangGroup.sources
+    if (sources.length === 0) return []
+    const byId = new Map(sources.map((s) => [s.id, s]))
+    const explicit = currentLangGroup.field_priority?.[selectedModule] ?? []
+    const out: DictionarySourceConfig[] = []
+    const seen = new Set<string>()
+    for (const sid of explicit) {
+      const s = byId.get(sid)
+      if (s && !seen.has(sid)) {
+        seen.add(sid)
+        out.push(s)
+      }
+    }
+    for (const s of sources) {
+      if (!seen.has(s.id)) {
+        seen.add(s.id)
+        out.push(s)
+      }
+    }
+    return out
+  }, [currentLangGroup, selectedModule])
+
+  const handleMoveModulePriority = useCallback(
     (fromIdx: number, toIdx: number) => {
       if (fromIdx === toIdx || toIdx < 0) return
+      setConfigDraft((prev) => {
+        if (!prev) return prev
+        const existingGroup = prev.dictionaries[selectedLang]
+        if (!existingGroup) return prev
+        const currentIds = orderedModuleSources.map((s) => s.id)
+        if (toIdx >= currentIds.length) return prev
+        const nextIds = [...currentIds]
+        const [moved] = nextIds.splice(fromIdx, 1)
+        nextIds.splice(toIdx, 0, moved)
+        return {
+          ...prev,
+          dictionaries: {
+            ...prev.dictionaries,
+            [selectedLang]: {
+              ...existingGroup,
+              field_priority: {
+                ...existingGroup.field_priority,
+                [selectedModule]: nextIds,
+              },
+            },
+          },
+        }
+      })
+      setDirtyPriorityLangs((prev) => new Set(prev).add(selectedLang))
+    },
+    [orderedModuleSources, selectedLang, selectedModule],
+  )
+
+  const handleSetModuleMode = useCallback(
+    (dictId: string, mod: ModuleKey, nextMode: ModuleMode) => {
       updateLangSources(
         selectedLang,
-        (list) => {
-          if (toIdx >= list.length) return list
-          const [moved] = list.splice(fromIdx, 1)
-          list.splice(toIdx, 0, moved)
-          return list
-        },
-        true,
+        (list) =>
+          list.map((item) => {
+            if (item.id !== dictId) return item
+            const nextModes: Partial<Record<ModuleKey, ModuleMode>> = {
+              ...(item.module_modes ?? {}),
+              [mod]: nextMode,
+            }
+            return { ...item, module_modes: nextModes }
+          }),
+        false,
       )
     },
     [selectedLang, updateLangSources],
@@ -259,6 +338,13 @@ export function SettingsDrawer({
           ? group
           : { sources: group.sources, field_priority: group.field_priority }
       }
+      const ankiMappingsToSend: Record<string, { dedup_mode?: DedupMode }> = {}
+      for (const lang of dirtyAnkiLangs) {
+        const mode = configDraft.anki?.mappings?.[lang]?.dedup_mode
+        if (mode) {
+          ankiMappingsToSend[lang] = { dedup_mode: mode }
+        }
+      }
       const updated = await api.updateConfig({
         dictionaries: dictsToSend,
         llm: {
@@ -271,9 +357,13 @@ export function SettingsDrawer({
           auto_generate_on_select: configDraft.tts.auto_generate_on_select,
           voices: configDraft.tts.voices,
         },
+        ...(Object.keys(ankiMappingsToSend).length > 0
+          ? { anki: { mappings: ankiMappingsToSend } }
+          : {}),
       })
       setConfigDraft(updated)
       setDirtyPriorityLangs(new Set())
+      setDirtyAnkiLangs(new Set())
       await loadRawConfig(false)
       onConfigReloaded('配置已保存并热重载（单词典缓存已保留）')
     } catch (err) {
@@ -281,7 +371,7 @@ export function SettingsDrawer({
     } finally {
       setSavingVisual(false)
     }
-  }, [configDraft, dirtyPriorityLangs, loadRawConfig, onConfigReloaded, savingVisual])
+  }, [configDraft, dirtyAnkiLangs, dirtyPriorityLangs, loadRawConfig, onConfigReloaded, savingVisual])
 
   const handleSaveRaw = useCallback(async () => {
     if (savingRaw) return
@@ -494,11 +584,11 @@ export function SettingsDrawer({
                 <div className="py-10 text-center text-xs text-stone-400">正在加载配置...</div>
               ) : configDraft ? (
                 <>
-                  {/* 2. Per-Language Dictionary Management */}
+                  {/* 2. Per-Language & Per-Module Independent Dictionary Scheduling & Priority */}
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-                        分语种词典调度
+                        分语种 · 分模块独立调度与优先级
                       </h3>
                       <div className="inline-flex items-center gap-1">
                         {languageTabs.map((lang) => (
@@ -518,138 +608,176 @@ export function SettingsDrawer({
                       </div>
                     </div>
 
-                    {currentLangGroup.sources.length === 0 ? (
+                    {/* Per-Module Selector Tabs */}
+                    <div className="grid grid-cols-4 rounded-lg bg-stone-100 dark:bg-stone-800 p-0.5 text-[11px] font-medium">
+                      {MODULE_TABS.map((m) => (
+                        <button
+                          key={m.key}
+                          type="button"
+                          onClick={() => {
+                            setSelectedModule(m.key)
+                            setDragIndex(null)
+                          }}
+                          className={`rounded-md py-1 transition cursor-pointer ${
+                            selectedModule === m.key
+                              ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-2xs'
+                              : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {orderedModuleSources.length === 0 ? (
                       <div className="rounded-xl border border-dashed border-stone-300 dark:border-stone-700 bg-stone-50/50 dark:bg-stone-950/40 px-4 py-6 text-center text-xs text-stone-500 dark:text-stone-400">
                         语种 <span className="font-mono uppercase">{selectedLang}</span> 暂未挂载词典源，可切换至「高级 YAML」配置索引路径与选择器。
                       </div>
                     ) : (
                       <div className="space-y-2">
-                        {currentLangGroup.sources.map((src, idx) => (
-                          <div
-                            key={src.id}
-                            draggable
-                            onDragStart={() => setDragIndex(idx)}
-                            onDragOver={(e) => e.preventDefault()}
-                            onDrop={() => {
-                              if (dragIndex !== null && dragIndex !== idx) {
-                                handleMoveSource(dragIndex, idx)
-                              }
-                              setDragIndex(null)
-                            }}
-                            onDragEnd={() => setDragIndex(null)}
-                            className={`rounded-xl border px-3 py-2.5 transition ${
-                              dragIndex === idx
-                                ? 'border-stone-400 bg-stone-100/70 dark:bg-stone-800 opacity-75'
-                                : src.enabled
-                                  ? 'border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900'
-                                  : 'border-stone-200/70 dark:border-stone-800/60 bg-stone-50/70 dark:bg-stone-950/40 opacity-70'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <GripVertical
-                                  className="h-3.5 w-3.5 text-stone-300 dark:text-stone-600 cursor-grab shrink-0"
-                                  aria-hidden="true"
-                                />
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-xs font-semibold text-stone-800 dark:text-stone-100 truncate">
-                                      {src.label || src.id}
-                                    </span>
-                                    <span
-                                      className={`rounded border px-1.5 py-0.2 text-[10px] font-mono font-medium ${tierBadgeClass(
-                                        src.tier,
-                                      )}`}
-                                    >
-                                      {tierShortLabel(src.tier)}
-                                    </span>
-                                  </div>
-                                  <div className="text-[10px] font-mono text-stone-400 dark:text-stone-500 truncate">
-                                    {src.id} · {src.raw_sqlite_path}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <select
-                                  aria-label={`${src.label} 触发模式`}
-                                  value={src.trigger_mode}
-                                  onChange={(e) => {
-                                    const nextMode = e.target.value as TriggerMode
-                                    updateLangSources(
-                                      selectedLang,
-                                      (list) =>
-                                        list.map((item) =>
-                                          item.id === src.id
-                                            ? { ...item, trigger_mode: nextMode }
-                                            : item,
-                                        ),
-                                      false,
-                                    )
-                                  }}
-                                  className="rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 px-1.5 py-1 text-[11px] text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
-                                >
-                                  <option value="always">always</option>
-                                  <option value="fallback">fallback</option>
-                                  <option value="on_demand">on_demand</option>
-                                </select>
-
-                                <div className="inline-flex flex-col">
-                                  <button
-                                    type="button"
-                                    disabled={idx === 0}
-                                    onClick={() => handleMoveSource(idx, idx - 1)}
-                                    title="上移优先级"
-                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
-                                  >
-                                    <ArrowUp className="h-3 w-3" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={idx === currentLangGroup.sources.length - 1}
-                                    onClick={() => handleMoveSource(idx, idx + 1)}
-                                    title="下移优先级"
-                                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
-                                  >
-                                    <ArrowDown className="h-3 w-3" />
-                                  </button>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={src.enabled}
-                                  aria-label={`启用 ${src.label}`}
-                                  onClick={() =>
-                                    updateLangSources(
-                                      selectedLang,
-                                      (list) =>
-                                        list.map((item) =>
-                                          item.id === src.id
-                                            ? { ...item, enabled: !item.enabled }
-                                            : item,
-                                        ),
-                                      false,
-                                    )
-                                  }
-                                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
-                                    src.enabled
-                                      ? 'bg-stone-900 dark:bg-stone-100'
-                                      : 'bg-stone-300 dark:bg-stone-700'
-                                  }`}
-                                >
-                                  <span
-                                    className={`inline-block h-4 w-4 transform rounded-full bg-white dark:bg-stone-900 shadow transition mt-0.5 ${
-                                      src.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
-                                    }`}
+                        {orderedModuleSources.map((src, idx) => {
+                          const curMode = effectiveModuleMode(src, selectedModule)
+                          const isOffForModule = curMode === 'off'
+                          return (
+                            <div
+                              key={`${selectedModule}-${src.id}`}
+                              draggable
+                              onDragStart={() => setDragIndex(idx)}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={() => {
+                                if (dragIndex !== null && dragIndex !== idx) {
+                                  handleMoveModulePriority(dragIndex, idx)
+                                }
+                                setDragIndex(null)
+                              }}
+                              onDragEnd={() => setDragIndex(null)}
+                              className={`rounded-xl border px-3 py-2.5 transition ${
+                                dragIndex === idx
+                                  ? 'border-stone-400 bg-stone-100/70 dark:bg-stone-800 opacity-75'
+                                  : src.enabled && !isOffForModule
+                                    ? 'border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900'
+                                    : 'border-stone-200/70 dark:border-stone-800/60 bg-stone-50/70 dark:bg-stone-950/40 opacity-65'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <GripVertical
+                                    className="h-3.5 w-3.5 text-stone-300 dark:text-stone-600 cursor-grab shrink-0"
+                                    aria-hidden="true"
                                   />
-                                </button>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="text-xs font-semibold text-stone-800 dark:text-stone-100 truncate">
+                                        {src.label || src.id}
+                                      </span>
+                                      <span
+                                        className={`rounded border px-1.5 py-0.2 text-[10px] font-mono font-medium ${tierBadgeClass(
+                                          src.tier,
+                                        )}`}
+                                      >
+                                        {tierShortLabel(src.tier)}
+                                      </span>
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-stone-400 dark:text-stone-500">
+                                      {MODULE_TABS.map((mt) => {
+                                        const mm = effectiveModuleMode(src, mt.key)
+                                        const isCur = mt.key === selectedModule
+                                        return (
+                                          <span
+                                            key={mt.key}
+                                            className={`rounded px-1 py-0.2 ${
+                                              isCur
+                                                ? 'bg-stone-200/90 dark:bg-stone-700 text-stone-800 dark:text-stone-100 font-medium'
+                                                : mm === 'off'
+                                                  ? 'line-through opacity-60'
+                                                  : ''
+                                            }`}
+                                          >
+                                            {mt.short}:{moduleModeLabel(mm)}
+                                          </span>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <select
+                                    aria-label={`${src.label} ${selectedModule} 模块模式`}
+                                    value={curMode}
+                                    onChange={(e) =>
+                                      handleSetModuleMode(
+                                        src.id,
+                                        selectedModule,
+                                        e.target.value as ModuleMode,
+                                      )
+                                    }
+                                    className="rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 px-1.5 py-1 text-[11px] text-stone-700 dark:text-stone-200 focus:border-stone-400 focus:outline-none"
+                                  >
+                                    <option value="always">always (自动)</option>
+                                    <option value="on_demand">on_demand (按需)</option>
+                                    <option value="fallback">fallback (兜底)</option>
+                                    <option value="off">off (关闭)</option>
+                                  </select>
+
+                                  <div className="inline-flex flex-col">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => handleMoveModulePriority(idx, idx - 1)}
+                                      title="上移当前模块优先级"
+                                      className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
+                                    >
+                                      <ArrowUp className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === orderedModuleSources.length - 1}
+                                      onClick={() => handleMoveModulePriority(idx, idx + 1)}
+                                      title="下移当前模块优先级"
+                                      className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200 disabled:opacity-25 cursor-pointer"
+                                    >
+                                      <ArrowDown className="h-3 w-3" />
+                                    </button>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={src.enabled}
+                                    aria-label={`全局启用 ${src.label}`}
+                                    title="全局启用/停用该词典"
+                                    onClick={() =>
+                                      updateLangSources(
+                                        selectedLang,
+                                        (list) =>
+                                          list.map((item) =>
+                                            item.id === src.id
+                                              ? { ...item, enabled: !item.enabled }
+                                              : item,
+                                          ),
+                                        false,
+                                      )
+                                    }
+                                    className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
+                                      src.enabled
+                                        ? 'bg-stone-900 dark:bg-stone-100'
+                                        : 'bg-stone-300 dark:bg-stone-700'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`inline-block h-4 w-4 transform rounded-full bg-white dark:bg-stone-900 shadow transition mt-0.5 ${
+                                        src.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ))}
+                          )
+                        })}
                         <p className="text-[11px] text-stone-400 dark:text-stone-500">
-                          支持拖拽卡片或点击上下箭头调整顺序，重排将同步更新当前语种的默认字段优先级。
+                          拖拽或点击上下箭仅调整当前模块的独立优先级，互不覆盖其他模块；可为每本词典单独设置自动/按需/关闭。
                         </p>
                       </div>
                     )}
@@ -814,6 +942,44 @@ export function SettingsDrawer({
                             <option key={voice} value={voice} />
                           ))}
                         </datalist>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3 pt-1">
+                        <span className="text-stone-600 dark:text-stone-300">
+                          进料去重策略 (<span className="font-mono uppercase">{selectedLang}</span>)
+                        </span>
+                        <select
+                          aria-label={`进料去重策略 (${selectedLang})`}
+                          value={
+                            configDraft.anki?.mappings?.[selectedLang]?.dedup_mode ?? 'strict'
+                          }
+                          onChange={(e) => {
+                            const nextMode = e.target.value as DedupMode
+                            setConfigDraft((prev) => {
+                              if (!prev) return prev
+                              const prevMappings = prev.anki?.mappings ?? {}
+                              return {
+                                ...prev,
+                                anki: {
+                                  ...prev.anki,
+                                  mappings: {
+                                    ...prevMappings,
+                                    [selectedLang]: {
+                                      ...prevMappings[selectedLang],
+                                      dedup_mode: nextMode,
+                                    },
+                                  },
+                                },
+                              }
+                            })
+                            setDirtyAnkiLangs((prev) => new Set(prev).add(selectedLang))
+                          }}
+                          className="w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1.5 text-xs text-stone-800 dark:text-stone-100 focus:border-stone-400 focus:outline-none"
+                        >
+                          <option value="strict">strict（严格去重，默认）</option>
+                          <option value="warn">warn（允许一词多卡并提示）</option>
+                          <option value="off">off（关闭进料去重）</option>
+                        </select>
                       </label>
                     </div>
                   </section>

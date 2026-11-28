@@ -110,6 +110,8 @@ def build_container(
         workbench_repo,
         default_lang=config.runtime.default_lang,
         anki_dedup_checker=anki_sync.find_existing_headwords,
+        anki_count_checker=anki_sync.count_existing_headwords,
+        dedup_mode_resolver=lambda lang: anki_sync.config.anki.mapping_for_lang(lang).dedup_mode,
     )
     return AppContainer(
         config=config,

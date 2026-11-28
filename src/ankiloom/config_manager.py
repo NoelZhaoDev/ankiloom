@@ -316,6 +316,18 @@ class ConfigManager:
                     # Preserve existing YAML field_transforms unless explicitly non-empty or already present
                     if src_in["field_transforms"] or "field_transforms" in node:
                         node["field_transforms"] = src_in["field_transforms"]
+                if "module_modes" in src_in and isinstance(src_in["module_modes"], Mapping):
+                    if src_in["module_modes"]:
+                        if not isinstance(node.get("module_modes"), CommentedMap):
+                            node["module_modes"] = CommentedMap()
+                        mm_map: CommentedMap = node["module_modes"]
+                        for k in list(mm_map.keys()):
+                            if k not in src_in["module_modes"]:
+                                del mm_map[k]
+                        for k, v in src_in["module_modes"].items():
+                            mm_map[str(k)] = str(v)
+                    elif "module_modes" in node:
+                        del node["module_modes"]
 
                 new_sources_seq.append(node)
             existing_group["sources"] = new_sources_seq
@@ -390,6 +402,37 @@ class ConfigManager:
                 for k in ("default_lang", "prefetch_window", "background_concurrency"):
                     if k in rt_in:
                         rt_doc[k] = rt_in[k]
+
+            if "anki" in update_payload and isinstance(update_payload["anki"], Mapping):
+                anki_in = update_payload["anki"]
+                anki_doc = doc.get("anki")
+                if not isinstance(anki_doc, CommentedMap):
+                    anki_doc = CommentedMap()
+                    doc["anki"] = anki_doc
+                mappings_in = anki_in.get("mappings")
+                if isinstance(mappings_in, Mapping):
+                    mappings_doc = anki_doc.get("mappings")
+                    if not isinstance(mappings_doc, CommentedMap):
+                        mappings_doc = CommentedMap()
+                        anki_doc["mappings"] = mappings_doc
+                    for raw_lang, map_in in mappings_in.items():
+                        if not isinstance(map_in, Mapping):
+                            continue
+                        lang_k = str(raw_lang).strip().lower()
+                        existing_map = mappings_doc.get(lang_k)
+                        if not isinstance(existing_map, CommentedMap):
+                            base_mapping = current_config.anki.mapping_for_lang(lang_k)
+                            existing_map = CommentedMap()
+                            existing_map["deck"] = base_mapping.deck
+                            existing_map["note_type"] = base_mapping.note_type
+                            existing_map["dedup_field"] = base_mapping.dedup_field
+                            mappings_doc[lang_k] = existing_map
+                        for field_k in ("dedup_mode", "allow_duplicate", "headword_field"):
+                            if field_k in map_in:
+                                if map_in[field_k] is None:
+                                    existing_map.pop(field_k, None)
+                                else:
+                                    existing_map[field_k] = map_in[field_k]
 
             validated = _validate_plain_or_raise(doc, config_file=self.write_path)
 

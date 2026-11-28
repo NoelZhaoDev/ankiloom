@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from ankiloom.db.connection import open_sqlite_sync
 from ankiloom.dict_engine.raw_index import RAW_INDEX_SCHEMA
 from ankiloom.models import (
+    DefinitionCandidate,
     ExampleCandidate,
     ParserTier,
     PronunciationCandidate,
@@ -25,6 +26,7 @@ class ParsedDictEntry(BaseModel):
     resolved_key: str
     pronunciations: list[PronunciationCandidate] = Field(default_factory=list)
     definitions: list[str] = Field(default_factory=list)
+    definition_items: list[DefinitionCandidate] = Field(default_factory=list)
     examples: list[ExampleCandidate] = Field(default_factory=list)
     raw_html_ref: RawHtmlRef | None = None
     warnings: list[str] = Field(default_factory=list)
@@ -85,9 +87,15 @@ def build_l1_json_sqlite(
 
 def _parse_single_json_doc(
     dict_id: str, resolved_key: str, doc: dict[str, Any]
-) -> tuple[list[PronunciationCandidate], list[str], list[ExampleCandidate]]:
+) -> tuple[
+    list[PronunciationCandidate],
+    list[str],
+    list[DefinitionCandidate],
+    list[ExampleCandidate],
+]:
     pronunciations: list[PronunciationCandidate] = []
     definitions: list[str] = []
+    definition_items: list[DefinitionCandidate] = []
     examples: list[ExampleCandidate] = []
 
     # 1. Kaikki / Wiktionary schema: sounds + senses
@@ -114,11 +122,27 @@ def _parse_single_json_doc(
     for sense in doc.get("senses") or []:
         if not isinstance(sense, dict):
             continue
+        sense_pos = str(sense.get("pos") or pos).strip() or None
+        sense_trans = str(sense.get("translation") or "").strip() or None
         glosses = sense.get("glosses") or sense.get("raw_glosses") or []
         for g in glosses:
             g_text = str(g).strip()
             if g_text:
-                definitions.append(f"{pos}. {g_text}" if pos else g_text)
+                combined = (
+                    f"{sense_trans} — {g_text}"
+                    if sense_trans
+                    else (f"{sense_pos}. {g_text}" if sense_pos else g_text)
+                )
+                definitions.append(combined)
+                definition_items.append(
+                    DefinitionCandidate(
+                        text=combined,
+                        pos=sense_pos,
+                        original_text=g_text,
+                        translation=sense_trans,
+                        source=dict_id,
+                    )
+                )
         for ex in sense.get("examples") or []:
             if isinstance(ex, dict):
                 text = str(ex.get("text") or "").strip()
@@ -175,6 +199,14 @@ def _parse_single_json_doc(
         g_text = str(g).strip()
         if g_text and g_text not in definitions:
             definitions.append(g_text)
+            definition_items.append(
+                DefinitionCandidate(
+                    text=g_text,
+                    pos=pos or None,
+                    original_text=g_text,
+                    source=dict_id,
+                )
+            )
     for ex in doc.get("examples") or []:
         if isinstance(ex, dict):
             text = str(ex.get("text") or "").strip()
@@ -190,7 +222,7 @@ def _parse_single_json_doc(
                 )
                 ex_idx += 1
 
-    return pronunciations, definitions, examples
+    return pronunciations, definitions, definition_items, examples
 
 
 class L1JsonParser:
@@ -202,6 +234,7 @@ class L1JsonParser:
         chunks = [c.strip() for c in raw_payload.split(_ENTRY_SEP) if c.strip()]
         all_prons: list[PronunciationCandidate] = []
         all_defs: list[str] = []
+        all_def_items: list[DefinitionCandidate] = []
         all_exs: list[ExampleCandidate] = []
         warnings: list[str] = []
 
@@ -213,11 +246,12 @@ class L1JsonParser:
                 continue
             if not isinstance(doc, dict):
                 continue
-            prons, defs, exs = _parse_single_json_doc(dict_id, resolved_key, doc)
+            prons, defs, def_items, exs = _parse_single_json_doc(dict_id, resolved_key, doc)
             all_prons.extend(prons)
-            for d in defs:
-                if d not in all_defs:
-                    all_defs.append(d)
+            for item in def_items:
+                if item.text not in all_defs:
+                    all_defs.append(item.text)
+                    all_def_items.append(item)
             all_exs.extend(exs)
 
         return ParsedDictEntry(
@@ -226,6 +260,7 @@ class L1JsonParser:
             resolved_key=resolved_key,
             pronunciations=all_prons,
             definitions=all_defs,
+            definition_items=all_def_items,
             examples=all_exs,
             raw_html_ref=RawHtmlRef(dict_id=dict_id, entry_key=resolved_key),
             warnings=warnings,

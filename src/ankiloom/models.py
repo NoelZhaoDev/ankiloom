@@ -96,7 +96,11 @@ class ExampleCandidate(BaseModel):
 
 
 class DefinitionCandidate(BaseModel):
+    id: str = ""
     text: str
+    pos: str | None = None
+    original_text: str | None = None
+    translation: str | None = None
     source: str = ""
     source_dict: str = ""
     source_label: str = ""
@@ -110,6 +114,12 @@ class DefinitionCandidate(BaseModel):
             self.source_label = dict_id
         else:
             self.source_label = self.source_label.strip()
+        if self.pos is not None:
+            self.pos = self.pos.strip() or None
+        if self.original_text is not None:
+            self.original_text = self.original_text.strip() or None
+        if self.translation is not None:
+            self.translation = self.translation.strip() or None
         return self
 
 
@@ -151,6 +161,7 @@ class ParserTrace(BaseModel):
     sources_used: list[str] = Field(default_factory=list)
     pending_l3_dicts: list[str] = Field(default_factory=list)
     on_demand_fields: dict[str, list[str]] = Field(default_factory=dict)
+    on_demand_available_fields: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class CardProposal(BaseModel):
@@ -168,6 +179,8 @@ class CardProposal(BaseModel):
     raw_html_refs: list[RawHtmlRef] = Field(default_factory=list)
     available_on_demand_dicts: list[OnDemandDictInfo] = Field(default_factory=list)
     parser_trace: ParserTrace = Field(default_factory=ParserTrace)
+    existing_anki_count: int = 0
+    allow_duplicate_push: bool = False
     error_code: str | None = None
     error_message: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
@@ -196,6 +209,8 @@ class IntakeSummary(BaseModel):
     skipped_duplicate_count: int = 0
     skipped_empty_count: int = 0
     skipped_duplicates: list[str] = Field(default_factory=list)
+    duplicate_warning_count: int = 0
+    duplicate_warnings: list[str] = Field(default_factory=list)
     proposal_ids: list[str] = Field(default_factory=list)
     error_code: str | None = None
     message: str = ""

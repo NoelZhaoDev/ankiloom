@@ -99,38 +99,60 @@ class AnkiSyncService:
     async def ensure_anki_ready(self, langs: list[str] | None = None) -> ProvisionResult:
         return await self.provisioner.ensure_ready(langs)
 
+    async def count_existing_headwords(self, lang: str, headwords: list[str]) -> dict[str, int]:
+        """Count existing notes per normalized headword in target Anki deck via findNotes.
+
+        Uses decoupled `resolved_dedup_query_field()` so templates with UID first fields
+        still match against the actual headword field. Propagates AnkiOfflineError / AnkiRpcError.
+        """
+        if not headwords:
+            return {}
+        mapping = self.config.anki.mapping_for_lang(lang)
+        query_field = mapping.resolved_dedup_query_field()
+        unique_clean: list[str] = []
+        seen_norm: set[str] = set()
+        for hw in headwords:
+            cleaned = hw.strip()
+            if not cleaned:
+                continue
+            norm = normalize_headword(cleaned)
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                unique_clean.append(cleaned)
+
+        counts: dict[str, int] = {}
+        seen_note_ids: set[int] = set()
+        for start in range(0, len(unique_clean), 50):
+            batch = unique_clean[start : start + 50]
+            terms = " OR ".join(
+                f'{query_field}:"{_escape_anki_query(hw)}"' for hw in batch
+            )
+            if not terms:
+                continue
+            query = f'deck:"{_escape_anki_query(mapping.deck)}" ({terms})'
+            note_ids = await self.client.find_notes(query)
+            new_ids = [nid for nid in note_ids if nid not in seen_note_ids]
+            if not new_ids:
+                continue
+            seen_note_ids.update(new_ids)
+            infos = await self.client.notes_info(new_ids)
+            for info in infos:
+                fields = info.get("fields") or {}
+                f_obj = fields.get(query_field)
+                val = f_obj.get("value", "") if isinstance(f_obj, dict) else ""
+                if val and str(val).strip():
+                    norm_val = normalize_headword(str(val))
+                    counts[norm_val] = counts.get(norm_val, 0) + 1
+        return counts
+
     async def find_existing_headwords(self, lang: str, headwords: list[str]) -> set[str]:
         """Layer-2 SSOT dedup hook for IntakeService: query Anki target deck via findNotes.
 
         Propagates AnkiOfflineError / AnkiRpcError so callers can distinguish between
         'online with zero matches' (e.g. deleted card) and 'Anki offline'.
         """
-        if not headwords:
-            return set()
-        mapping = self.config.anki.mapping_for_lang(lang)
-        found: set[str] = set()
-        # Query in safe batches so very large imports don't exceed query limits
-        for start in range(0, len(headwords), 50):
-            batch = headwords[start : start + 50]
-            terms = " OR ".join(
-                f'{mapping.dedup_field}:"{_escape_anki_query(hw.strip())}"'
-                for hw in batch
-                if hw.strip()
-            )
-            if not terms:
-                continue
-            query = f'deck:"{_escape_anki_query(mapping.deck)}" ({terms})'
-            note_ids = await self.client.find_notes(query)
-            if not note_ids:
-                continue
-            infos = await self.client.notes_info(note_ids)
-            for info in infos:
-                fields = info.get("fields") or {}
-                f_obj = fields.get(mapping.dedup_field)
-                val = f_obj.get("value", "") if isinstance(f_obj, dict) else ""
-                if val and str(val).strip():
-                    found.add(normalize_headword(str(val)))
-        return found
+        counts = await self.count_existing_headwords(lang, headwords)
+        return {hw for hw, cnt in counts.items() if cnt > 0}
 
     def _infer_lang_from_note(self, note_info: dict[str, Any], deck_name: str | None) -> str:
         tags = [str(t).lower() for t in (note_info.get("tags") or [])]
@@ -188,7 +210,8 @@ class AnkiSyncService:
                 obj = note_fields.get(fname)
                 return str(obj.get("value", "")).strip() if isinstance(obj, dict) else ""
 
-            headword = _field_val(mapping.dedup_field)
+            hw_field = mapping.resolved_headword_field()
+            headword = _field_val(hw_field) or _field_val(mapping.dedup_field)
             if not headword and fields:
                 first_obj = next(iter(fields.values()))
                 headword = (
@@ -317,18 +340,21 @@ class AnkiSyncService:
         summary: PushSummary,
     ) -> None:
         headword = proposal.selected_fields.headword
+        allow_dup = bool(mapping.effective_allow_duplicate() or proposal.allow_duplicate_push)
         try:
             note_id = await self.client.add_note(
                 deck_name=mapping.deck,
                 model_name=mapping.note_type,
                 fields=rendered_fields,
                 tags=mapping.tags,
+                allow_duplicate=allow_dup,
             )
         except AnkiRpcError as exc:
             if "duplicate" in exc.error_text.lower():
                 # Spec §8 E-ANKI-DUP: look up existing Note ID and hand choice to user
+                query_field = mapping.resolved_dedup_query_field()
                 existing_ids = await self.client.find_notes(
-                    f'{mapping.dedup_field}:"{_escape_anki_query(headword)}"'
+                    f'{query_field}:"{_escape_anki_query(headword)}"'
                 )
                 existing_nid = existing_ids[0] if existing_ids else None
                 proposal.status = ProposalStatus.ERROR

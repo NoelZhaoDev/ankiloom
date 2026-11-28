@@ -145,6 +145,7 @@ class AnkiConnectClient:
         model_name: str,
         fields: dict[str, str],
         tags: list[str],
+        allow_duplicate: bool = False,
     ) -> int:
         note_id = await self.invoke(
             "addNote",
@@ -152,7 +153,7 @@ class AnkiConnectClient:
                 "deckName": deck_name,
                 "modelName": model_name,
                 "fields": fields,
-                "options": {"allowDuplicate": False},
+                "options": {"allowDuplicate": bool(allow_duplicate)},
                 "tags": tags,
             },
         )

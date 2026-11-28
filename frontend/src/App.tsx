@@ -53,6 +53,7 @@ export default function App() {
   const [ankiStatus, setAnkiStatus] = useState<AnkiStatus | null>(null)
   const [loading, setLoading] = useState(true)
 
+  const [ipaDraft, setIpaDraft] = useState('')
   const [definitionDraft, setDefinitionDraft] = useState('')
   const [definitionError, setDefinitionError] = useState(false)
   const [examplePage, setExamplePage] = useState(0)
@@ -79,6 +80,7 @@ export default function App() {
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [generatingExamples, setGeneratingExamples] = useState(false)
+  const [cloningProposal, setCloningProposal] = useState(false)
   const [enrichingDictId, setEnrichingDictId] = useState<string | null>(null)
   const [selectingExampleId, setSelectingExampleId] = useState<string | null>(null)
   const [playingTarget, setPlayingTarget] = useState<string | null>(null)
@@ -95,6 +97,19 @@ export default function App() {
   }, [activeProposalId, queue])
 
   const currentProposal = currentIndex >= 0 ? queue[currentIndex] : null
+
+  const siblingCardInfo = useMemo(() => {
+    if (!currentProposal) return { index: 1, total: 1 }
+    const normHw = currentProposal.selected_fields.headword.trim().toLowerCase()
+    const normLang = currentProposal.lang.trim().toLowerCase()
+    const matches = queue.filter(
+      (item) =>
+        item.lang.trim().toLowerCase() === normLang &&
+        item.selected_fields.headword.trim().toLowerCase() === normHw,
+    )
+    const idx = matches.findIndex((item) => item.proposal_id === currentProposal.proposal_id)
+    return { index: idx >= 0 ? idx + 1 : 1, total: Math.max(1, matches.length) }
+  }, [currentProposal, queue])
 
   const approvedCount = useMemo(
     () => queue.filter((p) => p.status === 'APPROVED').length,
@@ -202,11 +217,13 @@ export default function App() {
   // Fast-path enrich when current proposal is still PENDING + subscribe SSE slow updates
   useEffect(() => {
     if (!currentProposal) {
+      setIpaDraft('')
       setDefinitionDraft('')
       setRawEntries([])
       return
     }
     const pid = currentProposal.proposal_id
+    setIpaDraft(currentProposal.selected_fields.ipa)
     setDefinitionDraft(currentProposal.selected_fields.definition)
     setDefinitionError(false)
     setExamplePage(0)
@@ -223,6 +240,7 @@ export default function App() {
         .then((enriched) => {
           if (cancelled) return
           setQueue((prev) => prev.map((item) => (item.proposal_id === pid ? enriched : item)))
+          setIpaDraft(enriched.selected_fields.ipa)
           setDefinitionDraft(enriched.selected_fields.definition)
           if (enriched.parser_trace.open_raw_html) {
             setRightPaneOpen(true)
@@ -307,6 +325,7 @@ export default function App() {
     }
     for (const sid of currentProposal.parser_trace.sources_used ?? []) push(sid)
     for (const p of currentProposal.candidates.pronunciations) push(p.source_dict || p.source)
+    for (const d of currentProposal.candidates.definition_items ?? []) push(d.source_dict || d.source)
     for (const e of currentProposal.candidates.examples) push(e.source_dict || e.source)
     for (const r of currentProposal.raw_html_refs) push(r.dict_id)
     for (const d of currentProposal.available_on_demand_dicts ?? []) push(d.id)
@@ -347,6 +366,17 @@ export default function App() {
     return orderExamples(currentProposal.candidates.examples, exampleSortMode)
   }, [currentProposal, exampleSortMode])
 
+  const handleApplyStructuredDefinition = useCallback(
+    (nextText: string) => {
+      setDefinitionDraft(nextText)
+      if (definitionError && nextText.trim()) setDefinitionError(false)
+      void patchCurrent({ definition: nextText }).catch(() => {
+        // Saved again on blur/approve
+      })
+    },
+    [definitionError, patchCurrent],
+  )
+
   const handleDefinitionBlur = useCallback(async () => {
     if (!currentProposal) return
     if (definitionDraft === currentProposal.selected_fields.definition) return
@@ -357,6 +387,29 @@ export default function App() {
     }
   }, [currentProposal, definitionDraft, patchCurrent])
 
+  const handleIpaBlur = useCallback(async () => {
+    if (!currentProposal) return
+    if (ipaDraft === currentProposal.selected_fields.ipa) return
+    try {
+      await patchCurrent({ ipa: ipaDraft })
+    } catch {
+      // Saved again before approve
+    }
+  }, [currentProposal, ipaDraft, patchCurrent])
+
+  const handleSelectIpaOnly = useCallback(
+    async (ipaValue: string) => {
+      if (!currentProposal) return
+      setIpaDraft(ipaValue)
+      try {
+        await patchCurrent({ ipa: ipaValue })
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '切换音标失败', 'error')
+      }
+    },
+    [currentProposal, patchCurrent, showToast],
+  )
+
   const handleSelectPronunciation = useCallback(
     async (pron: PronunciationCandidate) => {
       if (!currentProposal) return
@@ -364,9 +417,15 @@ export default function App() {
         // If candidate has no audio_uri (e.g. text-only IPA), only update ipa so existing word audio is preserved
         const patch: Parameters<typeof api.patchProposal>[1] =
           pron.audio_uri !== null
-            ? { ipa: pron.value, word_audio_uri: pron.audio_uri }
+            ? {
+                ...(pron.value ? { ipa: pron.value } : {}),
+                word_audio_uri: pron.audio_uri,
+              }
             : { ipa: pron.value }
         const updated = await patchCurrent(patch)
+        if (updated) {
+          setIpaDraft(updated.selected_fields.ipa)
+        }
         if (pron.audio_uri && updated?.selected_fields.word_audio_uri) {
           playAudioUri(
             updated.selected_fields.word_audio_uri,
@@ -489,6 +548,28 @@ export default function App() {
     handlePlayWordAudio()
   }, [currentProposal, handlePlayWordAudio, playAudioUri])
 
+  const handleCloneProposal = useCallback(async () => {
+    if (!currentProposal || cloningProposal) return
+    const sourceId = currentProposal.proposal_id
+    const headword = currentProposal.selected_fields.headword
+    setCloningProposal(true)
+    try {
+      const cloned = await api.cloneProposal(sourceId, { reset_selection: true })
+      setQueue((prev) => {
+        const idx = prev.findIndex((item) => item.proposal_id === sourceId)
+        if (idx < 0) return [...prev, cloned]
+        const next = [...prev]
+        next.splice(idx + 1, 0, cloned)
+        return next
+      })
+      showToast(`已为「${headword}」拆出新卡并插入队列（紧随当前词后）`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '拆新卡失败', 'error')
+    } finally {
+      setCloningProposal(false)
+    }
+  }, [cloningProposal, currentProposal, showToast])
+
   const handleGenerateExamples = useCallback(async () => {
     if (!currentProposal || generatingExamples) return
     setGeneratingExamples(true)
@@ -545,15 +626,22 @@ export default function App() {
     setDefinitionError(false)
     const pid = currentProposal.proposal_id
     try {
+      const pendingPatch: Parameters<typeof api.patchProposal>[1] = {}
       if (definitionDraft !== currentProposal.selected_fields.definition) {
-        await api.patchProposal(pid, { definition: definitionDraft })
+        pendingPatch.definition = definitionDraft
+      }
+      if (ipaDraft !== currentProposal.selected_fields.ipa) {
+        pendingPatch.ipa = ipaDraft
+      }
+      if (Object.keys(pendingPatch).length > 0) {
+        await api.patchProposal(pid, pendingPatch)
       }
       const approved = await api.approveProposal(pid)
       advanceToNextReviewable(approved)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '确认失败', 'error')
     }
-  }, [advanceToNextReviewable, currentProposal, definitionDraft, showToast])
+  }, [advanceToNextReviewable, currentProposal, definitionDraft, ipaDraft, showToast])
 
   const handleSkip = useCallback(async () => {
     if (!currentProposal) return
@@ -625,7 +713,9 @@ export default function App() {
 
   const handleImported = useCallback(
     async (summary: IntakeSummary) => {
-      showToast(summary.message, summary.skipped_duplicate_count > 0 ? 'warn' : 'info')
+      const isWarn =
+        summary.skipped_duplicate_count > 0 || (summary.duplicate_warning_count ?? 0) > 0
+      showToast(summary.message, isWarn ? 'warn' : 'info')
       await refreshQueue()
     },
     [refreshQueue, showToast],
@@ -707,12 +797,16 @@ export default function App() {
         definitions: false,
         examples: false,
       }
-      const targetModules: OnDemandModule[] =
-        scope === 'all' ? ['pronunciations', 'definitions', 'examples'] : [scope]
+      const availForDict = (currentProposal.parser_trace.on_demand_available_fields?.[dictId] ?? [
+        'pronunciations',
+        'definitions',
+        'examples',
+      ]) as OnDemandModule[]
+      const targetModules: OnDemandModule[] = scope === 'all' ? availForDict : [scope]
 
       const isCurrentlyOn =
         scope === 'all'
-          ? prevMod.pronunciations || prevMod.definitions || prevMod.examples
+          ? availForDict.some((m) => prevMod[m])
           : prevMod[scope]
 
       if (!onDemandRollbackRef.current[pid]) {
@@ -825,27 +919,12 @@ export default function App() {
           void refreshRawHtmlFor(pid)
         }
 
-        if (targetModules.includes('definitions') && enrichRes.added_definitions.length > 0) {
-          const block = `[${enrichRes.dict_label}] ${enrichRes.added_definitions
-            .slice(0, 3)
-            .join('; ')}`
-          snap.definitionBefore = definitionDraft
-          snap.appendedDefinitionBlock = block
-          if (!definitionDraft.includes(block)) {
-            const nextDef = definitionDraft.trim() ? `${definitionDraft.trim()}\n${block}` : block
-            setDefinitionDraft(nextDef)
-            try {
-              await patchCurrent({ definition: nextDef })
-            } catch {
-              // Saved on blur/approve
-            }
-          }
-        }
-
         if (enrichRes.added_count > 0) {
-          showToast(
-            `已从「${enrichRes.dict_label}」补充 ${enrichRes.added_count} 条候选（再次点击可持久化撤回）`,
-          )
+          const defHint =
+            targetModules.includes('definitions') && enrichRes.added_definitions.length > 0
+              ? '（新释义已加入「结构化义项候选」，未覆盖当前编辑框）'
+              : '（再次点击可持久化撤回）'
+          showToast(`已从「${enrichRes.dict_label}」补充 ${enrichRes.added_count} 条候选${defHint}`)
         } else {
           showToast(`「${enrichRes.dict_label}」未查到新的补充候选`, 'warn')
         }
@@ -1036,6 +1115,7 @@ export default function App() {
           loading={loading}
           batchTotal={queue.length}
           approvedCount={approvedCount}
+          ipaDraft={ipaDraft}
           definitionDraft={definitionDraft}
           definitionError={definitionError}
           examplePage={examplePage}
@@ -1046,16 +1126,22 @@ export default function App() {
           onDemandModuleState={currentOnDemandState}
           playingTarget={playingTarget}
           generatingExamples={generatingExamples}
+          cloningProposal={cloningProposal}
           enrichingDictId={enrichingDictId}
           selectingExampleId={selectingExampleId}
+          siblingCardInfo={siblingCardInfo}
           rightPaneOpen={rightPaneOpen}
           ttsEngine={ttsEngine}
           ttsDefaultVoice={currentLangVoice}
+          onIpaChange={setIpaDraft}
+          onIpaBlur={handleIpaBlur}
+          onSelectIpaOnly={handleSelectIpaOnly}
           onDefinitionChange={(val) => {
             setDefinitionDraft(val)
             if (definitionError && val.trim()) setDefinitionError(false)
           }}
           onDefinitionBlur={handleDefinitionBlur}
+          onApplyStructuredDefinition={handleApplyStructuredDefinition}
           onSelectPronunciation={handleSelectPronunciation}
           onPlayWordAudio={handlePlayWordAudio}
           onSelectExample={handleSelectExample}
@@ -1066,6 +1152,7 @@ export default function App() {
             setExamplePage(0)
           }}
           onGenerateExamples={handleGenerateExamples}
+          onCloneProposal={handleCloneProposal}
           onEnrichOnDemand={handleEnrichOnDemand}
           onPreviewCustomTts={(text, voice) => void handlePreviewCustomTts(text, voice)}
           onApplyCustomExample={handleApplyCustomExample}

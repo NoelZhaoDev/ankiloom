@@ -26,6 +26,8 @@ CORE_COLUMNS = {"headword", "lang", "context_hint"}
 _PASTE_SOFT_SEP_RE = re.compile(r"[ \u00a0]{2,}|\u3000+")
 
 AnkiDedupChecker = Callable[[str, list[str]], Awaitable[set[str]]]
+AnkiCountChecker = Callable[[str, list[str]], Awaitable[dict[str, int]]]
+DedupModeResolver = Callable[[str], str]
 
 
 def _clean_cell(val: Any) -> str:
@@ -161,10 +163,14 @@ class IntakeService:
         *,
         default_lang: str = "en",
         anki_dedup_checker: AnkiDedupChecker | None = None,
+        anki_count_checker: AnkiCountChecker | None = None,
+        dedup_mode_resolver: DedupModeResolver | None = None,
     ) -> None:
         self.repo = repo
         self.default_lang = default_lang.strip().lower() or "en"
         self.anki_dedup_checker = anki_dedup_checker
+        self.anki_count_checker = anki_count_checker
+        self.dedup_mode_resolver = dedup_mode_resolver
 
     async def import_file(
         self,
@@ -249,9 +255,55 @@ class IntakeService:
             summary.message = "未检测到有效词条"
             return summary
 
+        mode_by_lang: dict[str, str] = {}
         known_by_lang: dict[str, set[str]] = {}
+        anki_counts_by_lang: dict[str, dict[str, int]] = {}
         used_offline_fallback = False
+        warn_offline = False
+
         for lang, hw_list in by_lang_headwords.items():
+            mode = (
+                self.dedup_mode_resolver(lang).strip().lower()
+                if self.dedup_mode_resolver is not None
+                else "strict"
+            )
+            if mode not in {"strict", "warn", "off"}:
+                mode = "strict"
+            mode_by_lang[lang] = mode
+
+            if mode == "off":
+                known_by_lang[lang] = set()
+                anki_counts_by_lang[lang] = {}
+                continue
+
+            if mode == "warn":
+                known_by_lang[lang] = set()
+                if self.anki_count_checker is not None:
+                    try:
+                        raw_counts = await self.anki_count_checker(lang, hw_list)
+                        anki_counts_by_lang[lang] = {
+                            normalize_headword(k): int(v)
+                            for k, v in raw_counts.items()
+                            if int(v) > 0
+                        }
+                    except AnkiOfflineError:
+                        warn_offline = True
+                        anki_counts_by_lang[lang] = {}
+                elif self.anki_dedup_checker is not None:
+                    try:
+                        remote_known = await self.anki_dedup_checker(lang, hw_list)
+                        anki_counts_by_lang[lang] = {
+                            normalize_headword(w): 1 for w in remote_known
+                        }
+                    except AnkiOfflineError:
+                        warn_offline = True
+                        anki_counts_by_lang[lang] = {}
+                else:
+                    anki_counts_by_lang[lang] = {}
+                continue
+
+            # mode == "strict" (default V1.2 SSOT contract)
+            anki_counts_by_lang[lang] = {}
             if self.anki_dedup_checker is None:
                 known_by_lang[lang] = await self.repo.get_known_headwords(lang)
                 continue
@@ -276,12 +328,19 @@ class IntakeService:
 
         for lang, item, hw_norm in valid_items:
             hw_clean = item.headword.strip()
-            if hw_norm in known_by_lang[lang] or (lang, hw_norm) in seen_in_batch:
-                summary.skipped_duplicate_count += 1
-                summary.skipped_duplicates.append(hw_clean)
-                continue
+            mode = mode_by_lang[lang]
+            if mode == "strict":
+                if hw_norm in known_by_lang[lang] or (lang, hw_norm) in seen_in_batch:
+                    summary.skipped_duplicate_count += 1
+                    summary.skipped_duplicates.append(hw_clean)
+                    continue
+                seen_in_batch.add((lang, hw_norm))
 
-            seen_in_batch.add((lang, hw_norm))
+            existing_cnt = anki_counts_by_lang.get(lang, {}).get(hw_norm, 0)
+            if mode == "warn" and existing_cnt > 0:
+                summary.duplicate_warning_count += 1
+                summary.duplicate_warnings.append(hw_clean)
+
             proposal = CardProposal(
                 mode=ProposalMode.CREATE,
                 lang=lang,
@@ -289,6 +348,7 @@ class IntakeService:
                 status=ProposalStatus.PENDING,
                 raw_row=dict(item.raw_row),
                 selected_fields=SelectedFields(headword=hw_clean),
+                existing_anki_count=existing_cnt,
             )
             to_create.append(proposal)
 
@@ -302,10 +362,16 @@ class IntakeService:
             summary.message = (
                 f"导入 {summary.imported_count} 词，自动跳过 {summary.skipped_duplicate_count} 个重复词"
             )
+        elif summary.duplicate_warning_count > 0:
+            summary.message = (
+                f"成功导入 {summary.imported_count} 词（其中 {summary.duplicate_warning_count} 词在 Anki 已有同词头卡片，审卡时将提示）"
+            )
         else:
             summary.message = f"成功导入 {summary.imported_count} 词"
 
         if used_offline_fallback:
             summary.message += "（Anki 离线，已按本地历史记录去重）"
+        elif warn_offline:
+            summary.message += "（Anki 离线，暂未统计已有同词头卡片数）"
 
         return summary

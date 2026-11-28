@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CopyPlus,
   FastForward,
   Layers,
   Loader2,
@@ -25,6 +26,7 @@ import type {
 import type { ExampleSortMode } from '../utils/exampleSort'
 import { getSourceColorStyle } from '../utils/sourceColors'
 import { buildClientTtsUri, getVoiceOptionsForLang } from '../utils/ttsPreview'
+import { DefinitionBuilder } from './DefinitionBuilder'
 
 export type OnDemandModule = 'pronunciations' | 'definitions' | 'examples'
 
@@ -39,6 +41,7 @@ interface ReviewStageProps {
   loading: boolean
   batchTotal: number
   approvedCount: number
+  ipaDraft: string
   definitionDraft: string
   definitionError: boolean
   examplePage: number
@@ -49,13 +52,19 @@ interface ReviewStageProps {
   onDemandModuleState: Record<string, OnDemandDictModuleState>
   playingTarget: string | null
   generatingExamples: boolean
+  cloningProposal: boolean
   enrichingDictId: string | null
   selectingExampleId: string | null
+  siblingCardInfo: { index: number; total: number }
   rightPaneOpen: boolean
   ttsEngine: string
   ttsDefaultVoice: string
+  onIpaChange: (val: string) => void
+  onIpaBlur: () => void
+  onSelectIpaOnly: (ipa: string) => void
   onDefinitionChange: (val: string) => void
   onDefinitionBlur: () => void
+  onApplyStructuredDefinition: (val: string) => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
   onPlayWordAudio: () => void
   onSelectExample: (ex: ExampleCandidate) => void
@@ -63,6 +72,7 @@ interface ReviewStageProps {
   onExamplePageChange: (page: number) => void
   onExampleSortModeChange: (mode: ExampleSortMode) => void
   onGenerateExamples: () => void
+  onCloneProposal: () => void
   onEnrichOnDemand: (dictId: string, scope?: OnDemandModule | 'all') => void
   onPreviewCustomTts: (text: string, voice: string) => void
   onApplyCustomExample: (payload: {
@@ -93,6 +103,7 @@ export function ReviewStage({
   loading,
   batchTotal,
   approvedCount,
+  ipaDraft,
   definitionDraft,
   definitionError,
   examplePage,
@@ -103,13 +114,19 @@ export function ReviewStage({
   onDemandModuleState,
   playingTarget,
   generatingExamples,
+  cloningProposal,
   enrichingDictId,
   selectingExampleId,
+  siblingCardInfo,
   rightPaneOpen,
   ttsEngine,
   ttsDefaultVoice,
+  onIpaChange,
+  onIpaBlur,
+  onSelectIpaOnly,
   onDefinitionChange,
   onDefinitionBlur,
+  onApplyStructuredDefinition,
   onSelectPronunciation,
   onPlayWordAudio,
   onSelectExample,
@@ -117,6 +134,7 @@ export function ReviewStage({
   onExamplePageChange,
   onExampleSortModeChange,
   onGenerateExamples,
+  onCloneProposal,
   onEnrichOnDemand,
   onPreviewCustomTts,
   onApplyCustomExample,
@@ -201,6 +219,14 @@ export function ReviewStage({
   )
 
   const onDemandDicts = proposal.available_on_demand_dicts ?? []
+  const onDemandAvailMap = proposal.parser_trace.on_demand_available_fields ?? {}
+  const getAvailModulesForDict = (dictId: string): OnDemandModule[] => {
+    const raw = onDemandAvailMap[dictId]
+    if (Array.isArray(raw) && raw.length > 0) {
+      return raw as OnDemandModule[]
+    }
+    return ['pronunciations', 'definitions', 'examples']
+  }
   const voiceOptions = getVoiceOptionsForLang(proposal.lang, ttsDefaultVoice)
 
   const selectedMatchesAnyCandidate = displayedExamples.some(
@@ -242,10 +268,11 @@ export function ReviewStage({
   }
 
   const renderModuleQuickToggles = (scope: OnDemandModule) => {
-    if (onDemandDicts.length === 0) return null
+    const scopedDicts = onDemandDicts.filter((d) => getAvailModulesForDict(d.id).includes(scope))
+    if (scopedDicts.length === 0) return null
     return (
       <div className="flex flex-wrap items-center gap-1">
-        {onDemandDicts.map((dictOpt) => {
+        {scopedDicts.map((dictOpt) => {
           const modState = onDemandModuleState[dictOpt.id]
           const isActive = modState ? modState[scope] : dictOpt.triggered
           const isBusy = enrichingDictId === dictOpt.id
@@ -389,6 +416,21 @@ export function ReviewStage({
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
+                disabled={cloningProposal}
+                onClick={onCloneProposal}
+                title="同词头拆新卡：复用已缓存词典候选池，插入队列制作第二张卡片"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 hover:text-stone-900 dark:hover:text-stone-100 disabled:opacity-50 transition cursor-pointer"
+              >
+                {cloningProposal ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CopyPlus className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">拆新卡</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onPlayWordAudio}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   playingTarget === 'word'
@@ -418,79 +460,210 @@ export function ReviewStage({
             </div>
           </div>
 
-          {/* Pronunciations Header + Color-Coded IPA / Accent Switcher */}
-          <div className="space-y-2 pt-0.5">
-            {onDemandDicts.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-stone-400 dark:text-stone-500">
-                  音标与发音候选
-                </span>
-                {renderModuleQuickToggles('pronunciations')}
+          {/* Multi-card / Existing Anki Headword Notice */}
+          {((proposal.existing_anki_count ?? 0) > 0 || siblingCardInfo.total > 1) && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/60 dark:bg-indigo-950/35 px-3 py-1.5 text-[11px] text-indigo-800 dark:text-indigo-200">
+              <Layers className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                {(proposal.existing_anki_count ?? 0) > 0 && (
+                  <span>
+                    Anki 中已有 <strong>{proposal.existing_anki_count}</strong> 张「
+                    {proposal.selected_fields.headword}」卡片
+                  </span>
+                )}
+                {siblingCardInfo.total > 1 && (
+                  <span>
+                    本批队列共 <strong>{siblingCardInfo.total}</strong> 张同词头卡片（第{' '}
+                    {siblingCardInfo.index}/{siblingCardInfo.total} 张）
+                  </span>
+                )}
               </div>
-            )}
+            </div>
+          )}
+
+          {/* Pronunciations Header + Inline IPA Tweaker + Grouped Color-Coded IPA / Accent Switcher */}
+          <div className="space-y-2 pt-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-[11px] font-medium text-stone-400 dark:text-stone-500 shrink-0">
+                  音标 / 发音
+                </span>
+                <input
+                  type="text"
+                  aria-label="当前音标 IPA"
+                  value={ipaDraft}
+                  onChange={(e) => onIpaChange(e.target.value)}
+                  onBlur={onIpaBlur}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+                      e.currentTarget.blur()
+                    }
+                  }}
+                  placeholder="手改音标 / IPA..."
+                  className="w-44 sm:w-56 rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50/70 dark:bg-stone-950/60 px-2 py-0.5 font-mono text-xs text-stone-800 dark:text-stone-100 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:border-stone-400 dark:focus:border-stone-500 focus:bg-white dark:focus:bg-stone-950 focus:outline-none transition"
+                />
+              </div>
+              {renderModuleQuickToggles('pronunciations')}
+            </div>
 
             <div className="flex flex-wrap items-center gap-2">
               {displayedPronunciations.length > 0 ? (
                 (() => {
-                  const visibleProns = displayedPronunciations.slice(0, 12)
-                  const hasExactMatch = visibleProns.some(
-                    (p) =>
-                      p.value === proposal.selected_fields.ipa &&
-                      (p.audio_uri ?? null) === (proposal.selected_fields.word_audio_uri ?? null),
-                  )
-                  return visibleProns.map((pron, idx) => {
-                    const isSelected = hasExactMatch
-                      ? pron.value === proposal.selected_fields.ipa &&
-                        (pron.audio_uri ?? null) ===
-                          (proposal.selected_fields.word_audio_uri ?? null)
-                      : Boolean(pron.value) &&
-                        pron.value === proposal.selected_fields.ipa &&
-                        !pron.audio_uri
+                  // Group identical (source_dict, ipa value) entries sharing UK/US audios into one clean pill
+                  const groups: {
+                    key: string
+                    sourceId: string
+                    sourceBadge: string
+                    value: string
+                    items: PronunciationCandidate[]
+                  }[] = []
+                  const groupIndexByKey = new Map<string, number>()
+
+                  for (const pron of displayedPronunciations) {
                     const sourceId = pron.source_dict || pron.source
                     const sourceBadge = pron.source_label || sourceId
-                    const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
+                    const val = pron.value.trim()
+                    const groupKey = val ? `${sourceId}::${val}` : `${sourceId}::__audio_${groups.length}`
+                    const existingIdx = groupIndexByKey.get(groupKey)
+                    if (existingIdx !== undefined) {
+                      groups[existingIdx].items.push(pron)
+                    } else if (groups.length < 12) {
+                      groupIndexByKey.set(groupKey, groups.length)
+                      groups.push({
+                        key: groupKey,
+                        sourceId,
+                        sourceBadge,
+                        value: val,
+                        items: [pron],
+                      })
+                    }
+                  }
+
+                  const selectedAudio = proposal.selected_fields.word_audio_uri ?? null
+                  const selectedIpa = proposal.selected_fields.ipa
+
+                  return groups.map((group, gIdx) => {
+                    const colorStyle = getSourceColorStyle(group.sourceId, orderedSourceIds)
+                    const hasMultipleAudios = group.items.length > 1
+
+                    if (!hasMultipleAudios) {
+                      const pron = group.items[0]
+                      const exactMatch =
+                        pron.value === selectedIpa &&
+                        (pron.audio_uri ?? null) === selectedAudio
+                      const ipaOnlyMatch =
+                        !pron.audio_uri && Boolean(pron.value) && pron.value === selectedIpa
+                      const audioOnlyMatch =
+                        !pron.value && Boolean(pron.audio_uri) && pron.audio_uri === selectedAudio
+                      const isSelected = exactMatch || ipaOnlyMatch || audioOnlyMatch
+
+                      return (
+                        <button
+                          key={`${group.key}-${gIdx}`}
+                          type="button"
+                          onClick={() => onSelectPronunciation(pron)}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                            isSelected
+                              ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
+                              : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
+                          }`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
+                          {pron.variant && (
+                            <span
+                              className={`text-[10px] font-mono uppercase ${
+                                isSelected
+                                  ? 'text-stone-300 dark:text-stone-600'
+                                  : 'text-stone-400 dark:text-stone-500'
+                              }`}
+                            >
+                              {pron.variant}
+                            </span>
+                          )}
+                          <span className="font-mono">{pron.value || '(发音)'}</span>
+                          {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
+                          {group.sourceBadge && (
+                            <span
+                              className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                                isSelected ? colorStyle.selectedBadge : colorStyle.badge
+                              }`}
+                            >
+                              {group.sourceBadge}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    }
+
+                    // Multi-audio shared-IPA pill (e.g. UK + US sharing `/ˈrekɔːd $ -ərd/`): single IPA + accent audio buttons
+                    const ipaSelected = Boolean(group.value) && group.value === selectedIpa
+                    const anyAudioSelected = group.items.some(
+                      (item) => item.audio_uri !== null && item.audio_uri === selectedAudio,
+                    )
 
                     return (
-                      <button
-                        key={`${sourceId}-${idx}`}
-                        type="button"
-                        onClick={() => onSelectPronunciation(pron)}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
-                          isSelected
-                            ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950 shadow-xs'
-                            : `bg-stone-50 dark:bg-stone-800/80 text-stone-700 dark:text-stone-200 ${colorStyle.chipBorder}`
+                      <div
+                        key={`${group.key}-${gIdx}`}
+                        className={`inline-flex flex-wrap items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition ${
+                          anyAudioSelected || ipaSelected
+                            ? 'border-stone-900 dark:border-stone-200 bg-white dark:bg-stone-900 ring-1 ring-stone-900/15 dark:ring-stone-100/20 shadow-2xs'
+                            : `bg-stone-50 dark:bg-stone-800/80 ${colorStyle.chipBorder}`
                         }`}
                       >
-                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
-                        {pron.variant && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectIpaOnly(group.value)}
+                          title="点击仅采用此音标文本（保留当前已选发音音频）"
+                          className={`inline-flex items-center gap-1.5 py-0.5 font-mono transition cursor-pointer ${
+                            ipaSelected
+                              ? 'font-semibold text-stone-950 dark:text-stone-50'
+                              : 'text-stone-700 dark:text-stone-200 hover:text-stone-950 dark:hover:text-white'
+                          }`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${colorStyle.dot}`} />
+                          <span>{group.value}</span>
+                        </button>
+
+                        <div className="inline-flex items-center gap-1 pl-0.5">
+                          {group.items.map((cand, aIdx) => {
+                            const audioActive =
+                              cand.audio_uri !== null && cand.audio_uri === selectedAudio
+                            const label = cand.variant
+                              ? cand.variant.toUpperCase()
+                              : `#${aIdx + 1}`
+                            return (
+                              <button
+                                key={`${group.key}-a-${aIdx}`}
+                                type="button"
+                                onClick={() => onSelectPronunciation(cand)}
+                                title={`选择并播放 ${label} 发音`}
+                                className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-mono font-medium transition cursor-pointer ${
+                                  audioActive
+                                    ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-950'
+                                    : 'bg-stone-200/75 dark:bg-stone-700/80 text-stone-700 dark:text-stone-200 hover:bg-stone-300 dark:hover:bg-stone-600'
+                                }`}
+                              >
+                                <span>{label}</span>
+                                <Volume2 className="h-2.5 w-2.5" />
+                              </button>
+                            )
+                          })}
+                        </div>
+
+                        {group.sourceBadge && (
                           <span
-                            className={`text-[10px] font-mono uppercase ${
-                              isSelected
-                                ? 'text-stone-300 dark:text-stone-600'
-                                : 'text-stone-400 dark:text-stone-500'
-                            }`}
+                            className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${colorStyle.badge}`}
                           >
-                            {pron.variant}
+                            {group.sourceBadge}
                           </span>
                         )}
-                        <span className="font-mono">{pron.value || '(发音)'}</span>
-                        {pron.audio_uri && <Volume2 className="h-3 w-3 opacity-75" />}
-                        {sourceBadge && (
-                          <span
-                            className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${
-                              isSelected ? colorStyle.selectedBadge : colorStyle.badge
-                            }`}
-                          >
-                            {sourceBadge}
-                          </span>
-                        )}
-                      </button>
+                      </div>
                     )
                   })
                 })()
               ) : (
                 <span className="text-xs font-mono text-stone-400 dark:text-stone-500">
-                  {proposal.selected_fields.ipa || '暂无音标候选'}
+                  {ipaDraft || '暂无音标候选，可直接在上方输入框手填'}
                 </span>
               )}
             </div>
@@ -505,15 +678,18 @@ export function ReviewStage({
                 按需补充
               </span>
               {onDemandDicts.map((dictOpt) => {
+                const availMods = getAvailModulesForDict(dictOpt.id)
                 const modState = onDemandModuleState[dictOpt.id] ?? {
-                  pronunciations: dictOpt.triggered,
-                  definitions: dictOpt.triggered,
-                  examples: dictOpt.triggered,
+                  pronunciations: dictOpt.triggered && availMods.includes('pronunciations'),
+                  definitions: dictOpt.triggered && availMods.includes('definitions'),
+                  examples: dictOpt.triggered && availMods.includes('examples'),
                 }
-                const anyActive =
-                  modState.pronunciations || modState.definitions || modState.examples
+                const anyActive = availMods.some((m) => modState[m])
                 const isLoadingDict = enrichingDictId === dictOpt.id
                 const colorStyle = getSourceColorStyle(dictOpt.id, orderedSourceIds)
+                const visibleModuleButtons = MODULE_LABELS.filter((m) =>
+                  availMods.includes(m.key),
+                )
 
                 return (
                   <div
@@ -530,8 +706,8 @@ export function ReviewStage({
                       onClick={() => onEnrichOnDemand(dictOpt.id, 'all')}
                       title={
                         anyActive
-                          ? `点击取消「${dictOpt.label}」全部补充并回退`
-                          : `点击从「${dictOpt.label}」补充全部模块`
+                          ? `点击取消「${dictOpt.label}」全部按需补充并回退`
+                          : `点击从「${dictOpt.label}」补充已配置按需模块`
                       }
                       className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
                         anyActive
@@ -550,7 +726,7 @@ export function ReviewStage({
                     </button>
 
                     <div className="inline-flex items-center gap-0.5 pl-0.5 pr-0.5">
-                      {MODULE_LABELS.map((m) => {
+                      {visibleModuleButtons.map((m) => {
                         const modActive = modState[m.key]
                         return (
                           <button
@@ -600,6 +776,15 @@ export function ReviewStage({
               编辑时屏蔽单字母热键 · <span className="font-mono">⌘+Enter</span> 全局放行
             </span>
           </div>
+          <DefinitionBuilder
+            proposalId={proposal.proposal_id}
+            definitionItems={proposal.candidates.definition_items}
+            legacyDefinitions={proposal.candidates.definitions}
+            orderedSourceIds={orderedSourceIds}
+            currentDraft={definitionDraft}
+            onApplyDefinition={onApplyStructuredDefinition}
+            onOpenRawHtml={onToggleRightPane}
+          />
           <textarea
             id="ankiloom-def-input"
             rows={5}

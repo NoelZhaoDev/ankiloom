@@ -2,6 +2,9 @@ export type ProposalMode = 'create' | 'reloom'
 export type ProposalStatus = 'PENDING' | 'ENRICHED' | 'APPROVED' | 'SYNCED' | 'SKIPPED' | 'ERROR'
 export type DictTier = 'L1_JSON' | 'L2_CSS' | 'L3_LLM'
 export type TriggerMode = 'always' | 'fallback' | 'on_demand'
+export type ModuleMode = 'always' | 'fallback' | 'on_demand' | 'off'
+export type ModuleKey = 'ipa' | 'word_audio' | 'definition' | 'examples'
+export type DedupMode = 'strict' | 'warn' | 'off'
 
 export interface PronunciationCandidate {
   system: string
@@ -42,7 +45,11 @@ export interface SelectedFields {
 }
 
 export interface DefinitionCandidate {
+  id?: string
   text: string
+  pos?: string | null
+  original_text?: string | null
+  translation?: string | null
   source: string
   source_dict?: string
   source_label?: string
@@ -56,6 +63,7 @@ export interface ParserTrace {
   sources_used?: string[]
   pending_l3_dicts?: string[]
   on_demand_fields?: Record<string, string[]>
+  on_demand_available_fields?: Record<string, string[]>
 }
 
 export interface CardProposal {
@@ -78,6 +86,8 @@ export interface CardProposal {
   raw_html_refs: { dict_id: string; entry_key: string }[]
   available_on_demand_dicts?: OnDemandDictInfo[]
   parser_trace: ParserTrace
+  existing_anki_count?: number
+  allow_duplicate_push?: boolean
   error_code: string | null
   error_message: string | null
 }
@@ -111,6 +121,8 @@ export interface IntakeSummary {
   skipped_duplicate_count: number
   skipped_empty_count: number
   skipped_duplicates: string[]
+  duplicate_warning_count?: number
+  duplicate_warnings?: string[]
   proposal_ids: string[]
   error_code: string | null
   message: string
@@ -172,6 +184,7 @@ export interface DictionarySourceConfig {
   enabled: boolean
   tier: DictTier
   trigger_mode: TriggerMode
+  module_modes?: Partial<Record<ModuleKey, ModuleMode>>
   fallback_when: string[]
   raw_sqlite_path: string
   parser_version: string
@@ -228,6 +241,19 @@ export interface SanitizedAppConfig {
     auto_generate_on_select: boolean
   }
   dictionaries: Record<string, LanguageDictionariesConfig>
+  anki?: {
+    mappings?: Record<
+      string,
+      {
+        deck?: string
+        note_type?: string
+        dedup_field?: string
+        headword_field?: string | null
+        dedup_mode?: DedupMode
+        allow_duplicate?: boolean | null
+      }
+    >
+  }
 }
 
 export interface ConfigValidationDetail {
@@ -310,6 +336,16 @@ export const api = {
 
   reaggregateProposal: (id: string) =>
     requestJson<CardProposal>(`/api/proposals/${id}/reaggregate`, { method: 'POST' }),
+
+  cloneProposal: (
+    id: string,
+    payload?: { context_hint?: string | null; reset_selection?: boolean },
+  ) =>
+    requestJson<CardProposal>(`/api/proposals/${id}/clone`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? { reset_selection: true }),
+    }),
 
   deleteProposal: (id: string) =>
     requestJson<{ deleted: boolean; proposal_id: string }>(`/api/proposals/${id}`, {
@@ -469,6 +505,16 @@ export const api = {
       default_engine?: string
       auto_generate_on_select?: boolean
       voices?: Record<string, string>
+    }
+    anki?: {
+      mappings?: Record<
+        string,
+        {
+          dedup_mode?: DedupMode
+          allow_duplicate?: boolean | null
+          headword_field?: string | null
+        }
+      >
     }
   }) =>
     requestJson<SanitizedAppConfig>('/api/config', {

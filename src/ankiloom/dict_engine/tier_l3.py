@@ -11,6 +11,7 @@ from ankiloom.dict_engine.tier_l1 import ParsedDictEntry
 from ankiloom.dict_engine.tier_l2 import sound_href_to_mdd_uri
 from ankiloom.llm.client import LLMClient, LLMFormatError, LLMRequestError
 from ankiloom.models import (
+    DefinitionCandidate,
     ErrorCode,
     ExampleCandidate,
     ParserTier,
@@ -133,6 +134,9 @@ class L3LlmParser:
                 resolved_key=resolved_key,
                 pronunciations=[],
                 definitions=fallback_defs,
+                definition_items=[
+                    DefinitionCandidate(text=d, source=source.id) for d in fallback_defs
+                ],
                 examples=[],
                 raw_html_ref=RawHtmlRef(dict_id=source.id, entry_key=resolved_key),
                 warnings=warnings,
@@ -169,12 +173,16 @@ class L3LlmParser:
                 )
             )
 
+        cleaned_defs = [d.strip() for d in payload.definitions if d.strip()]
         return ParsedDictEntry(
             dict_id=source.id,
             tier=ParserTier.L3_LLM,
             resolved_key=resolved_key,
             pronunciations=pronunciations,
-            definitions=[d.strip() for d in payload.definitions if d.strip()],
+            definitions=cleaned_defs,
+            definition_items=[
+                DefinitionCandidate(text=d, source=source.id) for d in cleaned_defs
+            ],
             examples=examples,
             raw_html_ref=RawHtmlRef(dict_id=source.id, entry_key=resolved_key),
             warnings=warnings,

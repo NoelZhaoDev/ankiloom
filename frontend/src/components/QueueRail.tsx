@@ -104,6 +104,25 @@ export function QueueRail({
     [hideSkipped, items],
   )
 
+  const duplicateOrdinals = useMemo(() => {
+    const groups = new Map<string, string[]>()
+    for (const item of items) {
+      const key = `${item.lang.trim().toLowerCase()}::${item.selected_fields.headword
+        .trim()
+        .toLowerCase()}`
+      const arr = groups.get(key)
+      if (arr) arr.push(item.proposal_id)
+      else groups.set(key, [item.proposal_id])
+    }
+    const map = new Map<string, { index: number; total: number }>()
+    for (const ids of groups.values()) {
+      if (ids.length > 1) {
+        ids.forEach((pid, idx) => map.set(pid, { index: idx + 1, total: ids.length }))
+      }
+    }
+    return map
+  }, [items])
+
   if (!open) {
     return null
   }
@@ -221,6 +240,7 @@ export function QueueRail({
             const isActive = item.proposal_id === activeProposalId
             const meta = statusMeta(item.status)
             const isDoneState = item.status === 'APPROVED' || item.status === 'SKIPPED'
+            const dupOrd = duplicateOrdinals.get(item.proposal_id)
 
             return (
               <div
@@ -258,6 +278,18 @@ export function QueueRail({
                         {item.selected_fields.headword}
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
+                        {dupOrd && (
+                          <span
+                            title="同词头多卡序号"
+                            className={`rounded px-1 py-0.2 text-[9px] font-mono font-medium ${
+                              isActive
+                                ? 'bg-white/20 text-white dark:bg-stone-900/15 dark:text-stone-900'
+                                : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300'
+                            }`}
+                          >
+                            {dupOrd.index}/{dupOrd.total}
+                          </span>
+                        )}
                         {item.mode === 'reloom' && (
                           <Flag
                             className={`h-2.5 w-2.5 ${
@@ -284,7 +316,12 @@ export function QueueRail({
                             : 'text-stone-400 dark:text-stone-500'
                         }`}
                       >
-                        {item.context_hint || item.selected_fields.ipa || item.lang.toUpperCase()}
+                        {item.context_hint ||
+                          (dupOrd && item.selected_fields.definition
+                            ? item.selected_fields.definition
+                            : null) ||
+                          item.selected_fields.ipa ||
+                          item.lang.toUpperCase()}
                       </span>
                       <span
                         className={`text-[10px] shrink-0 font-medium ${
