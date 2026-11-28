@@ -1,12 +1,12 @@
-# AnkiLoom 单容器部署编排（同时支持「桌面 AnkiConnect 模式」与「云端/移动端 APKG 模式」）
+# AnkiLoom 单容器部署编排（默认智能 hybrid：Anki 在线直推，离线自动切换 APKG 导出）
 #
 # 快速启动：
 #   1. cp .env.example .env && cp config.template.yaml config.local.yaml
-#   2. 按需在 .env 中设置：
-#      - 桌面直推模式：ANKILOOM_DELIVERY_MODE=ankiconnect（配合 host.docker.internal:8765）
-#      - 云端/移动模式：ANKILOOM_DELIVERY_MODE=apkg
-#        * 公网 HTTPS 暴露时，务必设置强口令 ANKILOOM_API_TOKEN=your_strong_secret
-#        * 仅限 Tailscale / WireGuard / 局域网访问时，可留空 ANKILOOM_API_TOKEN 免密直连
+#   2. 按需在 .env 中配置（均可选）：
+#      - ANKILOOM_DELIVERY_MODE 留空时默认读取 config.local.yaml（推荐 hybrid）；
+#        纯云端/NAS 不连桌面 Anki 可设为 ANKILOOM_DELIVERY_MODE=apkg
+#      - 公网 HTTPS 暴露时，务必设置强口令 ANKILOOM_API_TOKEN=your_strong_secret
+#      - 仅限 Tailscale / WireGuard / 局域网访问时，可留空 ANKILOOM_API_TOKEN 免密直连
 #   3. docker compose up -d --build
 #
 # 详尽部署与 iOS 快捷指令接入说明见 docs/docker-and-mobile.md
@@ -35,9 +35,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      # 持久化工作台状态、缓存、已构建词典 SQLite 与导出的 .apkg 历史包
+      # 持久化工作台状态、缓存、已构建词典 SQLite、模板 schema 缓存与导出的 .apkg 历史包
       - ./data:/app/data
       # 挂载本地私有配置（支持在网页右侧配置抽屉直接修改并原子落盘热重载）
       - ./config.local.yaml:/app/config.local.yaml
-      # 可选：若词典配置了 assets_dir（配套 CSS/JS/图片），取消下方注释按只读挂载
-      - ./RealDict:/app/RealDict:ro
+      # 可选：若词典配置了 assets_dir（配套 CSS/JS/图片），将本地词典目录按只读挂载并取消下方注释
+      # - ./my_dicts:/app/my_dicts:ro

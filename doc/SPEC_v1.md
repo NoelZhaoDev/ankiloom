@@ -1,8 +1,8 @@
-# AnkiLoom V1.2 系统设计规范（Spec）
+# AnkiLoom V1.6 系统设计规范（Spec）
 
 > **给编码 Agent 的协作指令（How to use this Spec）**：
-> 本文档定义了 `AnkiLoom`（V1 基线 + V1.1 多源词典调度与侧滑配置抽屉 + V1.2 桌面优先三栏响应式工作台、声明式 YAML 变换原语、逃生舱配套资源与自定义 Anki 实景预览）的产品边界、数据主权原则、核心契约与验收红线，**不预设具体代码实现**。
-> 请先通读本文档与根目录的 `AGENTS.md`，在编写业务代码前自主拟定**分阶段实施计划（目录骨架、模块划分、依赖清单与验收命令）**，经人类确认后按里程碑推进。凡标注“明确排除”或“严禁”的条款均为硬性约束，禁止自行扩展。
+> 本文档定义了 `AnkiLoom`（V1–V1.6：本地多词典聚合工作台、声明式 YAML 变换原语、逃生舱配套资源、结构化义项与例句联动、独立 `pos` 与声明式自维护字段、双通道 `.apkg`/随手投递 API/可选门禁，以及 V1.6 智能 `hybrid` 输出通道、统一 `ModelSchemaResolver` 与傻瓜化 CLI 快捷命令）的产品边界、数据主权原则、核心契约与验收红线。
+> 请先通读本文档与根目录的 `AGENTS.md`，在编写业务代码前拟定**分阶段实施计划（改动文件清单与验收命令）**，经人类确认后按里程碑推进。凡标注“明确排除”或“严禁”的条款均为硬性约束，禁止自行扩展。
 
 ---
 
@@ -207,17 +207,20 @@ parser_trace:
 * **默认预填（`selected_fields`）字段级择优**：
   * `ipa`、`word_audio_uri`、`definition`、`example_text` 四个槽位各自独立按 `field_priority` 瀑布流取首个非空命中值（不覆盖已存在的人工编辑）。
 
-### 5.3 `config.local.yaml` 核心契约（V1.2，延续 V1.1 分语种结构，废弃 V1 扁平格式）
+### 5.3 `config.local.yaml` 核心契约（V1.6，延续分语种结构，废弃 V1 扁平格式）
 
-> **兼容与废弃说明**：V1 扁平字段 `dictionaries.sources` 与 `dictionaries.priority_by_lang` 已彻底废弃，遇旧键返回 Schema 校验错误；V1.2 在 V1.1 基础上纯增量扩展 `field_transforms`、`example_sort_mode`、`assets_dir`/`css_files`/`js_files` 与 `anki.mappings.<lang>.preview`，100% 向下兼容 V1.1 配置。
+> **兼容与废弃说明**：V1 扁平字段 `dictionaries.sources` 与 `dictionaries.priority_by_lang` 已彻底废弃，遇旧键返回 Schema 校验错误；V1.6 默认 `anki.delivery_mode: "hybrid"`，新增 `storage.anki_schema_cache_dir`、`storage.dict_dir`，向下兼容 V1.1–V1.5 合法配置。
 
 ```yaml
-version: "1.2"
+version: "1.6"
 
 storage:
-  default_intake_path: "/path/to/inbox.xlsx"
-  intake_sheet_name: "Inbox"
-  snapshot_export_dir: "./data/snapshots"       # 导出快照默认目录，网页端导出时可临时指定其他目录
+  default_intake_path: null
+  intake_sheet_name: null
+  dict_dir: "./my_dicts"                        # V1.6 由 `ankiloom setup` 自动记录的词典根目录
+  snapshot_export_dir: "./data/snapshots"
+  apkg_export_dir: "./data/exports"
+  anki_schema_cache_dir: "./data/anki_schema"   # V1.6 真实 Anki 模板自动缓存与 anki-schema 固化目录
   sqlite_state_db: "./data/workbench.db"
   sqlite_dict_cache_db: "./data/dict_cache.db"
   tts_cache_dir: "./data/tts_cache"
@@ -227,6 +230,12 @@ runtime:
   default_lang: "en"
   prefetch_window: 3
   background_concurrency: 2
+  host: "127.0.0.1"
+  port: 8766
+
+auth:
+  api_token: "${ANKILOOM_API_TOKEN:-}"
+  cookie_max_age_days: 30
 
 llm:
   default_provider: "local_ollama"
@@ -238,7 +247,7 @@ llm:
       timeout_sec: 30
       max_retries: 2
       supports_json_schema: true
-      warmup_on_startup: true
+      warmup_on_startup: false
       extra_body:
         keep_alive: "20m"
     cloud_fast:
@@ -264,30 +273,30 @@ dictionaries:
   en:
     example_sort_mode: "interleave"             # by_priority（默认）| interleave（多词典轮询混排）
     sources:
-      - id: "ldoce6"
-        label: "朗文 6"
+      - id: "en_learner"
+        label: "双解学习词典"
         enabled: true
         tier: "L2_CSS"
         trigger_mode: "always"
-        raw_sqlite_path: "./data/dicts/ldoce6.sqlite"
-        assets_dir: "./RealDict/LDOCE6EC"       # V1.2 可选：逃生舱加载配套 CSS/JS/图片资源
-        css_files: []                           # 留空自动发现 assets_dir 下全部 .css
-        js_files: []                            # 留空自动发现 assets_dir 下全部 .js
+        raw_sqlite_path: "./data/dicts/en_learner.sqlite"
+        assets_dir: "./my_dicts/en/en_learner"  # 可选：逃生舱加载配套 CSS/JS/图片资源
+        css_files: []
+        js_files: []
         parser_version: "1.0.0"
         selectors: { ... }
-        field_transforms:                       # V1.2 可选：声明式提取合并与正则清洗原语
+        field_transforms:
           ipa:
-            multi_match: "split"                # split（默认）| join
+            multi_match: "split"
             join_with: " "
-            inherit_previous: true              # 子块仅有音频无音标时沿用同词条上一个有效音标
+            inherit_previous: true
+            exclude_selectors: []
             regex_rules: []
-      - id: "cepd18"
-        label: "剑桥发音 18"
+      - id: "en_pron_guide"
+        label: "专项发音词典"
         enabled: true
         tier: "L2_CSS"
         trigger_mode: "on_demand"
-        raw_sqlite_path: "./data/dicts/cepd18.sqlite"
-        assets_dir: "./RealDict/cepd18"
+        raw_sqlite_path: "./data/dicts/en_pron_guide.sqlite"
         selectors: { ... }
         field_transforms:
           ipa:
@@ -296,10 +305,10 @@ dictionaries:
               - pattern: "^(?!/)(.+?)(?<!/)$"
                 replace: "/\\1/"
     field_priority:
-      ipa: ["cepd18", "ldoce6"]
-      word_audio: ["cepd18", "ldoce6"]
-      definition: ["ldoce6"]
-      examples: ["ldoce6"]
+      ipa: ["en_pron_guide", "en_learner"]
+      word_audio: ["en_pron_guide", "en_learner"]
+      definition: ["en_learner"]
+      examples: ["en_learner"]
   ja:
     sources: []
     field_priority:
@@ -309,47 +318,41 @@ dictionaries:
       examples: []
 
 anki:
+  delivery_mode: "hybrid"                       # V1.6 默认 hybrid（在线直推、离线 APKG）| ankiconnect | apkg
+  apkg_history_limit: 20
   connect_url: "http://127.0.0.1:8765"
   api_version: 6
   reloom_flag: 2
+  auto_provision: true
   mappings:
     en:
       deck: "AnkiLoom::EN"
       note_type: "AnkiLoom_Basic"
       dedup_field: "Word"
-      # headword_field: "Word"                # V1.3 可选：首字段为 UID 时显式指定词头字段（缺省从 fields 反推）
-      dedup_mode: "strict"                    # V1.3 strict（默认）| warn（允许一词多卡并提示）| off
-      # allow_duplicate: false                # V1.3 可选：显式透传至 AnkiConnect addNote allowDuplicate
+      dedup_mode: "strict"                      # strict（默认）| warn（允许一词多卡并提示）| off
       tags: ["ankiloom", "lang::en"]
       fields:
         Word: "{{ selected_fields.headword }}"
         IPA: "{{ selected_fields.ipa }}"
         WordAudio: "{{ selected_fields.word_audio_uri | to_anki_sound }}"
+        POS: "{{ selected_fields.pos }}"
         Meaning: "{{ selected_fields.definition }}"
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
         Notes: "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}"
+        Extra: "{{ selected_fields.extra.extra or raw_row.extra or '' }}"
+        ID: "{{ proposal.proposal_id }}"
       reloom_updatable_fields:
         - "IPA"
         - "WordAudio"
+        - "POS"
         - "Meaning"
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
-      # V1.4 可选：声明式用户自维护字段（缺省为空不渲染；Re-loom 非白名单字段锁定只读，白名单字段先反填原文防空覆盖）
-      # editable_extra_fields:
-      #   - key: "notes"
-      #     label: "个人笔记 / Notes"
-      #     multiline: true
-      #     anki_field: "Notes"
-      # V1.2 可选自定义实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
-      # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
-      # preview:
-      #   card_name: "Recognition"
-      #   front_file: "./templates/en_front.html"
-      #   back_file: "./templates/en_back.html"
-      #   css_file: "./templates/en_card.css"
+      # schema_file: "./data/anki_schema/my_note.json"
+      # preview: { card_name: "Recognition", front_file: "...", back_file: "...", css_file: "..." }
 ```
 
 ### 5.4 V1.1 / V1.2 管理、重聚合、按需撤回、资源代理与预览 API 契约（FastAPI）
@@ -381,7 +384,24 @@ anki:
 | `dump-raw <sqlite> <headword> [--compact] [--max-chars 4500] [-o <path>]` | 导出纯净原始 HTML | 唯一可信的选择器编写输入源；`--compact` 剥离 `<script>`/`<style>`/base64 并折叠同签名重复兄弟节点（保留首个含 `sound://` 节点），100% 保留标签/类名/`sound://` 结构 |
 | `ai-brief <sqlite> --id <id> --lang <lang> [--label ...] [--role ...] [--word ...] [-o ./data/ai_brief_<id>.txt]` | 一键生成网页 AI 提示词包 | 全库跨步抽样（过滤缩写，`ja`/`zh`/`ko` 优先 CJK/假名，偏好含 `sound://` 的 1.5–14 KB 词条）+ DOM 瘦身 + 内置 1-Shot 范例与严格 YAML 输出模板，输出 ~10–12 KB 文件至 `.gitignore` 保护的 `./data/` |
 | `test-parse <dict_id> <words...> [-c cfg] [--lang] [--json]` | 确定性解析与音频验收 | 运行真实 `RawDictStore` + `L1`/`L2` 解析器，按 `entry_head`/`sense_block`/`example_block` 层次作用域统计 `selector_hits`（准确兼容 `:scope >`），并逐条校验 `mdd://` 音频在 SQLite `media` 表中的真实存在性（`mdd_exists`） |
-| `inspect-anki [-c cfg] [--model <NoteType>] [--json]` | 只读探查本机 Anki 结构 | 经 AnkiConnect 拉取 `deckNames`、`modelNames`、`modelFieldNames` 与 `modelTemplates` 模板名（标注首字段），用于自定义模板局部接管配置与 AI 映射输入 |
+| `inspect-anki [-c cfg] [--model <NoteType>] [--export-schema <json>] [--json]` | 只读探查本机 Anki 结构 | 经 AnkiConnect 拉取 `deckNames`、`modelNames`、`modelFieldNames` 与 `modelTemplates` 模板名（标注首字段），支持复用 `ModelSchemaResolver` 导出 schema JSON |
+
+### 5.6 V1.6 智能输出通道（`DeliveryStateService`）、统一 `ModelSchemaResolver` 与快捷 CLI 契约
+
+1. **`DeliveryStateService`（`src/ankiloom/anki/delivery.py`）**：
+   * 仅基于服务端探测 AnkiConnect 可达性判定通道（不依赖浏览器 UA），内置 `asyncio.Lock` 防并发探测风暴与 10s TTL 缓存（支持 `force=True` 强刷、`invalidate()` 热重载清空）。
+   * 追踪 `mode_source: "env" | "yaml" | "default"`（`os.environ > config.local.yaml > 内置默认 hybrid`）；`PUT /api/config` 不再修改 `anki.delivery_mode`（返回 warning），前端设置抽屉以只读状态卡展示。
+   * 能力矩阵：`apkg` 模式零探测且禁用直推/Re-loom/快照（`400 E-MODE-UNSUPPORTED`）；`ankiconnect` 模式离线保持 503 拦停；`hybrid` 模式在线走 `ankiconnect`（同时提供次要 APKG 入口），离线自动切为 `apkg`（隐藏直推/Re-loom/快照或返 `503 E-ANKI-OFF` 提示已切 APKG，进料自动按本地历史去重且不返 503）。
+   * 前端 `useDeliveryChannel` 仅在 `hybrid` 模式启用：页面可见时每 30 秒轮询 `/api/anki/status?force=true`，并在 `focus`/`visibilitychange` 时立即重探，通道切换时弹出单次 toast。
+2. **`ModelSchemaResolver`（`src/ankiloom/anki/model_schema.py`）**：
+   * 统一服务 `GET /api/anki/preview-template`、`ApkgExporter` 与 CLI（`inspect-anki --export-schema` / `anki-schema`），彻底消除模板解析分叉与 `.apkg` 导入克隆模板问题。
+   * `AnkiLoom_Basic` 始终使用内置 11 字段契约与固定 `ANKILOOM_BASIC_MODEL_ID`（不探测 Anki）。
+   * 自定义 `note_type` 区分两套严格优先级：
+     * `purpose="preview"`：`mapping.preview` → `schema_file` → AnkiConnect 实时拉取 → `data/anki_schema/<slug>.json` 缓存 → 字段感知回退；
+     * `purpose="export"`：`schema_file` → AnkiConnect 实时拉取 → `data/anki_schema/<slug>.json` 缓存 → `mapping.preview` + 稳定哈希 ID → 字段感知回退 + 稳定哈希 ID。**拿到了真实 `model_id` 时严禁混用简化 `preview` 卡面**。
+   * 实时拉取成功后原子写入 `data/anki_schema/<slug>.json`（同目录临时文件 `fsync` + `os.replace`），内存缓存保留 60s，`reload_config` 仅清内存缓存不删磁盘缓存与 `dict_cache.db`。
+3. **傻瓜化 CLI 快捷命令（保留全部旧命令作为高级命令）**：
+   * `setup "<词典目录>" [--lang] [--reindex]`、`start [--port] [--host] [--rebuild | --no-build]`、`doctor [--json]`、`adapt <dict_id>`、`check <dict_id> [词...]`、`anki-schema [--lang]`；所有写盘均复用 `ConfigManager` 保注释原子写入，写目标严格锁定 `config.local.yaml`。
 
 ---
 
@@ -495,3 +515,4 @@ Agent 交付各里程碑时必须提供可执行的自动化测试（`uv run pyt
 13. **逃生舱配套资源代理、三级 Anki 模板预览与快照目录测试（V1.2）**：验证 `GET /api/dicts/{dict_id}/assets/{path}` 正常服务配套 CSS/JS、支持 MDD 回退并拦截路径穿越；验证 `/api/anki/preview-template` 按 YAML 配置 → AnkiConnect 实时拉取 → 内置 `AnkiLoom_Basic` 三级降级及 `/preview-fields` 实时渲染；验证 `POST /api/snapshot/export` 支持自定义 `export_dir` 与缺省回退。
 14. **CLI 诊断闭环、保结构 DOM 瘦身与自定义模板 Re-loom 测试（V1.2+）**：验证 `inspect-dict`（`.mdx`/`.mdd`/`.jsonl`/`.sqlite`）、`index` 自动支持 `.jsonl`、`dump-raw --compact` 折叠重复兄弟节点且保留 `sound://`、`ai-brief` 全库跨步抽样（含日语 CJK 优先）与 1-Shot 提示词生成、`test-parse --json` 分层 `selector_hits` 与 `mdd_exists` 校验、`inspect-anki`（Mock AnkiConnect），以及自定义多字段 Anki 模板 Re-loom 自动反填映射字段且严格保护私有字段零覆盖。
 15. **云端/移动端 `.apkg` 导出、随手投递 API、可选门禁与 UI 减负测试（V1.5）**：验证 `AnkiLoom_Basic` 11 字段规范（含 `POS`/`Extra`/`ID` 与固定 `model_id`、`Notes`/`Extra`/`ID` 排除出返工白名单）；验证 `delivery_mode: apkg` 零 AnkiConnect 调用、免 503 本地去重与禁用 Re-loom/Push/Snapshot（`400 E-MODE-UNSUPPORTED`）；验证纯标准库生成的 `.apkg` ZIP/SQLite/音频字节完整性与方案 A 历史批次裁剪重下；验证 `POST /api/intake/capture`（JSON/纯文本/假名自动识别/离线容错）与可选 `ANKILOOM_API_TOKEN` 鉴权（Bearer / `X-API-Key` / 签名 `HttpOnly` Cookie，配置接口绝不泄露明文口令）；验证前端静态构建产出 PWA 清单、顶栏溢出菜单、无重复模块按需开关及 `< 1024px` 底部拇指操作栏。
+16. **智能 Hybrid 通道、统一 `ModelSchemaResolver` 与傻瓜化 CLI 测试（V1.6）**：验证 `DeliveryStateService` 3 模式 × 在线/离线矩阵、TTL 缓存与 `force`、`mode_source`（`env`/`yaml`/`default`）、`PUT /api/config` 忽略只读 `delivery_mode` 并返回 warning、`hybrid` 离线推卡 503 且导出/本地去重免 503 可用；验证 `ModelSchemaResolver` 预览/导出五层优先级、导出绝不将 `preview` 与真实 `model_id` 混用、实时拉取原子写盘并离线命中缓存、`apkg` 模式与 `AnkiLoom_Basic` 零探测、`hybrid` 在线导出 `.apkg` 与真实自定义模板 `model_id`/字段顺序一致；验证 `setup` 幂等性/语种子目录/保注释/不写模板、`adapt`/`check` ID 反查、`start` 构建路径判定、`doctor --json` 与 `anki-schema` 固化回写。

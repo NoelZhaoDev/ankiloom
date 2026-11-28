@@ -1,130 +1,143 @@
-# AnkiLoom 配置文件模板（复制为 config.local.yaml 后按需修改）
-# 零配置约定：不创建 config.local.yaml 时，系统也自带完整默认值（AnkiLoom::EN / JA 与 AnkiLoom_Basic）
+# AnkiLoom V1.6 完整配置模板（复制为 config.local.yaml 后按需修改；或运行 `uv run ankiloom setup "<词典目录>"` 自动生成）
+# 零配置约定：不创建 config.local.yaml 时，系统也自带完整默认值（hybrid 模式、AnkiLoom::EN / JA 与 AnkiLoom_Basic）
+# 标注说明：[必改] 表示启用该能力时必须按本机情况填写；[可选] 表示可保持默认。
 version: "1.6"
 
+# -----------------------------------------------------------------------------
+# 1. 本地存储路径（一般保持默认即可）
+# -----------------------------------------------------------------------------
 storage:
-  # 可选默认进料路径；网页端也支持直接选择 .xlsx/.csv 文件或纯文本批量粘贴
-  default_intake_path: null
-  intake_sheet_name: null                       # 为空时默认读取首个工作表
-  dict_dir: null                                # 可选：由 `ankiloom setup` 记录的词典根目录
-  snapshot_export_dir: "./data/snapshots"
-  apkg_export_dir: "./data/exports"             # V1.5 APKG 导出历史留存目录（防移动端下载中断丢卡）
-  anki_schema_cache_dir: "./data/anki_schema"   # V1.6 Anki 真实模板 schema 自动缓存目录
-  sqlite_state_db: "./data/workbench.db"
-  sqlite_dict_cache_db: "./data/dict_cache.db"
-  tts_cache_dir: "./data/tts_cache"
-  local_media_dir: "./data/media"
+  default_intake_path: null                     # [可选] 默认进料 .xlsx/.csv 路径；网页端支持直接上传或粘贴
+  intake_sheet_name: null                       # [可选] 读取 .xlsx 的工作表名，null 表示首个工作表
+  dict_dir: null                                # [可选] 由 `ankiloom setup` 自动记录的本地词典根目录
+  snapshot_export_dir: "./data/snapshots"       # [可选] 导出 Anki 只读 .xlsx 快照的默认目录
+  apkg_export_dir: "./data/exports"             # [可选] .apkg 导出历史留存目录（防移动端下载中断丢卡）
+  anki_schema_cache_dir: "./data/anki_schema"   # [可选] Anki 真实模板 schema 自动缓存与 anki-schema 导出目录
+  sqlite_state_db: "./data/workbench.db"        # [可选] 工作台队列状态与同步历史 SQLite（强制 WAL）
+  sqlite_dict_cache_db: "./data/dict_cache.db"  # [可选] 单词典结构化解析缓存库（按配置指纹自动隔离）
+  tts_cache_dir: "./data/tts_cache"             # [可选] TTS 音频与 ffmpeg 转码缓存目录
+  local_media_dir: "./data/media"               # [可选] local:// 虚拟 URI 对应的本地静态音频目录
 
+# -----------------------------------------------------------------------------
+# 2. 运行时与预取并发
+# -----------------------------------------------------------------------------
 runtime:
-  default_lang: "en"
-  prefetch_window: 3                            # N+3 滑动窗口预取
-  background_concurrency: 2                     # P2 后台预热最大并发数
-  host: "127.0.0.1"
-  port: 8766
+  default_lang: "en"                            # [可选] 默认语种代码（en / ja / ...）
+  prefetch_window: 3                            # [可选] 0..20，审当前词时预热后续 N 个词
+  background_concurrency: 2                     # [可选] 1..16，P2 后台预热最大 asyncio 并发数
+  host: "127.0.0.1"                             # [可选] 监听地址（需局域网手机访问可改为 0.0.0.0 或用 --host）
+  port: 8766                                    # [可选] 单进程服务端口
 
-# 可选云端安全门禁：留空则免密直连（适合本机或 Tailscale/局域网）；公网 HTTPS 请通过环境变量注入强口令
+# -----------------------------------------------------------------------------
+# 3. 可选安全门禁（仅公网 HTTPS 部署时需要）
+# -----------------------------------------------------------------------------
 auth:
-  api_token: "${ANKILOOM_API_TOKEN:-}"
-  cookie_max_age_days: 30
+  api_token: "${ANKILOOM_API_TOKEN:-}"          # [可选] 留空免密直连；公网暴露请通过环境变量注入强口令
+  cookie_max_age_days: 30                       # [可选] 1..365，浏览器登录会话 Cookie 有效期（天）
 
-# 统一走 OpenAI 兼容协议，支持无缝切换本地 Ollama 与云端模型
+# -----------------------------------------------------------------------------
+# 4. LLM 提供商与任务路由（统一 OpenAI 兼容协议；不用 G 键造句/L3 词典可忽略）
+# -----------------------------------------------------------------------------
 llm:
-  default_provider: "local_ollama"
+  default_provider: "local_ollama"              # [可选] task_routing 未命中时的默认 Provider
   providers:
     local_ollama:
-      base_url: "http://127.0.0.1:11434/v1"
+      base_url: "http://127.0.0.1:11434/v1"     # [可选] 本地 Ollama / vLLM / LM Studio 地址
       api_key: "ollama"
-      model: "qwen2.5:7b"
-      timeout_sec: 30
+      model: "qwen2.5:7b"                       # [可选] 本地模型名
+      timeout_sec: 30                           # [可选] 本地思考模型建议调高至 120-180
       max_retries: 2
       supports_json_schema: true
-      warmup_on_startup: false                  # 开启后在服务启动时异步预热模型权重
+      warmup_on_startup: false                  # [可选] 启动时异步预热模型权重
       extra_body:
-        keep_alive: "20m"                       # 防止 Ollama 闲置卸载显存
+        keep_alive: "20m"                       # [可选] 防止 Ollama 闲置卸载显存
     cloud_fast:
-      base_url: "https://api.openai.com/v1"
-      api_key: "${ENV_LLM_API_KEY}"
-      model: "gpt-4o-mini"
+      base_url: "https://api.openai.com/v1"     # [必改·若用云端] OpenAI 兼容接口地址
+      api_key: "${ENV_LLM_API_KEY}"             # [必改·若用云端] 在 .env 中填写 ENV_LLM_API_KEY
+      model: "gpt-4o-mini"                      # [必改·若用云端] 模型名称
       timeout_sec: 20
       max_retries: 2
       supports_json_schema: true
   task_routing:
-    l3_mdx_extraction: "local_ollama"
-    example_generation: "local_ollama"
+    l3_mdx_extraction: "local_ollama"           # [可选] L3_LLM 词典提取模型
+    example_generation: "local_ollama"          # [可选] 审卡按 G 键 AI 造句模型
 
+# -----------------------------------------------------------------------------
+# 5. TTS 语音合成兜底（默认开箱可用）
+# -----------------------------------------------------------------------------
 tts:
-  enabled: true
-  default_engine: "edge_tts"
+  enabled: true                                 # [可选] 是否启用 TTS 音频兜底
+  default_engine: "edge_tts"                    # [可选] 默认引擎
   voices:
-    en: "en-GB-SoniaNeural"
-    ja: "ja-JP-NanamiNeural"
-  auto_generate_on_select: true
+    en: "en-GB-SoniaNeural"                     # [可选] 英语默认音色
+    ja: "ja-JP-NanamiNeural"                    # [可选] 日语默认音色
+  auto_generate_on_select: true                 # [可选] 选中无原声例句时自动合成 TTS
 
-# V1.1 分语种多源词典引擎配置（所有真实词典路径仅保存在本地 config.local.yaml）
-# 使用 `uv run ankiloom index <dict.mdx> --out ./data/dicts/<id>.sqlite` 构建只读索引后在此挂载
+# -----------------------------------------------------------------------------
+# 6. 分语种多源词典引擎（推荐运行 `uv run ankiloom setup "<词典目录>"` 自动填充）
+# -----------------------------------------------------------------------------
 dictionaries:
   en:
-    example_sort_mode: "by_priority"            # by_priority（按词典优先级分组）| interleave（多词典轮询混排）
+    example_sort_mode: "by_priority"            # [可选] by_priority（按词典优先级）| interleave（多词典混排）
     sources: []
-    #  - id: "oald9"
-    #    label: "牛津高阶 9"
+    # 匿名化示例（取消注释并按需修改，或使用 `ankiloom adapt <id>` 让 AI 生成）：
+    #  - id: "en_learner"                       # [必改] 纯 ASCII 短 ID
+    #    label: "英汉学习词典"                   # [可选] 网页端友好显示名
     #    enabled: true
-    #    tier: "L2_CSS"                         # L1_JSON | L2_CSS | L3_LLM
-    #    trigger_mode: "always"                 # always | fallback | on_demand（各模块缺省继承此值）
-    #    # 可选：按模块独立覆盖触发模式（always | fallback | on_demand | off）
-    #    # module_modes:
+    #    tier: "L2_CSS"                         # [必改] L1_JSON | L2_CSS | L3_LLM
+    #    trigger_mode: "always"                 # [可选] always | fallback | on_demand
+    #    # module_modes:                        # [可选] 按模块独立覆盖触发模式（always|fallback|on_demand|off）
     #    #   ipa: "on_demand"
     #    #   word_audio: "on_demand"
     #    #   definition: "always"
     #    #   examples: "always"
-    #    raw_sqlite_path: "./data/dicts/oald9.sqlite"
-    #    assets_dir: "./RealDict/OALD9"         # 可选：逃生舱加载同目录配套 .css / .js / 图片资源
-    #    css_files: []                          # 留空时自动加载 assets_dir 下的全部 .css
-    #    js_files: []                           # 留空时自动加载 assets_dir 下的全部 .js
+    #    raw_sqlite_path: "./data/dicts/en_learner.sqlite"  # [必改] Raw SQLite 路径
+    #    assets_dir: "./my_dicts/en/en_learner" # [可选] 逃生舱配套 .css/.js/图片目录
+    #    css_files: []                          # [可选] 留空自动加载 assets_dir 下全部 .css
+    #    js_files: []                           # [可选] 留空自动加载 assets_dir 下全部 .js
     #    parser_version: "1.0.0"
     #    selectors:
-    #      entry_head: ".EntryHead"             # 可选：按词条头分块，防止多同形词头音标/音频错配
-    #      ipa: ".PronCodes .PRON"
-    #      word_audio: "a.speaker[href^='sound://']"
-    #      sense_block: ".Sense"
-    #      pos: ".POS"                          # 可选：词性标签选择器（支持 sense_block 内或前置/祖先词性节点）
-    #      definition: ".DEF"
-    #      definition_translation: ".DEFCN"     # 可选：双解词典中文释义（前端支持双解/仅译文/仅原释切换）
-    #      example_block: ".EXAMPLE"
-    #      example_text: ".EX_EN"               # 可选：例句原文子节点（缺省取 example_block 去音频/译文后的文本）
-    #      example_translation: ".EX_CN"        # 可选：例句译文子节点
-    #      example_audio: "a.speaker.exafile[href^='sound://']"
-    #    # 可选声明式字段合并与正则清洗原语（零代码适配多选择器、伪元素补全与子块音标继承）
-    #    field_transforms:
+    #      entry_head: ".entry-head"            # [可选] 词条头作用域，隔离多同形词头
+    #      ipa: ".ipa"
+    #      word_audio: "a.audio[href^='sound://']"
+    #      sense_block: ".sense"                # [可选] 义项分块，开启义项-例句联动
+    #      pos: ".pos"                          # [可选] 词性标签
+    #      definition: ".def"
+    #      definition_translation: ".def-cn"    # [可选] 双解词典中文译文
+    #      example_block: ".example"
+    #      example_text: ".ex-en"               # [可选] 例句原文子节点
+    #      example_translation: ".ex-cn"        # [可选] 例句译文子节点
+    #      example_audio: "a.ex-aud[href^='sound://']"
+    #    field_transforms:                      # [可选] 声明式字段清洗与合并原语
     #      ipa:
-    #        multi_match: "split"               # split（默认）| join（将同一 scope 多选择器合并为一个值）
+    #        multi_match: "split"               # split（默认）| join
     #        join_with: " "
-    #        inherit_previous: true             # 后续子块有音频但无音标时沿用上一个有效音标
+    #        inherit_previous: true             # 后续子块有音频无音标时沿用上一个有效音标
+    #        exclude_selectors: []              # 提取前剔除的噪声子树选择器
     #        regex_rules:
-    #          - pattern: "^(?!/)(.+?)(?<!/)$"  # 示例：为通过伪元素画 "/" 的词典自动补全斜杠
+    #          - pattern: "^(?!/)(.+?)(?<!/)$"  # 示例：为伪元素绘制的斜杠补全 "/"
     #            replace: "/\\1/"
-    #  - id: "collins_legacy"
-    #    label: "柯林斯旧版"
+    #  - id: "en_legacy_fallback"
+    #    label: "旧版兜底词典"
     #    enabled: true
     #    tier: "L3_LLM"
     #    trigger_mode: "fallback"
-    #    fallback_when:
-    #      - "examples_empty"
-    #      - "definition_empty"
-    #    raw_sqlite_path: "./data/dicts/collins.sqlite"
+    #    fallback_when: ["examples_empty", "definition_empty"]
+    #    raw_sqlite_path: "./data/dicts/en_legacy_fallback.sqlite"
     #    regex_preserve_audio: "sound://[^\"'\\s]+"
-    #  - id: "etymonline"
+    #  - id: "en_etymology"
     #    label: "词源词典"
     #    enabled: true
     #    tier: "L2_CSS"
     #    trigger_mode: "on_demand"
-    #    raw_sqlite_path: "./data/dicts/etym.sqlite"
-    field_priority:
+    #    raw_sqlite_path: "./data/dicts/en_etymology.sqlite"
+    field_priority:                             # [可选] 按字段独立排序词典优先级
       ipa: []
       word_audio: []
       definition: []
       examples: []
   ja:
+    example_sort_mode: "by_priority"
     sources: []
     field_priority:
       ipa: []
@@ -132,26 +145,30 @@ dictionaries:
       definition: []
       examples: []
 
-# 下游输出端：AnkiConnect 与声明式模板映射（开箱自动建默认牌组与 AnkiLoom_Basic）
-# 对接已有自定义 Anki 模板时，可运行 `uv run ankiloom inspect-anki --model "<模板名>"` 查看精确字段名，
-# 并建议将 auto_provision 设为 false、仅在 fields 中映射需由 AnkiLoom 接管的核心字段。
+# -----------------------------------------------------------------------------
+# 7. 下游 Anki 输出通道与模板映射
+# -----------------------------------------------------------------------------
 anki:
-  delivery_mode: "hybrid"                       # hybrid（智能自适应：在线直推、离线 APKG）| ankiconnect（桌面直推）| apkg（纯离线打包）
-  apkg_history_limit: 20                        # 服务端保留最近 N 次 .apkg 导出批次供随时重新下载
-  connect_url: "http://127.0.0.1:8765"
-  api_version: 6
-  timeout_sec: 3.0
-  reloom_flag: 2                                # 1=红, 2=橙, 3=绿, 4=蓝...（仅 ankiconnect / hybrid 模式可用）
-  auto_provision: true                          # 缺失默认牌组或 AnkiLoom_Basic 时幂等创建，不覆盖已有模板
+  # 输出模式（网页设置抽屉中为只读展示，如需修改请改此处或设置环境变量 ANKILOOM_DELIVERY_MODE）：
+  # - hybrid（默认推荐）：AnkiConnect 在线走直推，离线自动切换 APKG 导出
+  # - ankiconnect：强制桌面直推（离线时拦停提醒开启 Anki）
+  # - apkg：纯离线打包导出（零 AnkiConnect 探测，适合云端/NAS）
+  delivery_mode: "hybrid"
+  apkg_history_limit: 20                        # [可选] 保留最近 N 批 .apkg 供随时重新下载
+  connect_url: "http://127.0.0.1:8765"          # [可选] AnkiConnect 地址
+  api_version: 6                                # [可选] AnkiConnect 协议版本
+  timeout_sec: 3.0                              # [可选] 单次 RPC 超时（秒）
+  reloom_flag: 2                                # [可选] 返工旗标：1=红 2=橙 3=绿 4=蓝 5=粉 6=青 7=紫
+  auto_provision: true                          # [可选] 接入自定义已有模板时建议改为 false
   mappings:
     en:
-      deck: "AnkiLoom::EN"
-      note_type: "AnkiLoom_Basic"
-      dedup_field: "Word"
-      # headword_field: "Word"                  # 可选：自定义模板首字段为 UID 时，显式指定词头字段（缺省自动从 fields 反推）
-      dedup_mode: "strict"                      # strict（严格去重）| warn（允许一词多卡并提示）| off（关闭去重）
-      # allow_duplicate: false                  # 可选：显式控制 addNote allowDuplicate（缺省 strict=false，warn/off=true）
-      tags: ["ankiloom", "lang::en"]
+      deck: "AnkiLoom::EN"                      # [可选] 目标牌组名（支持 :: 层级）
+      note_type: "AnkiLoom_Basic"               # [可选] 笔记类型名（严格区分大小写）
+      dedup_field: "Word"                       # [可选] 首字段/去重字段名
+      # headword_field: "Word"                  # [可选] 首字段为 UID 时显式指定词头字段
+      dedup_mode: "strict"                      # [可选] strict（严格）| warn（一词多卡提示）| off
+      # allow_duplicate: false                  # [可选] 显式透传 addNote allowDuplicate
+      tags: ["ankiloom", "lang::en"]            # [可选] 建议保留 lang::<语种> 供 Re-loom 识别
       fields:
         Word: "{{ selected_fields.headword }}"
         IPA: "{{ selected_fields.ipa }}"
@@ -161,7 +178,6 @@ anki:
         Sentence: "{{ selected_fields.example_text }}"
         SentenceTrans: "{{ selected_fields.example_translation }}"
         SentenceAudio: "{{ selected_fields.example_audio_uri | to_anki_sound }}"
-        # 优先使用工作台手填的 extra.notes，缺省自动回退至进料自定义列 notes 或核心列 context_hint
         Notes: "{{ selected_fields.extra.notes or raw_row.notes or proposal.context_hint or '' }}"
         Extra: "{{ selected_fields.extra.extra or raw_row.extra or '' }}"
         ID: "{{ proposal.proposal_id }}"
@@ -174,24 +190,14 @@ anki:
         - "Sentence"
         - "SentenceTrans"
         - "SentenceAudio"
-      # V1.4 可选：在工作台中栏提供默认折叠的自维护字段编辑区（缺省为空不展示，零拥挤）
-      # editable_extra_fields:
-      #   - key: "notes"                        # 存入 selected_fields.extra.notes
+      # editable_extra_fields:                  # [可选] 在中栏展开默认折叠的自维护字段编辑区
+      #   - key: "notes"
       #     label: "个人笔记 / Notes"
-      #     multiline: true                     # true=多行文本框，false=单行输入框
-      #     placeholder: "记录语境、助记或个人笔记..."
-      #     anki_field: "Notes"                 # 可选：缺省自动从 fields 中反推引用 selected_fields.extra.<key> 的字段
-      #   - key: "extra"                        # 存入 selected_fields.extra.extra（对应 AnkiLoom_Basic 的 Extra 字段）
-      #     label: "扩展备注 / Extra"
       #     multiline: true
-      #     placeholder: "词源、搭配、来源链接等扩展信息..."
-      #     anki_field: "Extra"
-      # 可选：自定义模板在云端 APKG 模式下保持与桌面 Anki 完全一致的 model_id、完整字段与卡面模板
-      # 在桌面端运行 `uv run ankiloom inspect-anki --model "<模板名>" --export-schema "./data/anki_schema.json"` 后填入：
-      # schema_file: "./data/anki_schema.json"
-      # 可选自定义 Anki 实景预览模板（支持内联 front/back/css 或 front_file/back_file/css_file）；
-      # 若不配置且 note_type 非 AnkiLoom_Basic，Anki 在线时自动拉取真实模板
-      # preview:
+      #     placeholder: "记录语境、助记或个人笔记..."
+      #     anki_field: "Notes"
+      # schema_file: "./data/anki_schema/my_note.json"  # [可选] 由 `ankiloom anki-schema` 自动生成并写回
+      # preview:                                # [可选] 自定义实景预览模板（仅作用于预览，绝不污染真实导出模板）
       #   card_name: "Recognition"
       #   front_file: "./templates/en_front.html"
       #   back_file: "./templates/en_back.html"
@@ -200,6 +206,7 @@ anki:
       deck: "AnkiLoom::JA"
       note_type: "AnkiLoom_Basic"
       dedup_field: "Word"
+      dedup_mode: "strict"
       tags: ["ankiloom", "lang::ja"]
       fields:
         Word: "{{ selected_fields.headword }}"

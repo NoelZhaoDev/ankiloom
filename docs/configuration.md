@@ -1,31 +1,33 @@
 # 完整配置参数手册（`config.local.yaml`）
 
-AnkiLoom 的全部核心能力（存储路径、多语种多词典调度、LLM/TTS 路由、Anki 模板映射）均由 YAML 配置驱动。本文档逐项说明所有配置参数、默认值、类型约束与运行期行为。
+AnkiLoom 的全部能力（存储路径、输出通道、安全门禁、多语种多词典调度、LLM/TTS 路由、Anki 模板映射）均由 YAML 配置驱动。
 
-> **建议起点**：复制根目录的 [config.template.yaml](../config.template.yaml) 为 `config.local.yaml`（已被 `.gitignore` 严格忽略），并按需复制 [.env.example](../.env.example) 为 `.env` 存放云端 API Key。
+> **建议起点**：运行 `uv run ankiloom setup "<词典目录>"` 自动生成 `config.local.yaml` 与 `.env`，或手动复制 [config.template.yaml](../config.template.yaml) 与 [.env.example](../.env.example)（两者均已被 `.gitignore` 严格忽略）。
 
 ---
 
 ## 1. 配置加载优先级、环境变量与热重载
 
-### 加载优先级
-启动 `uv run ankiloom serve` 或 CLI 工具时，按以下顺序定位配置文件：
-1. 命令行显式传入 `--config / -c <path>`
-2. 环境变量 `ANKILOOM_CONFIG` 指定的路径
+### 配置文件定位顺序
+1. 命令行 `--config / -c "<path>"`
+2. 环境变量 `ANKILOOM_CONFIG`
 3. 当前工作目录 `./config.local.yaml`
-4. 当前工作目录 `./config.template.yaml`（**仅作只读回退**；在网页端保存配置时，写目标会自动锁定为 `./config.local.yaml`，绝不覆盖受 Git 追踪的模板文件）
-5. 若以上均不存在，自动启用代码内置的零配置默认值
+4. 当前工作目录 `./config.template.yaml`（**仅只读回退**；网页抽屉或 CLI 保存时写目标严格锁定 `./config.local.yaml`，绝不覆写模板）
+5. 内置零配置默认值（默认 `hybrid` 模式、`AnkiLoom::EN` / `JA` 与 11 字段 `AnkiLoom_Basic`）
 
-### `.env` 自动加载与 `${ENV_VAR}` 插值
-- 配置加载时会自动读取**当前工作目录 `.env`** 以及**配置文件同级目录 `.env`**。
-- 支持 `${VAR_NAME}` 与带默认值的 `${VAR_NAME:-fallback}` 语法（例如 `api_key: "${ENV_LLM_API_KEY}"`）。
-- **真实系统环境变量（`os.environ`）优先级始终高于 `.env` 文件**，且读取 `.env` 不会污染全局进程环境变量。
+### 环境变量与 `.env` 优先级
+- **模板插值（`${VAR}` / `${VAR:-default}`）**：同时读取当前工作目录与配置文件同级目录 `.env`，真实系统环境变量（`os.environ`）优先，不污染全局进程环境。
+- **容器级直接覆盖键**：仅读取真实 `os.environ`（如 Docker `environment`），优先级为 **`os.environ > config.local.yaml > 内置默认`**：
+  - `ANKILOOM_HOST` → `runtime.host`
+  - `ANKILOOM_PORT` → `runtime.port`
+  - `ANKILOOM_DELIVERY_MODE` → `anki.delivery_mode`（在网页设置抽屉标注来源为 `.env / 环境变量锁定`）
+  - `ANKILOOM_ANKI_CONNECT_URL` → `anki.connect_url`
+  - `ANKILOOM_API_TOKEN` → `auth.api_token`
 
-### 网页端侧滑配置抽屉与热重载机制
-点击工作台右上角齿轮图标可打开配置抽屉，包含两个视图：
-- **Tab 1（快捷配置与自检）**：通过 `ruamel.yaml` 保注释原地合并，可一键自检所有连接、启停/重排词典、切换触发模式与 LLM/TTS 路由。**绝不覆写** `llm.providers.*.api_key`（前端仅展示脱敏掩码或 `${ENV_VAR}` 占位符）。
-- **Tab 2（高级 YAML）**：直接编辑完整原始 YAML，保存前执行严格语法检查（`E-CFG-YAML`）与 Pydantic Schema 校验（`E-CFG-SCHEMA`，包含正则表达式预编译校验），校验通过后原子落盘并立即内存热重载。
-- **单本词典精准缓存失效**：每次修改某本词典的 `tier`、`selectors`、`field_transforms`、`regex_preserve_audio` 或 `parser_version` 后，系统会自动将其短哈希拼入缓存键（`parser_version#<sha256前10位>`），**仅失效被修改词典的旧缓存**，其余词典缓存保持 100% 命中，且前端会自动重聚合当前词条并严格保留你已手改的释义/选区。
+### 网页抽屉与热重载机制
+- **Tab 1（快捷配置与自检）**：经 `ruamel.yaml` round-trip 保注释原地合并，支持一键连通性自检、按模块独立拖拽优先级与切换调度模式、切换 LLM/TTS 与去重策略。`anki.delivery_mode` 在抽屉中为**只读状态卡**（避免与环境变量冲突），`llm.providers.*.api_key` 与 `auth.api_token` 绝不回写或泄露明文。
+- **Tab 2（高级 YAML）**：编辑原始 YAML，保存前执行语法（`E-CFG-YAML`）与 Pydantic Schema 强校验（`E-CFG-SCHEMA`，含正则预编译），原子落盘并立即热重载。
+- **精准缓存失效**：单本词典的缓存键包含 `parser_version` 与解析配置指纹哈希，修改单本词典配置时仅失效该词典缓存，绝不清空 `dict_cache.db` 或磁盘 `anki_schema` 缓存；前端自动触发 `?reaggregate=true` 刷新候选池并保护已手改的选区。
 
 ---
 
@@ -33,114 +35,144 @@ AnkiLoom 的全部核心能力（存储路径、多语种多词典调度、LLM/T
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `default_intake_path` | `string \| null` | `null` | 可选默认进料 `.xlsx`/`.csv` 路径；网页端也支持直接上传文件或纯文本粘贴 |
-| `intake_sheet_name` | `string \| null` | `null` | 读取 `.xlsx` 时的指定工作表名；为 `null` 时自动读取首个激活工作表 |
-| `snapshot_export_dir` | `string` | `"./data/snapshots"` | 导出 Anki 只读 `.xlsx` 快照的默认目录（导出弹窗中也可临时指定其他目录） |
-| `sqlite_state_db` | `string` | `"./data/workbench.db"` | 工作台队列状态与本地同步历史 SQLite 路径（自动启用 `WAL` 与 `busy_timeout=5000`） |
-| `sqlite_dict_cache_db` | `string` | `"./data/dict_cache.db"` | 单词典结构化解析缓存库（按配置指纹自动版本隔离） |
-| `tts_cache_dir` | `string` | `"./data/tts_cache"` | TTS 合成音频与 `ffmpeg` 转码 MP3 的本地缓存目录 |
-| `local_media_dir` | `string` | `"./data/media"` | 供 `local://` 虚拟 URI 引用的本地静态音频目录 |
+| `default_intake_path` | `string \| null` | `null` | 可选默认进料 `.xlsx`/`.csv` 路径 |
+| `intake_sheet_name` | `string \| null` | `null` | 读取 `.xlsx` 时的指定工作表名；`null` 取首个工作表 |
+| `dict_dir` | `string \| null` | `null` | 由 `ankiloom setup` 自动记录的本地词典根目录 |
+| `snapshot_export_dir` | `string` | `"./data/snapshots"` | 导出 Anki 只读 `.xlsx` 快照的默认目录 |
+| `apkg_export_dir` | `string` | `"./data/exports"` | `.apkg` 导出历史包留存目录（支持随时重新下载） |
+| `anki_schema_cache_dir` | `string` | `"./data/anki_schema"` | Anki 实时拉取模板的自动缓存目录与 `anki-schema` 默认输出目录 |
+| `sqlite_state_db` | `string` | `"./data/workbench.db"` | 工作台队列与本地同步历史 SQLite（强制 `WAL` + `busy_timeout=5000`） |
+| `sqlite_dict_cache_db` | `string` | `"./data/dict_cache.db"` | 单词典结构化解析缓存库 |
+| `tts_cache_dir` | `string` | `"./data/tts_cache"` | TTS 合成音频与 `ffmpeg` 转码 MP3 缓存目录 |
+| `local_media_dir` | `string` | `"./data/media"` | `local://` 虚拟 URI 引用的本地静态音频目录 |
 
 ---
 
 ## 3. `runtime` — 运行时与预取并发
 
-| 参数 | 类型 | 默认值 | 范围/说明 |
+| 参数 | 类型 | 默认值 | 范围 / 说明 |
 | :--- | :--- | :--- | :--- |
-| `default_lang` | `string` | `"en"` | 进料未指定 `lang` 列或纯文本粘贴时的默认语种代码 |
-| `prefetch_window` | `int` | `3` | `0..20`。审核当前词时，后台自动预热后续 `N` 个词的词典解析与首条 TTS |
-| `background_concurrency` | `int` | `2` | `1..16`。P2 后台预热任务的最大 `asyncio` 并发数 |
-| `host` | `string` | `"127.0.0.1"` | FastAPI 监听地址（默认仅监听本机回环地址保障安全） |
-| `port` | `int` | `8766` | FastAPI 单进程端口（同时托管 `/api` 与静态前端界面） |
+| `default_lang` | `string` | `"en"` | 进料未指定语种时的默认语种代码 |
+| `prefetch_window` | `int` | `3` | `0..20`。审当前词时后台预热后续 `N` 个词 |
+| `background_concurrency` | `int` | `2` | `1..16`。P2 后台预热最大 `asyncio` 并发数 |
+| `host` | `string` | `"127.0.0.1"` | 监听地址（需局域网手机访问可设为 `"0.0.0.0"`） |
+| `port` | `int` | `8766` | FastAPI 单进程端口 |
 
 ---
 
-## 4. `llm` — 模型提供商与任务路由
-
-统一走 **OpenAI 兼容协议**（`/chat/completions`），可无缝切换本地 Ollama、vLLM、LM Studio 或任意云端 API（OpenAI、Groq、DeepSeek、OpenRouter 等），内置思考模型标签清洗（自动剥离 `<think>`/`<thinking>`/`<reasoning>` 等标签与 Markdown 围栏）。
+## 4. `auth` — 可选单用户安全门禁
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `default_provider` | `string` | `"local_ollama"` | 当 `task_routing` 未指定某任务时回退使用的 Provider 键名 |
-| `providers.<name>.base_url` | `string` | — | OpenAI 兼容 API 基地址（如 `http://127.0.0.1:11434/v1`、`https://api.openai.com/v1`） |
-| `providers.<name>.api_key` | `string` | `""` | 密钥，强烈建议使用 `"${ENV_LLM_API_KEY}"` 从 `.env` 注入；本地 Ollama 填 `"ollama"` 即可 |
-| `providers.<name>.model` | `string` | — | 模型名称（如 `qwen2.5:7b`、`gpt-4o-mini`） |
-| `providers.<name>.timeout_sec` | `float` | `30.0` | 单次请求超时（秒）；本地慢速或思考模型建议调高至 `120`–`180` |
-| `providers.<name>.max_retries` | `int` | `2` | JSON 格式校验失败或网络抖动时的最大重试次数 |
-| `providers.<name>.supports_json_schema` | `bool` | `true` | 是否支持 `response_format` JSON 模式；若某第三方中转不支持可设为 `false` |
-| `providers.<name>.warmup_on_startup` | `bool` | `false` | 设为 `true` 时，在 `ankiloom serve` 启动阶段异步预加载本地模型权重 |
-| `providers.<name>.extra_body` | `dict` | `{}` | 透传给推理接口的附加 JSON 参数（例如 Ollama 设置 `keep_alive: "20m"` 防止显存闲置卸载） |
-| `task_routing.l3_mdx_extraction` | `string` | `"local_ollama"` | `L3_LLM` 词典解析使用的 Provider 键名 |
-| `task_routing.example_generation` | `string` | `"local_ollama"` | 审卡界面按 `G` 键 AI 现编 3 条例句使用的 Provider 键名 |
+| `api_token` | `string` | `""` | 留空关闭门禁（适合本机或 Tailscale/局域网）；公网 HTTPS 部署建议通过 `${ANKILOOM_API_TOKEN:-}` 注入强口令 |
+| `cookie_max_age_days` | `int` | `30` | `1..365`。浏览器解锁后的 `HttpOnly` 会话 Cookie 有效期（天） |
 
 ---
 
-## 5. `tts` — 语音合成兜底
+## 5. `llm` — 模型提供商与任务路由
+
+统一采用 **OpenAI 兼容协议**（`/chat/completions`），内置思考模型标签（`<think>`/`<thinking>`/`<reasoning>`/`<thought>`）与围栏清洗。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `true` | 是否启用 TTS 合成与 `.mdd` 缺失/`.spx` 无 `ffmpeg` 时的音频降级兜底 |
-| `default_engine` | `string` | `"edge_tts"` | 默认 TTS 引擎（内置基于微软 Edge 神经网络语音的 `edge_tts`） |
-| `voices` | `dict[lang, voice]` | `en: en-GB-SoniaNeural`<br>`ja: ja-JP-NanamiNeural` | 按语种代码映射的默认音色名（可用 `uv run edge-tts --list-voices` 查看全部可用音色） |
-| `auto_generate_on_select` | `bool` | `true` | 选中无原声例句时是否自动触发 TTS 合成以供试听与推送 |
+| `default_provider` | `string` | `"local_ollama"` | `task_routing` 未命中时的回退 Provider |
+| `providers.<name>.base_url` | `string` | — | OpenAI 兼容基地址 |
+| `providers.<name>.api_key` | `string` | `""` | 密钥，推荐 `"${ENV_LLM_API_KEY}"` |
+| `providers.<name>.model` | `string` | — | 模型名 |
+| `providers.<name>.timeout_sec` | `float` | `30.0` | 单次请求超时（秒）；慢速或思考模型建议 `120`–`180` |
+| `providers.<name>.max_retries` | `int` | `2` | JSON 校验失败或网络抖动最大重试次数 |
+| `providers.<name>.supports_json_schema` | `bool` | `true` | 是否启用 `response_format` JSON 模式 |
+| `providers.<name>.warmup_on_startup` | `bool` | `false` | 启动时异步预热模型权重 |
+| `providers.<name>.extra_body` | `dict` | `{}` | 透传给推理接口的附加参数（如 Ollama `keep_alive: "20m"`） |
+| `task_routing.l3_mdx_extraction` | `string` | `"local_ollama"` | `L3_LLM` 词典提取模型 |
+| `task_routing.example_generation` | `string` | `"local_ollama"` | 审卡 `G` 键 AI 造句模型 |
 
 ---
 
-## 6. `dictionaries` — 分语种多源词典引擎
+## 6. `tts` — 语音合成兜底
 
-V1.1+ 强制按**语种代码**分组（如 `en`、`ja`、`de`、`fr`），旧版 V1 的顶层扁平键 `dictionaries.sources` / `priority_by_lang` 会被校验器直接拒绝。
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 是否启用 TTS 合成与缺失音频降级兜底 |
+| `default_engine` | `string` | `"edge_tts"` | 默认引擎 |
+| `voices` | `dict[lang, voice]` | `en: en-GB-SoniaNeural`<br>`ja: ja-JP-NanamiNeural` | 按语种配置的默认音色（可用 `uv run edge-tts --list-voices` 查询） |
+| `auto_generate_on_select` | `bool` | `true` | 选中无原声例句时自动合成 TTS |
+
+---
+
+## 7. `dictionaries` — 分语种多源词典引擎
+
+按语种代码分组（`dictionaries.<lang>`），支持 `en`、`ja`、`de`、`fr` 等任意语种。
 
 ### 语种组参数（`dictionaries.<lang>`）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `example_sort_mode` | `"by_priority" \| "interleave"` | `"by_priority"` | 多词典例句排序方式：`by_priority` 按词典优先级分块排列；`interleave` 多词典轮询混排 |
-| `sources` | `list[DictionarySource]` | `[]` | 该语种挂载的词典清单（组内 `id` 不可重复） |
-| `field_priority` | `object` | 各字段空列表 | 字段级精细优先级排序，支持 `ipa`、`word_audio`、`definition`、`examples` 四个列表（填词典 `id` 顺序；未列入的词典自动按 `sources` 声明顺序排在后面） |
+| `example_sort_mode` | `"by_priority" \| "interleave"` | `"by_priority"` | 多词典例句排序：按优先级分块 或 轮询混排 |
+| `sources` | `list[DictionarySource]` | `[]` | 词典列表（组内 `id` 不可重复） |
+| `field_priority` | `{ipa, word_audio, definition, examples}` | 各空列表 | 四个模块各自独立的词典优先级列表 |
 
 ### 单本词典参数（`dictionaries.<lang>.sources[]`）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `id` | `string` | **必填** | 词典唯一短 ID（仅建议小写字母/数字/下划线，如 `en_learner`），用于缓存键、媒体 URI 与 `field_priority` |
-| `label` | `string` | 同 `id` | 网页端来源徽标与按需补充按钮上显示的友好名称 |
-| `enabled` | `bool` | `true` | 是否启用该词典（可在网页配置抽屉实时开关） |
-| `tier` | `"L1_JSON" \| "L2_CSS" \| "L3_LLM"` | **必填** | 解析层级：原生 JSON / 确定性 CSS 选择器 / LLM 兜底提取 |
-| `trigger_mode` | `"always" \| "fallback" \| "on_demand"` | `"always"` | 调度模式：`always` 必跑并行池、`fallback` 按空缺条件补漏、`on_demand` 仅在审卡页手动点选按模块补充 |
-| `fallback_when` | `list[string]` | `[]` | 仅 `trigger_mode: "fallback"` 生效；可选值：`ipa_empty`、`word_audio_empty`、`definition_empty`、`examples_empty`（留空表示任一为空即触发） |
-| `raw_sqlite_path` | `string` | **必填** | 由 `uv run ankiloom index` 生成的只读 Raw Layer SQLite 路径 |
-| `parser_version` | `string` | `"1.0.0"` | 解析版本号（注：改动选择器或 `field_transforms` 时系统已自动计算指纹失效缓存，一般无需手动改此字段） |
-| `selectors` | `dict[string, string]` | `{}` | `L2_CSS` 专用 CSS 选择器映射，详见 [词典适配指南](dictionary-adaptation.md) |
-| `field_transforms` | `dict[string, FieldTransform]` | `{}` | 声明式字段合并与正则清洗原语（`multi_match`、`join_with`、`inherit_previous`、`regex_rules`），详见 [词典适配指南](dictionary-adaptation.md) |
-| `regex_preserve_audio` | `string` | `sound://[^"'\s]+` | `L3_LLM` 专用音频白名单提取正则，防止模型幻觉篡改音频路径 |
-| `assets_dir` | `string \| null` | `null` | 原词典逃生舱配套静态资源目录（放词典自带的 `.css` / `.js` / 图片，带路径穿越防护） |
-| `css_files` | `list[string]` | `[]` | 显式指定加载的 CSS 文件名列表；留空时自动加载 `assets_dir` 下全部 `.css` |
-| `js_files` | `list[string]` | `[]` | 显式指定加载的 JS 文件名列表；留空时自动加载 `assets_dir` 下全部 `.js` |
+| `id` | `string` | **必填** | 词典短 ID（建议纯小写 ASCII/数字/下划线） |
+| `label` | `string` | 同 `id` | 网页端来源徽标显示名 |
+| `enabled` | `bool` | `true` | 全局开关 |
+| `tier` | `"L1_JSON" \| "L2_CSS" \| "L3_LLM"` | **必填** | 解析层级 |
+| `trigger_mode` | `"always" \| "fallback" \| "on_demand"` | `"always"` | 默认调度模式（各模块未单独配置时继承此值） |
+| `module_modes` | `dict[ipa\|word_audio\|definition\|examples, always\|fallback\|on_demand\|off]` | `{}` | 按模块独立覆盖调度模式（如某词典只开 `ipa`/`word_audio` 为 `always`，关闭 `definition`/`examples`） |
+| `fallback_when` | `list[string]` | `[]` | 仅 `fallback` 生效：`ipa_empty`、`word_audio_empty`、`definition_empty`、`examples_empty` |
+| `raw_sqlite_path` | `string` | **必填** | Raw Layer SQLite 路径 |
+| `parser_version` | `string` | `"1.0.0"` | 解析版本号（修改选择器或变换原语会自动派生新指纹，一般无需手改） |
+| `selectors` | `dict[string, string]` | `{}` | `L2_CSS` 选择器映射，详见 [词典适配指南](dictionary-adaptation.md) |
+| `field_transforms` | `dict[string, FieldTransform]` | `{}` | 声明式原语：`multi_match`、`join_with`、`inherit_previous`、`exclude_selectors`、`regex_rules` |
+| `regex_preserve_audio` | `string` | `sound://[^"'\s]+` | `L3_LLM` 音频白名单正则 |
+| `assets_dir` | `string \| null` | `null` | 原词典逃生舱配套 `.css` / `.js` / 图片目录 |
+| `css_files` / `js_files` | `list[string]` | `[]` | 留空自动加载 `assets_dir` 下全部对应文件 |
 
 ---
 
-## 7. `anki` — 下游 AnkiConnect 与模板映射
+## 8. `anki` — 智能输出通道与模板映射
 
 ### 全局参数（`anki`）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `delivery_mode` | `"hybrid" \| "ankiconnect" \| "apkg"` | **`"hybrid"`** | 智能输出模式（见下表）。在网页抽屉中为只读展示，须修改此字段或环境变量 `ANKILOOM_DELIVERY_MODE` |
+| `apkg_history_limit` | `int` | `20` | `1..200`。服务端保留最近 N 次 `.apkg` 导出批次 |
 | `connect_url` | `string` | `"http://127.0.0.1:8765"` | AnkiConnect HTTP RPC 地址 |
 | `api_version` | `int` | `6` | AnkiConnect 协议版本 |
-| `timeout_sec` | `float` | `3.0` | AnkiConnect 单次请求超时（秒） |
-| `reloom_flag` | `int` | `2` | 旧卡返工旗标色号（`1`=红、`2`=橙、`3`=绿、`4`=蓝、`5`=粉、`6`=青、`7`=紫） |
-| `auto_provision` | `bool` | `true` | 推送前检测缺失牌组或笔记类型时自动创建（已存在则幂等跳过）；**接入自定义已有模板时建议改为 `false`** 防止拼错模板名误建新模板 |
+| `timeout_sec` | `float` | `3.0` | 单次 RPC 超时（秒） |
+| `reloom_flag` | `int` | `2` | 返工旗标色号（`1`–`7`，`2` 为橙旗） |
+| `auto_provision` | `bool` | `true` | 缺失默认牌组/模板时幂等创建；**对接自定义已有模板时建议设为 `false`** |
+
+#### `delivery_mode` 智能通道行为矩阵
+
+| `delivery_mode` | Anki 在线状态 | 生效通道（主按钮） | 进料去重 | Re-loom / 快照 | 导出 `.apkg` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`hybrid`（默认）** | 在线 | `ankiconnect`（直推） | 实时 SSOT | 可用 | 可用（更多菜单次要入口） |
+| **`hybrid`（默认）** | 离线 | `apkg`（自动降级） | 自动本地历史去重（免 503，摘要提示） | 隐藏 / 503 提示已切 APKG | 主按钮直接导出 |
+| **`ankiconnect`** | 在线 / 离线 | `ankiconnect`（直推） | 实时 SSOT（离线 503 须手动确认降级） | 可用 | 禁用 |
+| **`apkg`** | 不探测（零 RPC） | `apkg`（打包） | 本地历史去重（免 503） | 禁用（`400`） | 主按钮直接导出 |
+
+> `hybrid` 模式下前端每 30 秒（页面可见时）及切回窗口时自动探测一次，服务端带 10 秒 TTL 缓存。
 
 ### 分语种映射参数（`anki.mappings.<lang>`）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `deck` | `string` | `AnkiLoom::<LANG>` | 目标 Anki 牌组名（支持 `::` 层级牌组） |
-| `note_type` | `string` | `"AnkiLoom_Basic"` | 目标 Anki 笔记类型（Model）名称，严格区分大小写 |
-| `dedup_field` | `string` | `"Word"` | 去重比对与 Re-loom 读词头所用的字段名（通常为该模板的第一个字段） |
-| `tags` | `list[string]` | `["ankiloom", "lang::<lang>"]` | 新建卡片时自动附加的标签列表（`lang::<lang>` 也用于 Re-loom 语种识别） |
-| `fields` | `dict[AnkiField, Jinja2Template]` | 见模板 | 声明式字段映射字典；**未写入此字典的 Anki 字段在建卡时将保持原样/留空** |
-| `reloom_updatable_fields` | `list[string]` | 除 `Word`/`Notes` 外 6 字段 | **防覆盖铁律白名单**：Re-loom 返工推送 `updateNoteFields` 时，**仅允许修改此列表中的字段**，严禁将个人手写笔记字段加入其中 |
-| `preview` | `object \| null` | `null` | 可选自定义实景预览配置（支持 `card_name`、内联 `front`/`back`/`css` 或外部文件路径 `front_file`/`back_file`/`css_file`）；留空且 `note_type` 非内置模板时，Anki 在线会自动从 AnkiConnect 拉取真实模板渲染 |
+| `deck` | `string` | `AnkiLoom::<LANG>` | 目标牌组名（支持 `::` 层级） |
+| `note_type` | `string` | `"AnkiLoom_Basic"` | 笔记类型名，严格区分大小写 |
+| `dedup_field` | `string` | `"Word"` | 首字段 / 默认去重字段 |
+| `headword_field` | `string \| null` | `null` | 首字段为 UID（如 `{{ proposal.proposal_id }}`）时显式指定词头字段；缺省自动从 `fields` 反推 |
+| `dedup_mode` | `"strict" \| "warn" \| "off"` | `"strict"` | 进料去重：`strict` 严格拦截、`warn` 允许一词多卡并提示已有张数、`off` 关闭去重 |
+| `allow_duplicate` | `bool \| null` | `null` | 显式控制 `addNote` 的 `allowDuplicate`（缺省 `strict=false`，`warn/off=true`） |
+| `tags` | `list[string]` | `["ankiloom", "lang::<lang>"]` | 建卡标签（建议保留 `lang::<lang>` 供 Re-loom 识别语种） |
+| `fields` | `dict[AnkiField, Jinja2]` | 11 字段默认映射 | 声明式字段映射；未列出的自定义模板字段建卡留空、返工绝不触碰 |
+| `reloom_updatable_fields` | `list[string]` | 7 个核心装配字段 | **防覆盖铁律白名单**（默认严格排除 `Notes`/`Extra`/`ID`） |
+| `editable_extra_fields` | `list[{key, label, multiline, placeholder, anki_field}]` | `[]` | 可选：在中栏提供默认折叠的自维护字段编辑区（禁止使用保留键 `reloom_original`） |
+| `schema_file` | `string \| null` | `null` | 可选：由 `uv run ankiloom anki-schema` 固化的真实模板 JSON，确保云端 `.apkg` 导出零克隆 |
+| `preview` | `object \| null` | `null` | 可选：仅覆盖预览卡面（`card_name`、`front`/`back`/`css` 或 `*_file`），绝不与真实 `model_id` 混用导出 |
 
-> 想让 AnkiLoom 接入你自己现有的复杂 Anki 模板，只接管核心几项字段？请继续阅读 **[自定义 Anki 模板局部接管指南](anki-template-guide.md)**。
+> 接入已有自定义模板详见 **[自定义 Anki 模板接入指南](anki-template-guide.md)**。
