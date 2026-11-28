@@ -9,6 +9,7 @@ export interface NormalizedDefinitionItem {
   pos: string | null
   originalText: string | null
   translation: string | null
+  senseKey: string | null
   sourceDict: string
   sourceLabel: string
 }
@@ -41,6 +42,7 @@ export function normalizeDefinitionCandidates(
           pos: item.pos?.trim() || null,
           originalText,
           translation,
+          senseKey: item.sense_key?.trim() || null,
           sourceDict,
           sourceLabel,
         }
@@ -64,6 +66,7 @@ export function normalizeDefinitionCandidates(
         pos: null,
         originalText,
         translation,
+        senseKey: null,
         sourceDict: 'default',
         sourceLabel: '词典',
       }

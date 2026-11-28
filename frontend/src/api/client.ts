@@ -21,6 +21,7 @@ export interface ExampleCandidate {
   text: string
   translation: string | null
   audio_uri: string | null
+  sense_key?: string | null
   source: string
   source_dict?: string
   source_label?: string
@@ -50,6 +51,7 @@ export interface DefinitionCandidate {
   pos?: string | null
   original_text?: string | null
   translation?: string | null
+  sense_key?: string | null
   source: string
   source_dict?: string
   source_label?: string

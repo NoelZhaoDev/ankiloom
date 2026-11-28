@@ -313,6 +313,7 @@ class L2CssParser:
             d_text: str,
             t_text: str,
             pos_val: str | None,
+            sense_key: str | None = None,
         ) -> None:
             if d_text and t_text:
                 combined_def = f"{t_text} — {d_text}"
@@ -327,6 +328,7 @@ class L2CssParser:
                     pos=pos_val,
                     original_text=d_text or None,
                     translation=t_text or None,
+                    sense_key=sense_key,
                     source=source.id,
                 )
             )
@@ -350,7 +352,7 @@ class L2CssParser:
         ex_text_exclude_sels = ex_text_transform.exclude_selectors if ex_text_transform else []
         ex_trans_exclude_sels = ex_trans_transform.exclude_selectors if ex_trans_transform else []
 
-        for chunk_html in chunks:
+        for chunk_idx, chunk_html in enumerate(chunks, start=1):
             soup = BeautifulSoup(chunk_html, "lxml")
 
             # 1. Pronunciations (scoped per entry_head within this entry chunk)
@@ -428,7 +430,10 @@ class L2CssParser:
             last_valid_pos: str | None = None
             chunk_pos_id_set = {id(n) for n in chunk_pos_nodes}
 
-            for block in sense_blocks:
+            for block_idx, block in enumerate(sense_blocks, start=1):
+                block_sense_key = (
+                    f"{source.id}:c{chunk_idx}:s{block_idx}" if has_sense_blocks else None
+                )
                 local_pos_nodes = block.select(pos_sel) if pos_sel else []
                 block_pos = _resolve_block_pos(
                     block, last_valid_pos, local_pos_nodes=local_pos_nodes
@@ -471,7 +476,12 @@ class L2CssParser:
                             if t_joined
                             else ""
                         )
-                        _record_definition(d_text=d_text, t_text=t_text, pos_val=block_pos)
+                        _record_definition(
+                            d_text=d_text,
+                            t_text=t_text,
+                            pos_val=block_pos,
+                            sense_key=block_sense_key,
+                        )
                     else:
                         for idx, d_node in enumerate(def_nodes):
                             node_pos = block_pos
@@ -501,14 +511,24 @@ class L2CssParser:
                                 if idx < len(trans_nodes)
                                 else ""
                             )
-                            _record_definition(d_text=d_text, t_text=t_text, pos_val=node_pos)
+                            _record_definition(
+                                d_text=d_text,
+                                t_text=t_text,
+                                pos_val=node_pos,
+                                sense_key=block_sense_key,
+                            )
                 elif def_trans_sel:
                     for t_node in block.select(def_trans_sel):
                         t_text = _apply_transform_text(
                             _clean_text(t_node, exclude_selectors=def_trans_exclude_sels),
                             def_trans_transform,
                         )
-                        _record_definition(d_text="", t_text=t_text, pos_val=block_pos)
+                        _record_definition(
+                            d_text="",
+                            t_text=t_text,
+                            pos_val=block_pos,
+                            sense_key=block_sense_key,
+                        )
 
                 if block_ex_nodes:
                     for ex_node in block_ex_nodes:
@@ -557,6 +577,7 @@ class L2CssParser:
                                     text=ex_text,
                                     translation=trans_text,
                                     audio_uri=ex_audio,
+                                    sense_key=block_sense_key,
                                     source=source.id,
                                 )
                             )

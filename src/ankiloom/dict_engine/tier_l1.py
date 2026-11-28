@@ -86,7 +86,11 @@ def build_l1_json_sqlite(
 
 
 def _parse_single_json_doc(
-    dict_id: str, resolved_key: str, doc: dict[str, Any]
+    dict_id: str,
+    resolved_key: str,
+    doc: dict[str, Any],
+    *,
+    chunk_idx: int = 1,
 ) -> tuple[
     list[PronunciationCandidate],
     list[str],
@@ -119,9 +123,10 @@ def _parse_single_json_doc(
 
     pos = str(doc.get("pos") or "").strip()
     ex_idx = 1
-    for sense in doc.get("senses") or []:
+    for sense_idx, sense in enumerate(doc.get("senses") or [], start=1):
         if not isinstance(sense, dict):
             continue
+        sense_key = f"{dict_id}:c{chunk_idx}:s{sense_idx}"
         sense_pos = str(sense.get("pos") or pos).strip() or None
         sense_trans = str(sense.get("translation") or "").strip() or None
         glosses = sense.get("glosses") or sense.get("raw_glosses") or []
@@ -140,6 +145,7 @@ def _parse_single_json_doc(
                         pos=sense_pos,
                         original_text=g_text,
                         translation=sense_trans,
+                        sense_key=sense_key,
                         source=dict_id,
                     )
                 )
@@ -159,6 +165,7 @@ def _parse_single_json_doc(
                         text=text,
                         translation=trans,
                         audio_uri=str(audio_uri) if audio_uri else None,
+                        sense_key=sense_key,
                         source=dict_id,
                     )
                 )
@@ -238,7 +245,7 @@ class L1JsonParser:
         all_exs: list[ExampleCandidate] = []
         warnings: list[str] = []
 
-        for chunk in chunks:
+        for chunk_idx, chunk in enumerate(chunks, start=1):
             try:
                 doc = json.loads(chunk)
             except json.JSONDecodeError as exc:
@@ -246,7 +253,9 @@ class L1JsonParser:
                 continue
             if not isinstance(doc, dict):
                 continue
-            prons, defs, def_items, exs = _parse_single_json_doc(dict_id, resolved_key, doc)
+            prons, defs, def_items, exs = _parse_single_json_doc(
+                dict_id, resolved_key, doc, chunk_idx=chunk_idx
+            )
             all_prons.extend(prons)
             for item in def_items:
                 if item.text not in all_defs:

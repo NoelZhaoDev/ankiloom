@@ -30,6 +30,8 @@ interface DefinitionBuilderProps {
   legacyDefinitions?: string[]
   orderedSourceIds: string[]
   currentDraft: string
+  exampleCountBySenseKey?: Record<string, number>
+  onSelectedItemsChange?: (items: NormalizedDefinitionItem[]) => void
   onApplyDefinition: (nextText: string) => void
   onOpenRawHtml: () => void
 }
@@ -46,6 +48,8 @@ export function DefinitionBuilder({
   legacyDefinitions,
   orderedSourceIds,
   currentDraft,
+  exampleCountBySenseKey,
+  onSelectedItemsChange,
   onApplyDefinition,
   onOpenRawHtml,
 }: DefinitionBuilderProps) {
@@ -129,6 +133,10 @@ export function DefinitionBuilder({
         .filter((x): x is NormalizedDefinitionItem => Boolean(x)),
     [itemById, selectedIds],
   )
+
+  useEffect(() => {
+    onSelectedItemsChange?.(selectedItems)
+  }, [onSelectedItemsChange, selectedItems])
 
   if (allItems.length === 0) {
     return null
@@ -496,6 +504,14 @@ export function DefinitionBuilder({
                         >
                           {item.sourceLabel}
                         </span>
+                        {item.senseKey && (exampleCountBySenseKey?.[item.senseKey] ?? 0) > 0 && (
+                          <span
+                            title="该义项在下方例句池中有关联例句，勾选后将优先置顶"
+                            className="rounded bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-800/80 px-1.5 py-0.2 text-[10px] font-mono text-indigo-700 dark:text-indigo-300"
+                          >
+                            {exampleCountBySenseKey![item.senseKey]} 例
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-stone-800 dark:text-stone-100 leading-snug break-words">
                         {primaryText}

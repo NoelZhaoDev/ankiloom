@@ -508,20 +508,27 @@ class DictionaryAggregator:
                         curr_wins = True
 
                     if curr_wins:
-                        # Preserve translation if winner lacks one
-                        merged_ex = ex
-                        if not merged_ex.translation and prev_ex.translation:
-                            merged_ex = merged_ex.model_copy(
-                                update={"translation": prev_ex.translation}
-                            )
+                        # Preserve translation and sense_key if winner lacks them
+                        winner_updates: dict[str, object] = {}
+                        if not ex.translation and prev_ex.translation:
+                            winner_updates["translation"] = prev_ex.translation
+                        if not ex.sense_key and prev_ex.sense_key:
+                            winner_updates["sense_key"] = prev_ex.sense_key
+                        merged_ex = ex.model_copy(update=winner_updates) if winner_updates else ex
                         deduped_map[norm_key] = (rank, seq_counter, merged_ex)
                         seq_counter += 1
-                    elif not prev_ex.translation and ex.translation:
-                        deduped_map[norm_key] = (
-                            prev_rank,
-                            prev_seq,
-                            prev_ex.model_copy(update={"translation": ex.translation}),
-                        )
+                    else:
+                        prev_updates: dict[str, object] = {}
+                        if not prev_ex.translation and ex.translation:
+                            prev_updates["translation"] = ex.translation
+                        if not prev_ex.sense_key and ex.sense_key:
+                            prev_updates["sense_key"] = ex.sense_key
+                        if prev_updates:
+                            deduped_map[norm_key] = (
+                                prev_rank,
+                                prev_seq,
+                                prev_ex.model_copy(update=prev_updates),
+                            )
 
         # Sort: (field_priority.examples rank, native audio first, original insertion order)
         sorted_items = sorted(
@@ -815,10 +822,15 @@ class DictionaryAggregator:
                                 update={
                                     "id": prev.id,
                                     "translation": ex.translation or prev.translation,
+                                    "sense_key": ex.sense_key or prev.sense_key,
                                 }
                             )
                             proposal.candidates.examples[idx] = upgraded
                             added_exs.append(upgraded)
+                        elif not prev.sense_key and ex.sense_key:
+                            proposal.candidates.examples[idx] = prev.model_copy(
+                                update={"sense_key": ex.sense_key}
+                            )
                         continue
                     while f"ex_{next_seq}" in existing_ids:
                         next_seq += 1

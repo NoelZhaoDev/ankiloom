@@ -24,6 +24,7 @@ import type {
   PronunciationCandidate,
 } from '../api/client'
 import type { ExampleSortMode } from '../utils/exampleSort'
+import type { NormalizedDefinitionItem } from '../utils/definitionFormat'
 import { getSourceColorStyle } from '../utils/sourceColors'
 import {
   buildClientTtsUri,
@@ -52,6 +53,12 @@ interface ReviewStageProps {
   exampleSortMode: ExampleSortMode
   displayedPronunciations: PronunciationCandidate[]
   displayedExamples: ExampleCandidate[]
+  exampleCountBySenseKey: Record<string, number>
+  hasSelectedSenses: boolean
+  matchedExampleIds: Set<string>
+  matchedExampleCount: number
+  onlySenseMatchedExamples: boolean
+  senseFilterFallbackToAll: boolean
   orderedSourceIds: string[]
   onDemandModuleState: Record<string, OnDemandDictModuleState>
   playingTarget: string | null
@@ -69,6 +76,8 @@ interface ReviewStageProps {
   onDefinitionChange: (val: string) => void
   onDefinitionBlur: () => void
   onApplyStructuredDefinition: (val: string) => void
+  onSelectedDefinitionItemsChange: (items: NormalizedDefinitionItem[]) => void
+  onToggleOnlySenseMatchedExamples: () => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
   onPlayWordAudio: () => void
   onRestoreReloomPronunciation: () => void
@@ -117,6 +126,12 @@ export function ReviewStage({
   exampleSortMode,
   displayedPronunciations,
   displayedExamples,
+  exampleCountBySenseKey,
+  hasSelectedSenses,
+  matchedExampleIds,
+  matchedExampleCount,
+  onlySenseMatchedExamples,
+  senseFilterFallbackToAll,
   orderedSourceIds,
   onDemandModuleState,
   playingTarget,
@@ -134,6 +149,8 @@ export function ReviewStage({
   onDefinitionChange,
   onDefinitionBlur,
   onApplyStructuredDefinition,
+  onSelectedDefinitionItemsChange,
+  onToggleOnlySenseMatchedExamples,
   onSelectPronunciation,
   onPlayWordAudio,
   onRestoreReloomPronunciation,
@@ -862,6 +879,8 @@ export function ReviewStage({
             legacyDefinitions={proposal.candidates.definitions}
             orderedSourceIds={orderedSourceIds}
             currentDraft={definitionDraft}
+            exampleCountBySenseKey={exampleCountBySenseKey}
+            onSelectedItemsChange={onSelectedDefinitionItemsChange}
             onApplyDefinition={onApplyStructuredDefinition}
             onOpenRawHtml={onEnsureRawHtmlOpen}
           />
@@ -922,6 +941,34 @@ export function ReviewStage({
               )}
 
               {renderModuleQuickToggles('examples')}
+
+              {hasSelectedSenses && matchedExampleCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onToggleOnlySenseMatchedExamples}
+                  title={
+                    onlySenseMatchedExamples
+                      ? '当前仅显示所选义项的关联例句，点击恢复显示全部（关联例句保持置顶）'
+                      : '当前已将所选义项关联例句置顶，点击仅显示关联例句'
+                  }
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition cursor-pointer ${
+                    onlySenseMatchedExamples
+                      ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-stone-950'
+                      : 'border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/80 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/50'
+                  }`}
+                >
+                  <span>仅看所选义项</span>
+                  <span className="font-mono tabular-nums">{matchedExampleCount}</span>
+                </button>
+              )}
+
+              {hasSelectedSenses && matchedExampleCount === 0 && (
+                <span className="rounded-full border border-stone-200 dark:border-stone-700 bg-stone-100/80 dark:bg-stone-800/70 px-2 py-0.5 text-[10px] text-stone-500 dark:text-stone-400">
+                  {senseFilterFallbackToAll
+                    ? '所选义项暂无关联例句，已显示全部'
+                    : '所选义项暂无绑定例句'}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -1233,6 +1280,7 @@ export function ReviewStage({
                 const sourceId = ex.source_dict || ex.source
                 const sourceBadge = ex.source_label || sourceId
                 const colorStyle = getSourceColorStyle(sourceId, orderedSourceIds)
+                const isSenseMatched = matchedExampleIds.has(ex.id)
 
                 return (
                   <div
@@ -1273,6 +1321,11 @@ export function ReviewStage({
 
                       <div className="shrink-0 flex flex-col items-end gap-1.5">
                         <div className="flex flex-wrap items-center justify-end gap-1">
+                          {isSenseMatched && (
+                            <span className="rounded border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                              匹配所选义项
+                            </span>
+                          )}
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${colorStyle.badge}`}
                             title={sourceId}

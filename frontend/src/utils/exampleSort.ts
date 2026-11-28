@@ -54,3 +54,69 @@ export function orderExamples(
 
   return [...interleaved, ...llmExamples]
 }
+
+export interface SenseLinkedExamplesResult {
+  examples: ExampleCandidate[]
+  matchedIds: Set<string>
+  matchedCount: number
+  fallbackToAll: boolean
+}
+
+/**
+ * Link checked structured senses with example candidates via `sense_key`.
+ * - Default (`onlyMatched = false`): stably pins sense-matched examples to the top.
+ * - Filtered (`onlyMatched = true`): shows only matched examples, falling back to all
+ *   examples when matchedCount === 0 to prevent an empty screen on senses without examples.
+ */
+export function applySenseExampleLinkage(
+  orderedExamples: ExampleCandidate[],
+  selectedSenseKeys: ReadonlySet<string>,
+  onlyMatched: boolean,
+): SenseLinkedExamplesResult {
+  if (selectedSenseKeys.size === 0) {
+    return {
+      examples: orderedExamples,
+      matchedIds: new Set<string>(),
+      matchedCount: 0,
+      fallbackToAll: false,
+    }
+  }
+
+  const matched: ExampleCandidate[] = []
+  const unmatched: ExampleCandidate[] = []
+  const matchedIds = new Set<string>()
+
+  for (const ex of orderedExamples) {
+    const key = ex.sense_key?.trim()
+    if (key && selectedSenseKeys.has(key)) {
+      matched.push(ex)
+      matchedIds.add(ex.id)
+    } else {
+      unmatched.push(ex)
+    }
+  }
+
+  if (onlyMatched) {
+    if (matched.length > 0) {
+      return {
+        examples: matched,
+        matchedIds,
+        matchedCount: matched.length,
+        fallbackToAll: false,
+      }
+    }
+    return {
+      examples: orderedExamples,
+      matchedIds,
+      matchedCount: 0,
+      fallbackToAll: true,
+    }
+  }
+
+  return {
+    examples: [...matched, ...unmatched],
+    matchedIds,
+    matchedCount: matched.length,
+    fallbackToAll: false,
+  }
+}

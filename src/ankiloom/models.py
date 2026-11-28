@@ -79,6 +79,7 @@ class ExampleCandidate(BaseModel):
     text: str
     translation: str | None = None
     audio_uri: str | None = None
+    sense_key: str | None = None
     source: str = ""
     source_dict: str = ""
     source_label: str = ""
@@ -92,6 +93,8 @@ class ExampleCandidate(BaseModel):
             self.source_label = dict_id
         else:
             self.source_label = self.source_label.strip()
+        if self.sense_key is not None:
+            self.sense_key = self.sense_key.strip() or None
         return self
 
 
@@ -101,6 +104,7 @@ class DefinitionCandidate(BaseModel):
     pos: str | None = None
     original_text: str | None = None
     translation: str | None = None
+    sense_key: str | None = None
     source: str = ""
     source_dict: str = ""
     source_label: str = ""
@@ -120,6 +124,8 @@ class DefinitionCandidate(BaseModel):
             self.original_text = self.original_text.strip() or None
         if self.translation is not None:
             self.translation = self.translation.strip() or None
+        if self.sense_key is not None:
+            self.sense_key = self.sense_key.strip() or None
         return self
 
 

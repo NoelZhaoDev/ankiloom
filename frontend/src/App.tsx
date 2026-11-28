@@ -24,7 +24,12 @@ import { TopBar } from './components/TopBar'
 import { useHotkeys } from './hooks/useHotkeys'
 import { useTheme } from './hooks/useTheme'
 import { useViewportTier } from './hooks/useViewportTier'
-import { orderExamples, type ExampleSortMode } from './utils/exampleSort'
+import type { NormalizedDefinitionItem } from './utils/definitionFormat'
+import {
+  applySenseExampleLinkage,
+  orderExamples,
+  type ExampleSortMode,
+} from './utils/exampleSort'
 import { buildClientTtsUri } from './utils/ttsPreview'
 
 const PAGE_SIZE = 5
@@ -58,6 +63,9 @@ export default function App() {
   const [definitionError, setDefinitionError] = useState(false)
   const [examplePage, setExamplePage] = useState(0)
   const [exampleSortMode, setExampleSortMode] = useState<ExampleSortMode>('mixed')
+  const [selectedSenseKeys, setSelectedSenseKeys] = useState<string[]>([])
+  const [hasSelectedSenses, setHasSelectedSenses] = useState(false)
+  const [onlySenseMatchedExamples, setOnlySenseMatchedExamples] = useState(false)
 
   // Layout panels & overlays (left rail collapsible even on wide >=1440px)
   const [intakeOpen, setIntakeOpen] = useState(false)
@@ -231,6 +239,9 @@ export default function App() {
     setDefinitionDraft(currentProposal.selected_fields.definition)
     setDefinitionError(false)
     setExamplePage(0)
+    setSelectedSenseKeys([])
+    setHasSelectedSenses(false)
+    setOnlySenseMatchedExamples(false)
 
     if (currentProposal.parser_trace.open_raw_html) {
       setRightPaneOpen(true)
@@ -365,10 +376,56 @@ export default function App() {
     return currentProposal.candidates.pronunciations
   }, [currentProposal])
 
-  const displayedExamples = useMemo(() => {
-    if (!currentProposal) return []
-    return orderExamples(currentProposal.candidates.examples, exampleSortMode)
-  }, [currentProposal, exampleSortMode])
+  const exampleCountBySenseKey = useMemo(() => {
+    const counts: Record<string, number> = {}
+    if (!currentProposal) return counts
+    for (const ex of currentProposal.candidates.examples) {
+      const key = ex.sense_key?.trim()
+      if (key) {
+        counts[key] = (counts[key] ?? 0) + 1
+      }
+    }
+    return counts
+  }, [currentProposal])
+
+  const linkedExamplesResult = useMemo(() => {
+    if (!currentProposal) {
+      return {
+        examples: [] as ExampleCandidate[],
+        matchedIds: new Set<string>(),
+        matchedCount: 0,
+        fallbackToAll: false,
+      }
+    }
+    const baseOrdered = orderExamples(currentProposal.candidates.examples, exampleSortMode)
+    const senseSet = new Set(selectedSenseKeys)
+    return applySenseExampleLinkage(baseOrdered, senseSet, onlySenseMatchedExamples)
+  }, [currentProposal, exampleSortMode, onlySenseMatchedExamples, selectedSenseKeys])
+
+  const displayedExamples = linkedExamplesResult.examples
+
+  const handleSelectedDefinitionItemsChange = useCallback(
+    (items: NormalizedDefinitionItem[]) => {
+      const nextHasSelected = items.length > 0
+      setHasSelectedSenses((prev) => (prev === nextHasSelected ? prev : nextHasSelected))
+      const nextKeys: string[] = []
+      for (const item of items) {
+        if (item.senseKey && !nextKeys.includes(item.senseKey)) {
+          nextKeys.push(item.senseKey)
+        }
+      }
+      setSelectedSenseKeys((prev) => {
+        if (prev.length === nextKeys.length && prev.every((k, idx) => k === nextKeys[idx])) {
+          return prev
+        }
+        if (nextKeys.length > 0) {
+          setExamplePage(0)
+        }
+        return nextKeys
+      })
+    },
+    [],
+  )
 
   const handleApplyStructuredDefinition = useCallback(
     (nextText: string) => {
@@ -1192,6 +1249,12 @@ export default function App() {
           exampleSortMode={exampleSortMode}
           displayedPronunciations={displayedPronunciations}
           displayedExamples={displayedExamples}
+          exampleCountBySenseKey={exampleCountBySenseKey}
+          hasSelectedSenses={hasSelectedSenses}
+          matchedExampleIds={linkedExamplesResult.matchedIds}
+          matchedExampleCount={linkedExamplesResult.matchedCount}
+          onlySenseMatchedExamples={onlySenseMatchedExamples}
+          senseFilterFallbackToAll={linkedExamplesResult.fallbackToAll}
           orderedSourceIds={orderedSourceIds}
           onDemandModuleState={currentOnDemandState}
           playingTarget={playingTarget}
@@ -1212,6 +1275,11 @@ export default function App() {
           }}
           onDefinitionBlur={handleDefinitionBlur}
           onApplyStructuredDefinition={handleApplyStructuredDefinition}
+          onSelectedDefinitionItemsChange={handleSelectedDefinitionItemsChange}
+          onToggleOnlySenseMatchedExamples={() => {
+            setOnlySenseMatchedExamples((prev) => !prev)
+            setExamplePage(0)
+          }}
           onSelectPronunciation={handleSelectPronunciation}
           onPlayWordAudio={handlePlayWordAudio}
           onRestoreReloomPronunciation={() => void handleRestoreReloomPronunciation()}
