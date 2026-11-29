@@ -10,6 +10,7 @@ from ankiloom.db.connection import open_sqlite_sync
 from ankiloom.dict_engine.raw_index import RawDictStore
 
 _DATA_URI_RE = re.compile(r"^data:[^,]{1,80},.+$", re.IGNORECASE | re.DOTALL)
+_SINGLE_LATIN_WORD_RE = re.compile(r"^[a-z]{3,16}$")
 _CLEAN_LATIN_WORD_RE = re.compile(r"^[a-z][a-z' -]{2,18}$")
 _CLEAN_CJK_WORD_RE = re.compile(r"^[\u3040-\u30ff\u4e00-\u9fff]{2,10}$")
 _NON_ASCII_LANGS = frozenset({"ja", "zh", "ko"})
@@ -240,11 +241,15 @@ def pick_representative_headwords(
     if norm_lang in _NON_ASCII_LANGS:
         preferred = [item for item in parsed if _CLEAN_CJK_WORD_RE.match(item[0])]
     else:
-        preferred = [
-            item
-            for item in parsed
-            if _CLEAN_LATIN_WORD_RE.match(item[0]) or _CLEAN_CJK_WORD_RE.match(item[0])
-        ]
+        single_latin = [item for item in parsed if _SINGLE_LATIN_WORD_RE.match(item[0])]
+        if len(single_latin) >= target_n:
+            preferred = single_latin
+        else:
+            preferred = [
+                item
+                for item in parsed
+                if _CLEAN_LATIN_WORD_RE.match(item[0]) or _CLEAN_CJK_WORD_RE.match(item[0])
+            ]
     pool = preferred if len(preferred) >= target_n else parsed
 
     audio_pool = [item for item in pool if item[2]]
@@ -366,23 +371,25 @@ def build_ai_brief_prompt(
 1. **解析引擎**：Python `BeautifulSoup4`（`lxml`）+ `SoupSieve`。
    - 支持 `:scope > ...`、`:not(...)`、逗号并列多选择器。
    - **不支持** CSS 伪元素（`::before` / `::after`）；若音标斜杠 `/` 等符号由 CSS 伪元素渲染、原始 HTML 文本里没有，请用 `field_transforms.ipa.regex_rules` 补全。
-2. **仅允许使用以下 10 个 `selectors` 键**（按词典实际包含的内容选用，**严禁自创键名**）：
+2. **仅允许使用以下 11 个 `selectors` 键**（按词典实际包含的内容选用，**严禁自创键名**）：
    - **发音作用域**：
      - `entry_head`（可选分块根，防止多词性/同形词头跨块错配）
-     - `ipa`（在 `entry_head` 内提取音标/假名读音）
-     - `word_audio`（在 `entry_head` 内提取 `href`/`src` 以 `sound://` 开头的单词音频；注意用 `:scope >` 或精确类名避免误抓例句音频）
+     - `ipa`（在 `entry_head` 内提取**真实音标/假名读音**，切勿误选词头拼写或音节划分如 `hyphenation`）
+     - `word_audio`（在 `entry_head` 内提取 `href`/`src` 以 `sound://` 开头的单词音频；注意用 `:scope >` 或精确类名/路径前缀避免误抓例句音频）
    - **义项作用域**：
-     - `sense_block`（可选义项分块根）
+     - `sense_block`（可选义项分块根；配置后同块内的义项与例句会自动联动筛选）
+     - `pos`（**释义型词典必填**：提取词性标签，如 `noun`/`verb`/`名`；可位于 `entry_head` 或 `sense_block` 内，引擎会自动将词性绑定至独立 `pos` 字段并从释义文本中剥离已命中的内联 `pos` 节点；纯发音词典可省略）
      - `definition`（在 `sense_block` 内提取主释义）
      - `definition_translation`（可选：双解词典中文释义，与 `definition` 自动拼为 `中文 — 英文`）
      - `example_block`（在 `sense_block` 内提取单条例句容器）
      - `example_text`（可选：在 `example_block` 内提取例句原文；省略则自动取剔除音频与译文后的文本）
      - `example_translation`（可选：在 `example_block` 内提取例句译文）
      - `example_audio`（可选：在 `example_block` 内提取例句 `sound://` 音频）
-3. **可选声明式 `field_transforms` 原语**（仅允许作用于 `ipa` / `definition` / `example_text` / `example_translation`，且仅允许以下 4 个键）：
-   - `multi_match`: `"split"`（默认）或 `"join"`（将同一作用域多个匹配节点合并为一个值，如日语假名+音调）
+3. **可选声明式 `field_transforms` 原语**（可作用于 `ipa` / `word_audio` / `pos` / `definition` / `definition_translation` / `example_text` / `example_translation`，仅允许以下 5 个键）：
+   - `multi_match`: `"split"`（默认）或 `"join"`（将同一作用域多个匹配节点合并为一个值，如日语假名+音调或复合词性）
    - `join_with`: 字符串（默认 `" "`）
    - `inherit_previous`: `true` | `false`（仅 `ipa`：后续 `entry_head` 有音频但未重复标音标时沿用上一个有效音标）
+   - `exclude_selectors`: `["..."]`（在提取该字段前按 CSS 选择器剥离噪音子节点，如角标、词性冗余块或弹窗按钮）
    - `regex_rules`: `[{{pattern: "...", replace: "..."}}]`（Python `re.sub` 语法，注意 YAML 双引号内反斜杠需双写如 `"\\\\1"`）
 4. **结构极乱时的兜底**：若下方原始 HTML 完全没有稳定的标签/类名结构（全是裸 `<br>`/`<font>`），请明确建议改用 `tier: "L3_LLM"` 与 `trigger_mode: "fallback"` 并设置 `regex_preserve_audio: "sound://[^\\"'\\\\s]+"`。
 
@@ -394,6 +401,7 @@ def build_ai_brief_prompt(
 ```html
 <div class="entry">
   <span class="entryhead">
+    <span class="pos">noun</span>
     <span class="pron">/ˈrek.ɔːd/</span>
     <a class="spk" href="sound://hwd/record_uk.mp3">UK</a>
     <a class="spk" href="sound://hwd/record_us.mp3">US</a>
@@ -426,6 +434,7 @@ dictionaries:
           ipa: "span.pron"
           word_audio: ":scope > a.spk[href^='sound://']"
           sense_block: "span.sense"
+          pos: "span.entryhead > span.pos"
           definition: "span.def"
           definition_translation: "span.defcn"
           example_block: "span.example"
@@ -435,6 +444,7 @@ dictionaries:
         field_transforms:
           ipa:
             inherit_previous: true
+    # 注意：field_priority 与 sources 同级（属于 dictionaries.<lang>），切勿缩进到单个 source 内部
     field_priority:
       ipa: ["demo_en"]
       word_audio: ["demo_en"]
@@ -447,7 +457,7 @@ dictionaries:
 ## 3. 你必须严格遵循的输出模板
 
 请只输出：
-1. **一段完整的 YAML 代码块**（按下方模板填写，如果某字段在词典里不存在就直接省略对应选择器键，不需要 `field_transforms` 时可省略整个 `field_transforms` 块）；
+1. **一段完整的 YAML 代码块**（按下方模板填写，如果某字段在词典里确实不存在就直接省略对应选择器键，不需要 `field_transforms` 时可省略整个 `field_transforms` 块；若 `config.local.yaml` 中已存在同语种 `sources:`，用户只需合并其中的 `- id: ...` 条目并在同级 `field_priority` 中追加 `"{dict_id}"`）；
 2. **简短说明（3–5 条以内）**：解释关键选择器选择依据与可能的注意事项（如是否需要 `assets_dir` 放配套 CSS）。
 
 ```yaml
@@ -461,18 +471,23 @@ dictionaries:
         trigger_mode: "{role}"{fallback_comment}
         raw_sqlite_path: "{raw_sqlite_path}"
         selectors:
-          # 按真实 HTML 填写命中的选择器（不存的字段直接删除该行）
+          # 按真实 HTML 填写命中的选择器（词典确实不存在的字段直接删除该行）
           entry_head: "..."
           ipa: "..."
           word_audio: "..."
           sense_block: "..."
+          pos: "..."                    # 释义型词典必填（纯发音词典可删除）
           definition: "..."
+          definition_translation: "..." # 双解词典填写，单语词典删除
           example_block: "..."
+          example_text: "..."
+          example_translation: "..."    # 双解词典填写，单语词典删除
           example_audio: "..."
         # 如需要再保留 field_transforms，不需要则整段删除
         field_transforms:
           ipa:
             inherit_previous: true
+    # field_priority 与 sources 同级，切勿放进 - id 块内
     field_priority:
       ipa: ["{dict_id}"]
       word_audio: ["{dict_id}"]
@@ -496,10 +511,13 @@ dictionaries:
 ## 5. 输出前请你先自检
 
 1. 每个选择器里的标签名与 `class` 是否都**真实出现**在上方 HTML 样本中？（严禁凭记忆猜词典类名）
-2. `word_audio` 会不会误命中例句里的 `sound://` 链接？若会，请加 `:scope >` 或更具体的 `href^='sound://...'` 前缀或类名区分。
-3. 文本中音标首尾是否缺 `/`？若缺，请加 `field_transforms.ipa.regex_rules`。
-4. 生成后我会在本地运行下方命令验收，如有任何 `selector_hits == 0` 或文本错位，我会把 JSON 诊断结果贴回给你修正：
+2. 是否已正确填写 `pos`？（除纯发音词典外，释义型词典必须填写 `pos`，且应精准命中简短词性标签而非整段释义）
+3. `ipa` 是否命中真实音标/读音标签，而**没有**误选词头拼写或音节划分（如 `hyphenation`/`hwd`）？若文本音标首尾缺 `/`，请加 `field_transforms.ipa.regex_rules`。
+4. `word_audio` 会不会误命中例句里的 `sound://` 链接？若会，请加 `:scope >` 或更具体的 `href^='sound://...'` 前缀或类名区分。
+5. `field_priority` 是否与 `sources:` 保持同级缩进（没有误缩进到 `- id:` 内部）？
+6. 生成后我会在本地运行下方命令验收，如有任何选择器的 `never_matched` 或文本错位，我会把 JSON 诊断结果贴回给你修正：
    ```bash
-   uv run ankiloom test-parse "{dict_id}" {sample_words_cli} --json
+   uv run ankiloom check "{dict_id}" {sample_words_cli} --json
+   # （等价旧命令：uv run ankiloom test-parse "{dict_id}" {sample_words_cli} --json）
    ```
 """

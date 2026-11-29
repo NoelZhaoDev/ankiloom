@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from ankiloom.anki.client import AnkiConnectClient, AnkiOfflineError
+from ankiloom.anki.client import AnkiConnectClient, AnkiOfflineError, _should_bypass_proxy
 from ankiloom.anki.delivery import DeliveryStateService
 from ankiloom.api.app import create_app
 from ankiloom.config import AnkiConfig, AppConfig, StorageConfig, TTSConfig, load_config
@@ -216,3 +217,112 @@ anki:
         assert st_online["effective_channel"] == "ankiconnect"
         assert st_online["can_push"] is True
         assert st_online["can_export_apkg"] is True
+
+
+def test_should_bypass_proxy_for_local_and_private_targets() -> None:
+    assert _should_bypass_proxy("http://127.0.0.1:8765") is True
+    assert _should_bypass_proxy("http://localhost:8765") is True
+    assert _should_bypass_proxy("http://[::1]:8765") is True
+    assert _should_bypass_proxy("http://host.docker.internal:8765") is True
+    assert _should_bypass_proxy("http://192.168.1.20:8765") is True
+    assert _should_bypass_proxy("http://my-mac.local:8765") is True
+    assert _should_bypass_proxy("https://anki.example.com:8765") is False
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "content_type"),
+    [
+        (502, "<html><body>502 Bad Gateway (proxy)</body></html>", "text/html"),
+        (503, "Service Unavailable", "text/plain"),
+        (200, "<html>not json</html>", "text/html"),
+    ],
+)
+def test_hybrid_intake_handles_proxy_http_status_and_non_json_without_500(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    body: str,
+    content_type: str,
+) -> None:
+    monkeypatch.delenv("ANKILOOM_DELIVERY_MODE", raising=False)
+    cfg_path = tmp_path / "config.local.yaml"
+    cfg_path.write_text(
+        f"""version: "1.6"
+storage:
+  sqlite_state_db: "{(tmp_path / 'wb.db').as_posix()}"
+  sqlite_dict_cache_db: "{(tmp_path / 'cache.db').as_posix()}"
+  tts_cache_dir: "{(tmp_path / 'tts').as_posix()}"
+  apkg_export_dir: "{(tmp_path / 'exports').as_posix()}"
+  anki_schema_cache_dir: "{(tmp_path / 'anki_schema').as_posix()}"
+tts:
+  enabled: false
+anki:
+  delivery_mode: "hybrid"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+
+    def _proxy_error_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code,
+            text=body,
+            headers={"content-type": content_type},
+            request=request,
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_proxy_error_handler))
+    anki_client = AnkiConnectClient(cfg.anki, http_client=http_client)
+    app = create_app(cfg, config_path=cfg_path, anki_client=anki_client)
+
+    with TestClient(app) as client:
+        st = client.get("/api/anki/status").json()
+        assert st["effective_channel"] == "apkg"
+        assert st["anki_online"] is False
+
+        resp = client.post("/api/intake/paste", json={"text": "serendipity", "lang": "en"})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["imported_count"] == 1
+        assert "Anki 不可达，已按本地历史去重" in data["message"]
+
+
+def test_hybrid_intake_invalidates_stale_online_cache_on_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANKILOOM_DELIVERY_MODE", raising=False)
+    cfg_path = tmp_path / "config.local.yaml"
+    cfg_path.write_text(
+        f"""version: "1.6"
+storage:
+  sqlite_state_db: "{(tmp_path / 'wb.db').as_posix()}"
+  sqlite_dict_cache_db: "{(tmp_path / 'cache.db').as_posix()}"
+  tts_cache_dir: "{(tmp_path / 'tts').as_posix()}"
+  apkg_export_dir: "{(tmp_path / 'exports').as_posix()}"
+  anki_schema_cache_dir: "{(tmp_path / 'anki_schema').as_posix()}"
+tts:
+  enabled: false
+anki:
+  delivery_mode: "hybrid"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    mock_anki = _SwitchableAnkiClient(cfg.anki, online=True)
+    app = create_app(cfg, config_path=cfg_path, anki_client=mock_anki)
+
+    with TestClient(app) as client:
+        # Warm cache while Anki is online
+        assert client.get("/api/anki/status").json()["effective_channel"] == "ankiconnect"
+
+        # Now Anki closes within the 10s TTL window
+        mock_anki.online = False
+        resp = client.post("/api/intake/paste", json={"text": "lucid", "lang": "en"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["imported_count"] == 1
+        assert "Anki 不可达，已按本地历史去重" in resp.json()["message"]
+
+        # Delivery cache should have been invalidated so /api/anki/status reflects apkg immediately
+        st = client.get("/api/anki/status").json()
+        assert st["effective_channel"] == "apkg"
+        assert st["anki_online"] is False

@@ -237,6 +237,35 @@ def _format_size_mb(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
+_L2_SELECTOR_PARENT: dict[str, str] = {
+    "ipa": "entry_head",
+    "word_audio": "entry_head",
+    "definition": "sense_block",
+    "definition_translation": "sense_block",
+    "example_block": "sense_block",
+    "example_text": "example_block",
+    "example_translation": "example_block",
+    "example_audio": "example_block",
+}
+_IPA_STRIP_CHARS_RE = re.compile(r"[\s/\[\]()ˈˌ'·•.\-]+")
+_ASCII_WORD_ONLY_RE = re.compile(r"^[a-z]+$")
+_NON_IPA_LATIN_HINT_CHARS = frozenset({"c", "q", "x", "y"})
+
+
+def _looks_like_headword_not_ipa(ipa_value: str, headword: str) -> bool:
+    """Detect common selector mistake (e.g. matching headword/hyphenation instead of IPA)."""
+    raw_ipa = ipa_value.strip()
+    if not raw_ipa:
+        return False
+    norm_ipa = _IPA_STRIP_CHARS_RE.sub("", raw_ipa).lower()
+    norm_hw = _IPA_STRIP_CHARS_RE.sub("", headword.strip()).lower()
+    if len(norm_hw) < 3 or norm_ipa != norm_hw:
+        return False
+    if not _ASCII_WORD_ONLY_RE.match(norm_ipa):
+        return False
+    return len(norm_hw) >= 5 or any(ch in _NON_IPA_LATIN_HINT_CHARS for ch in norm_ipa)
+
+
 def _compute_l2_selector_hits(raw_html: str, selectors: dict[str, str]) -> dict[str, int]:
     """Count selector matches within the same hierarchical scopes used by L2CssParser."""
     soup = BeautifulSoup(raw_html, "lxml")
@@ -285,6 +314,69 @@ def _compute_l2_selector_hits(raw_html: str, selectors: dict[str, str]) -> dict[
             hits[key] = sum(len(scope.select(sel)) for scope in target_scopes)
 
     return hits
+
+
+def _probe_corpus_selector_hits(
+    sqlite_path: Path,
+    selectors: dict[str, str],
+    *,
+    exclude_keys_lower: set[str],
+    sample_limit: int = 25,
+) -> tuple[int, dict[str, int], dict[str, int]]:
+    """Probe strided entries across Raw SQLite to tell 'absent in entry' from 'broken selector'."""
+    configured_keys = [k for k, v in selectors.items() if v]
+    matched_entries = {k: 0 for k in configured_keys}
+    total_hits = {k: 0 for k in configured_keys}
+    if not configured_keys or sample_limit <= 0:
+        return 0, matched_entries, total_hits
+
+    with open_sqlite_sync(sqlite_path, read_only=True) as conn:
+        total_entries = int(conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
+        if total_entries == 0:
+            return 0, matched_entries, total_hits
+
+        stride = max(1, total_entries // max(sample_limit * 4, 1))
+        rows = conn.execute(
+            """
+            SELECT key, html
+            FROM entries
+            WHERE (id % ?) = 0 AND LENGTH(html) >= 120
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (stride, sample_limit * 3),
+        ).fetchall()
+        if len(rows) < sample_limit:
+            rows = conn.execute(
+                """
+                SELECT key, html
+                FROM entries
+                WHERE LENGTH(html) > 0
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (sample_limit * 3,),
+            ).fetchall()
+
+    probed = 0
+    for row in rows:
+        key_low = str(row["key"] or "").strip().lower()
+        if key_low in exclude_keys_lower:
+            continue
+        html = str(row["html"] or "")
+        if not html.strip():
+            continue
+        hits = _compute_l2_selector_hits(html, selectors)
+        probed += 1
+        for k in configured_keys:
+            cnt = hits.get(k, 0)
+            if cnt > 0:
+                matched_entries[k] += 1
+                total_hits[k] += cnt
+        if probed >= sample_limit:
+            break
+
+    return probed, matched_entries, total_hits
 
 
 def _check_mdd_exists(store: RawDictStore, dict_id: str, uri: str | None) -> bool | None:
@@ -794,6 +886,22 @@ def test_parse(
 
     results_out: list[dict[str, Any]] = []
     any_missing_word = False
+    config_warnings: list[str] = []
+    selector_summary: dict[str, dict[str, Any]] = {}
+
+    if source.tier == "L2_CSS":
+        if not any(v for v in source.selectors.values()):
+            config_warnings.append(
+                f"No selectors configured for L2_CSS dictionary '{source.id}' — "
+                f'run `uv run ankiloom adapt "{source.id}"` to generate selectors'
+            )
+        elif (
+            source.selectors.get("definition") or source.selectors.get("definition_translation")
+        ) and not source.selectors.get("pos"):
+            config_warnings.append(
+                "Missing 'pos' selector: definition is configured without selectors.pos "
+                "(pos is required for structured senses and independent POS Anki field mapping)"
+            )
 
     for hw in headwords:
         lookup = store.lookup_sync(hw)
@@ -818,11 +926,6 @@ def test_parse(
         elif source.tier == "L2_CSS":
             parsed = l2_parser.parse(source, lookup.resolved_key, lookup.html)
             selector_hits = _compute_l2_selector_hits(lookup.html, source.selectors)
-            for sel_key, cnt in selector_hits.items():
-                if cnt == 0:
-                    diagnostics.append(
-                        f"Selector '{sel_key}' ({source.selectors.get(sel_key)}) matched 0 nodes"
-                    )
         else:
             # L3_LLM runs against an LLM at runtime; provide deterministic offline pre-check
             allowed_uris = sorted(
@@ -855,10 +958,18 @@ def test_parse(
             continue
 
         prons_out = []
+        suspicious_ipa_values: list[str] = []
         for p in parsed.pronunciations:
             mdd_ok = _check_mdd_exists(store, source.id, p.audio_uri)
             if mdd_ok is False:
                 diagnostics.append(f"Word audio missing in MDD media table: {p.audio_uri}")
+            if (
+                source.tier == "L2_CSS"
+                and p.value
+                and _looks_like_headword_not_ipa(p.value, parsed.resolved_key)
+                and p.value not in suspicious_ipa_values
+            ):
+                suspicious_ipa_values.append(p.value)
             prons_out.append(
                 {
                     "value": p.value,
@@ -866,6 +977,11 @@ def test_parse(
                     "audio_uri": p.audio_uri,
                     "mdd_exists": mdd_ok,
                 }
+            )
+        for bad_ipa in suspicious_ipa_values:
+            diagnostics.append(
+                f"Extracted IPA '{bad_ipa}' looks identical to headword '{parsed.resolved_key}' "
+                "— check selectors.ipa (may be matching headword/hyphenation instead of phonetics)"
             )
 
         exs_out = []
@@ -882,12 +998,6 @@ def test_parse(
                 }
             )
 
-        if not prons_out and (source.selectors.get("ipa") or source.selectors.get("word_audio")):
-            diagnostics.append("No pronunciations extracted despite configured ipa/word_audio selectors")
-        if not parsed.definitions and (
-            source.selectors.get("definition") or source.selectors.get("definition_translation")
-        ):
-            diagnostics.append("No definitions extracted despite configured definition selector")
         long_pos = [
             item.pos for item in parsed.definition_items if item.pos and len(item.pos) > 24
         ]
@@ -896,8 +1006,6 @@ def test_parse(
                 f"POS label looks unusually long ({len(long_pos[0])} chars): "
                 f"'{long_pos[0][:30]}...' — consider narrowing selectors.pos"
             )
-        if not exs_out and source.selectors.get("example_block"):
-            diagnostics.append("No examples extracted despite configured example_block selector")
 
         def_items_out = [
             {
@@ -917,6 +1025,7 @@ def test_parse(
                 "resolved_key": parsed.resolved_key,
                 "hops": lookup.hops,
                 "selector_hits": selector_hits,
+                "absent_in_entry": [],
                 "pronunciations": prons_out,
                 "definitions": parsed.definitions,
                 "definition_items": def_items_out,
@@ -926,12 +1035,177 @@ def test_parse(
             }
         )
 
+    # Cross-word & strided corpus verification for L2_CSS selectors:
+    # distinguishes "entry genuinely has no data for this selector" vs "selector never matches / broken".
+    found_l2_items = [
+        item for item in results_out if item.get("found") and item.get("tier") == "L2_CSS"
+    ]
+    if source.tier == "L2_CSS" and found_l2_items:
+        configured_keys = [k for k, v in source.selectors.items() if v]
+        tested_matched_words = {
+            k: sum(1 for item in found_l2_items if item["selector_hits"].get(k, 0) > 0)
+            for k in configured_keys
+        }
+        tested_total_hits = {
+            k: sum(int(item["selector_hits"].get(k, 0)) for item in found_l2_items)
+            for k in configured_keys
+        }
+        zero_on_tested = [k for k in configured_keys if tested_total_hits.get(k, 0) == 0]
+
+        probed_count = 0
+        corpus_matched: dict[str, int] = {}
+        corpus_total: dict[str, int] = {}
+        if zero_on_tested:
+            exclude_lower = {
+                str(item.get("resolved_key") or item.get("query") or "").strip().lower()
+                for item in found_l2_items
+            }
+            probed_count, corpus_matched, corpus_total = _probe_corpus_selector_hits(
+                sqlite_path,
+                source.selectors,
+                exclude_keys_lower=exclude_lower,
+                sample_limit=25,
+            )
+
+        found_count = len(found_l2_items)
+        for k in configured_keys:
+            m_tested = tested_matched_words[k]
+            t_tested = tested_total_hits[k]
+            m_corpus = corpus_matched.get(k, 0) if zero_on_tested else None
+            if m_tested == found_count:
+                status = "ok"
+                note = f"matched {m_tested}/{found_count} tested word(s)"
+            elif m_tested > 0:
+                status = "entry_absent_some"
+                note = (
+                    f"valid selector ({m_tested}/{found_count} tested words matched; "
+                    "0-hit words likely lack this data in the dictionary)"
+                )
+            elif probed_count > 0 and (m_corpus or 0) > 0:
+                status = "entry_absent_all_tested"
+                note = (
+                    f"valid selector (0/{found_count} tested words, but matched {m_corpus}/{probed_count} "
+                    "sampled corpus entries; tested words likely lack this data)"
+                )
+            else:
+                status = "never_matched"
+                parent_k = _L2_SELECTOR_PARENT.get(k)
+                parent_matched_somewhere = (
+                    parent_k is not None
+                    and (
+                        tested_matched_words.get(parent_k, 0) > 0
+                        or corpus_matched.get(parent_k, 0) > 0
+                    )
+                )
+                if parent_matched_somewhere:
+                    note = (
+                        f"parent '{parent_k}' matched, but '{k}' matched 0 across tested words"
+                        + (f" and {probed_count} corpus entries" if probed_count > 0 else "")
+                        + " — likely misconfigured"
+                    )
+                elif probed_count > 0:
+                    note = (
+                        f"matched 0 across {found_count} tested word(s) and {probed_count} corpus entries "
+                        "— likely misconfigured (or field absent in entire dictionary)"
+                    )
+                else:
+                    note = (
+                        f"matched 0 across {found_count} tested word(s) "
+                        "— likely misconfigured"
+                    )
+            selector_summary[k] = {
+                "selector": source.selectors[k],
+                "status": status,
+                "tested_matched_words": m_tested,
+                "tested_words": found_count,
+                "tested_total_hits": t_tested,
+                "corpus_probed": probed_count if zero_on_tested else 0,
+                "corpus_matched_entries": m_corpus,
+                "corpus_total_hits": corpus_total.get(k, 0) if zero_on_tested else None,
+                "note": note,
+            }
+
+        def _is_valid_elsewhere(sel_key: str) -> bool:
+            info = selector_summary.get(sel_key)
+            return info is not None and info["status"] in {
+                "entry_absent_some",
+                "entry_absent_all_tested",
+            }
+
+        for item in found_l2_items:
+            hits = item["selector_hits"]
+            item_diags: list[str] = item["diagnostics"]
+            absent_notes: list[str] = item["absent_in_entry"]
+
+            # Group absent children under an absent parent container to avoid noisy cascade errors
+            absent_parents_on_entry: set[str] = set()
+            for k in configured_keys:
+                if hits.get(k, 0) != 0:
+                    continue
+                st = selector_summary[k]["status"]
+                parent_k = _L2_SELECTOR_PARENT.get(k)
+                if st in {"entry_absent_some", "entry_absent_all_tested"}:
+                    if parent_k and parent_k in absent_parents_on_entry:
+                        continue
+                    children = [
+                        ck
+                        for ck in configured_keys
+                        if _L2_SELECTOR_PARENT.get(ck) == k and hits.get(ck, 0) == 0
+                    ]
+                    if children:
+                        absent_parents_on_entry.add(k)
+                        absent_notes.append(
+                            f"{k} (原词典该词条无此数据；同步跳过子选择器 {', '.join(children)})"
+                        )
+                    else:
+                        absent_notes.append(f"{k} (原词典该词条无此数据)")
+                elif st == "never_matched":
+                    if (
+                        parent_k
+                        and parent_k in selector_summary
+                        and selector_summary[parent_k]["status"] == "never_matched"
+                    ):
+                        continue
+                    item_diags.append(
+                        f"Selector '{k}' ({source.selectors[k]}) never matched: {selector_summary[k]['note']}"
+                    )
+
+            # Content-level extraction checks (only warn if selector is NOT simply entry_absent)
+            pron_keys = [k for k in ("ipa", "word_audio") if k in selector_summary]
+            if not item["pronunciations"] and pron_keys:
+                all_pron_absent = all(
+                    hits.get(k, 0) == 0 and _is_valid_elsewhere(k) for k in pron_keys
+                )
+                if not all_pron_absent:
+                    item_diags.append(
+                        "No pronunciations extracted despite configured ipa/word_audio selectors"
+                    )
+
+            def_keys = [k for k in ("definition", "definition_translation") if k in selector_summary]
+            if not item["definitions"] and def_keys:
+                all_def_absent = all(
+                    hits.get(k, 0) == 0 and _is_valid_elsewhere(k) for k in def_keys
+                )
+                if not all_def_absent:
+                    item_diags.append(
+                        "No definitions extracted despite configured definition selector"
+                    )
+
+            if not item["examples"] and "example_block" in selector_summary:
+                ex_absent = hits.get("example_block", 0) == 0 and _is_valid_elsewhere("example_block")
+                if not ex_absent:
+                    item_diags.append(
+                        "No examples extracted despite configured example_block selector"
+                    )
+
     payload = {
         "dict_id": source.id,
         "label": source.label,
         "tier": source.tier,
         "cache_version": source.effective_cache_version(),
         "raw_sqlite_path": str(sqlite_path),
+        "config_warnings": config_warnings,
+        "selector_summary": selector_summary,
         "results": results_out,
     }
 
@@ -945,6 +1219,19 @@ def test_parse(
         f"Dictionary '{source.label}' ({source.id}) | tier={source.tier} | "
         f"cache_version={payload['cache_version']}"
     )
+    for warn in config_warnings:
+        typer.secho(f"  [!] Config: {warn}", fg=typer.colors.YELLOW)
+    if selector_summary:
+        typer.echo("  Selector Summary:")
+        for sel_key, info in selector_summary.items():
+            st = info["status"]
+            if st == "ok":
+                tag, color = "OK", typer.colors.GREEN
+            elif st in {"entry_absent_some", "entry_absent_all_tested"}:
+                tag, color = "VALID (some entries lack data)", typer.colors.CYAN
+            else:
+                tag, color = "NEVER MATCHED", typer.colors.RED
+            typer.secho(f"    - {sel_key}: [{tag}] {info['note']}", fg=color)
     for item in results_out:
         typer.echo(f"\n=== {item['query']} ===")
         if not item["found"]:
@@ -990,6 +1277,8 @@ def test_parse(
                     ok_label = "OK" if ex["mdd_exists"] else "MISSING"
                     audio = f" | audio={ex['audio_uri']} [{ok_label}]"
                 typer.echo(f"    - {ex['text']}{trans}{audio}")
+        for absent in item.get("absent_in_entry") or []:
+            typer.secho(f"  [~] {absent}", fg=typer.colors.CYAN)
         for diag in item.get("diagnostics") or []:
             typer.secho(f"  [!] {diag}", fg=typer.colors.YELLOW)
 

@@ -265,9 +265,12 @@ def test_dump_raw_compact_and_ai_brief_cli(tmp_path: Path) -> None:
     assert "1-Shot" in content
     assert 'id: "sample_en"' in content
     assert 'label: "示例词典"' in content
+    assert "pos:" in content
+    assert "exclude_selectors" in content
+    assert "uv run ankiloom check" in content
     assert "uv run ankiloom test-parse" in content
     assert "```html" in content
-    assert len(content) < 16000
+    assert len(content) < 18000
 
 
 def test_pick_representative_headwords_prefers_cjk_for_ja(tmp_path: Path) -> None:
@@ -288,5 +291,143 @@ def test_pick_representative_headwords_prefers_cjk_for_ja(tmp_path: Path) -> Non
 
     picked = pick_representative_headwords(sqlite_path, count=2, lang="ja")
     assert set(picked) == {"食べる", "静か"}
+
+
+def test_check_distinguishes_entry_absent_from_never_matched_and_flags_missing_pos_and_fake_ipa(
+    tmp_path: Path,
+) -> None:
+    mdx_path = write_synthetic_mdx(
+        tmp_path / "diag.mdx",
+        [
+            (
+                "decease",
+                '<div class="entry"><span class="head"><span class="hwd">decease</span>'
+                '<span class="pron">/dɪˈsiːs/</span><span class="pos">noun</span>'
+                '<a class="w-aud" href="sound://audio/decease.mp3">UK</a></span>'
+                '<div class="sense"><span class="def">death</span>'
+                '<div class="ex"><span class="en">On his decease, the estate passed on.</span>'
+                '<span class="zh">他去世后，财产移交了。</span></div></div></div>',
+            ),
+            (
+                "bidet",
+                '<div class="entry"><span class="head"><span class="hwd">bidet</span>'
+                '<span class="pron">/ˈbiːdeɪ/</span><span class="pos">noun</span>'
+                '<a class="w-aud" href="sound://audio/bidet.mp3">UK</a></span>'
+                '<div class="sense"><span class="def">a low basin for washing</span></div></div>',
+            ),
+            (
+                "test",
+                '<div class="entry"><span class="head"><span class="hwd">test</span>'
+                '<span class="pron">/test/</span><span class="pos">noun</span>'
+                '<a class="w-aud" href="sound://audio/test.mp3">UK</a></span>'
+                '<div class="sense"><span class="def">an exam</span>'
+                '<div class="ex"><span class="en">Take a test.</span>'
+                '<span class="zh">参加考试。</span></div></div></div>',
+            ),
+        ],
+        title="Diagnostic Synthetic Dict",
+    )
+    write_synthetic_mdd(
+        tmp_path / "diag.mdd",
+        [
+            ("\\audio\\decease.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00a"),
+            ("\\audio\\bidet.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00b"),
+            ("\\audio\\test.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00c"),
+        ],
+    )
+    sqlite_path = tmp_path / "diag.sqlite"
+    assert runner.invoke(cli.app, ["index", str(mdx_path), "--out", str(sqlite_path)]).exit_code == 0
+
+    # Case 1: valid config with pos -> `bidet` lacks examples, classified as entry_absent (zero diagnostics!)
+    good_cfg = tmp_path / "good.yaml"
+    good_cfg.write_text(
+        f"""version: "1.6"
+dictionaries:
+  en:
+    sources:
+      - id: "diag_good"
+        label: "Diag Good"
+        enabled: true
+        tier: "L2_CSS"
+        trigger_mode: "always"
+        raw_sqlite_path: "{sqlite_path.as_posix()}"
+        selectors:
+          entry_head: ".head"
+          ipa: ".pron"
+          word_audio: "a.w-aud[href^='sound://']"
+          sense_block: ".sense"
+          pos: ".pos"
+          definition: ".def"
+          example_block: ".ex"
+          example_text: ".en"
+          example_translation: ".zh"
+""",
+        encoding="utf-8",
+    )
+
+    res_both = runner.invoke(
+        cli.app, ["check", "diag_good", "decease", "bidet", "--config", str(good_cfg), "--json"]
+    )
+    assert res_both.exit_code == 0, res_both.output
+    data_both = json.loads(res_both.output)
+    assert data_both["config_warnings"] == []
+    assert data_both["selector_summary"]["example_block"]["status"] == "entry_absent_some"
+    assert data_both["results"][0]["diagnostics"] == []
+    assert data_both["results"][1]["diagnostics"] == []
+    assert len(data_both["results"][1]["absent_in_entry"]) == 1
+    assert "example_block" in data_both["results"][1]["absent_in_entry"][0]
+
+    # Even testing ONLY `bidet` triggers corpus probe -> discovers examples in corpus -> entry_absent_all_tested
+    res_single = runner.invoke(
+        cli.app, ["check", "diag_good", "bidet", "--config", str(good_cfg), "--json"]
+    )
+    assert res_single.exit_code == 0, res_single.output
+    data_single = json.loads(res_single.output)
+    assert data_single["selector_summary"]["example_block"]["status"] == "entry_absent_all_tested"
+    assert data_single["selector_summary"]["example_block"]["corpus_matched_entries"] >= 1
+    assert data_single["results"][0]["diagnostics"] == []
+
+    # Short real IPA `/test/` on `test` must NOT trigger false-positive fake-IPA warning
+    res_test_word = runner.invoke(
+        cli.app, ["check", "diag_good", "test", "--config", str(good_cfg), "--json"]
+    )
+    assert res_test_word.exit_code == 0, res_test_word.output
+    assert json.loads(res_test_word.output)["results"][0]["diagnostics"] == []
+
+    # Case 2: missing pos, broken example_translation selector, and fake IPA matching `.hwd`
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text(
+        f"""version: "1.6"
+dictionaries:
+  en:
+    sources:
+      - id: "diag_bad"
+        label: "Diag Bad"
+        enabled: true
+        tier: "L2_CSS"
+        trigger_mode: "always"
+        raw_sqlite_path: "{sqlite_path.as_posix()}"
+        selectors:
+          entry_head: ".head"
+          ipa: ".hwd"
+          word_audio: "a.w-aud[href^='sound://']"
+          sense_block: ".sense"
+          definition: ".def"
+          example_block: ".ex"
+          example_text: ".en"
+          example_translation: ".nonexistent_trans"
+""",
+        encoding="utf-8",
+    )
+    res_bad = runner.invoke(
+        cli.app, ["check", "diag_bad", "decease", "bidet", "--config", str(bad_cfg), "--json"]
+    )
+    assert res_bad.exit_code == 0, res_bad.output
+    data_bad = json.loads(res_bad.output)
+    assert any("Missing 'pos' selector" in w for w in data_bad["config_warnings"])
+    assert data_bad["selector_summary"]["example_translation"]["status"] == "never_matched"
+    decease_diags = data_bad["results"][0]["diagnostics"]
+    assert any("looks identical to headword" in d for d in decease_diags)
+    assert any("example_translation" in d and "never matched" in d for d in decease_diags)
 
 

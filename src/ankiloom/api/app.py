@@ -150,6 +150,7 @@ def build_container(
         dedup_mode_resolver=lambda lang: anki_sync.config.anki.mapping_for_lang(lang).dedup_mode,
         delivery_mode_resolver=lambda: anki_sync.config.anki.delivery_mode,
         effective_channel_resolver=delivery.get_effective_channel,
+        on_anki_offline=delivery.invalidate,
     )
     return AppContainer(
         config=config,

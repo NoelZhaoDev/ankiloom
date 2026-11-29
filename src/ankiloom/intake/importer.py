@@ -169,6 +169,7 @@ class IntakeService:
         dedup_mode_resolver: DedupModeResolver | None = None,
         delivery_mode_resolver: DeliveryModeResolver | None = None,
         effective_channel_resolver: EffectiveChannelResolver | None = None,
+        on_anki_offline: Callable[[], None] | None = None,
     ) -> None:
         self.repo = repo
         self.default_lang = default_lang.strip().lower() or "en"
@@ -177,6 +178,7 @@ class IntakeService:
         self.dedup_mode_resolver = dedup_mode_resolver
         self.delivery_mode_resolver = delivery_mode_resolver
         self.effective_channel_resolver = effective_channel_resolver
+        self.on_anki_offline = on_anki_offline
 
     async def import_file(
         self,
@@ -314,6 +316,8 @@ class IntakeService:
                             if int(v) > 0
                         }
                     except AnkiOfflineError:
+                        if self.on_anki_offline is not None:
+                            self.on_anki_offline()
                         if delivery_mode == "hybrid":
                             used_hybrid_offline_local = True
                             local_known = await self.repo.get_known_headwords(lang)
@@ -328,6 +332,8 @@ class IntakeService:
                             normalize_headword(w): 1 for w in remote_known
                         }
                     except AnkiOfflineError:
+                        if self.on_anki_offline is not None:
+                            self.on_anki_offline()
                         if delivery_mode == "hybrid":
                             used_hybrid_offline_local = True
                             local_known = await self.repo.get_known_headwords(lang)
@@ -349,6 +355,8 @@ class IntakeService:
             try:
                 remote_known = await self.anki_dedup_checker(lang, hw_list)
             except AnkiOfflineError:
+                if self.on_anki_offline is not None:
+                    self.on_anki_offline()
                 if delivery_mode == "hybrid":
                     used_hybrid_offline_local = True
                     known_by_lang[lang] = await self.repo.get_known_headwords(lang)

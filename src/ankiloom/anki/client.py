@@ -1,12 +1,30 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from ankiloom.config import AnkiConfig
 from ankiloom.models import ErrorCode
+
+
+def _should_bypass_proxy(url: str) -> bool:
+    """Return True for loopback, Docker host aliases, and private LAN targets."""
+    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in {"localhost", "host.docker.internal", "gateway.docker.internal"}:
+        return True
+    if host.endswith((".local", ".internal", ".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified
+    except ValueError:
+        return False
 
 
 class AnkiOfflineError(RuntimeError):
@@ -54,11 +72,20 @@ class AnkiConnectClient:
                     timeout=self.config.timeout_sec,
                 )
             else:
-                async with httpx.AsyncClient(timeout=self.config.timeout_sec) as client:
+                trust_env = not _should_bypass_proxy(self.config.connect_url)
+                async with httpx.AsyncClient(
+                    timeout=self.config.timeout_sec,
+                    trust_env=trust_env,
+                ) as client:
                     resp = await client.post(self.config.connect_url, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError) as exc:
+        except httpx.HTTPStatusError as exc:
+            raise AnkiOfflineError(
+                f"{ErrorCode.E_ANKI_OFF}: AnkiConnect returned HTTP {exc.response.status_code} "
+                f"at {self.config.connect_url}: {exc}"
+            ) from exc
+        except (httpx.HTTPError, ValueError) as exc:
             raise AnkiOfflineError(
                 f"{ErrorCode.E_ANKI_OFF}: Unable to reach AnkiConnect at {self.config.connect_url}: {exc}"
             ) from exc
