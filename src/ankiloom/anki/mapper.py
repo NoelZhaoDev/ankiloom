@@ -49,6 +49,14 @@ class AnkiFieldMapper:
     def filter_reloom_fields(
         rendered_fields: dict[str, str], mapping: AnkiMappingConfig
     ) -> dict[str, str]:
-        """AGENTS.md §1 Anti-Overwrite Iron Rule: ONLY allow reloom_updatable_fields."""
+        """AGENTS.md §1 Anti-Overwrite Iron Rule: ONLY allow reloom_updatable_fields.
+
+        Also skips fields whose mapping template is blank (`""`) so accidental empty mappings
+        can never wipe existing Anki note content during Re-loom.
+        """
         allowed = set(mapping.reloom_updatable_fields)
-        return {k: v for k, v in rendered_fields.items() if k in allowed}
+        return {
+            k: v
+            for k, v in rendered_fields.items()
+            if k in allowed and str(mapping.fields.get(k, "")).strip()
+        }

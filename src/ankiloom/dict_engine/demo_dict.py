@@ -617,7 +617,7 @@ def build_demo_dictionaries(dicts_out_dir: Path) -> list[DemoDictSpec]:
             label="AnkiLoom 示例词典 (EN)",
             sqlite_path=en_path,
             entry_count=en_count,
-            sample_words=("ephemeral", "serendipity", "ubiquitous", "resilient", "pragmatic"),
+            sample_words=tuple(str(item["word"]) for item in DEMO_EN_ENTRIES),
         ),
         DemoDictSpec(
             id="demo_ja",
@@ -625,6 +625,6 @@ def build_demo_dictionaries(dicts_out_dir: Path) -> list[DemoDictSpec]:
             label="AnkiLoom 示例词典 (JA)",
             sqlite_path=ja_path,
             entry_count=ja_count,
-            sample_words=("刹那", "曖昧", "木漏れ日", "余韻"),
+            sample_words=tuple(str(item["word"]) for item in DEMO_JA_ENTRIES),
         ),
     ]

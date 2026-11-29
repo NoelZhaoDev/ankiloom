@@ -40,6 +40,7 @@ interface IntakeModalProps {
   open: boolean
   defaultLang: string
   ankiOnline: boolean
+  demoWordsByLang?: Record<string, string[]>
   onRefreshAnkiStatus: () => Promise<void> | void
   onClose: () => void
   onImported: (summary: IntakeSummary) => void
@@ -51,6 +52,7 @@ export function IntakeModal({
   open,
   defaultLang,
   ankiOnline,
+  demoWordsByLang,
   onRefreshAnkiStatus,
   onClose,
   onImported,
@@ -63,16 +65,36 @@ export function IntakeModal({
   const [offlinePending, setOfflinePending] = useState<OfflinePendingAction | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const onRefreshRef = useRef(onRefreshAnkiStatus)
+  onRefreshRef.current = onRefreshAnkiStatus
 
   useEffect(() => {
     if (open) {
       setError(null)
       setOfflinePending(null)
-      void onRefreshAnkiStatus()
+      void onRefreshRef.current()
     }
-  }, [open, onRefreshAnkiStatus])
+  }, [open])
 
   if (!open) return null
+
+  const activeDemoWords = demoWordsByLang?.[lang.trim().toLowerCase()] ?? []
+
+  const appendDemoWords = (words: string[]) => {
+    if (words.length === 0) return
+    setPasteText((prev) => {
+      const existing = new Set(
+        prev
+          .split(/\r?\n/)
+          .map((line) => line.split(/\t|\s{2,}/)[0]?.trim().toLowerCase())
+          .filter(Boolean),
+      )
+      const toAdd = words.filter((w) => !existing.has(w.trim().toLowerCase()))
+      if (toAdd.length === 0) return prev
+      const trimmed = prev.trimEnd()
+      return trimmed ? `${trimmed}\n${toAdd.join('\n')}` : toAdd.join('\n')
+    })
+  }
 
   const insertAtSelection = (inserted: string) => {
     const el = textareaRef.current
@@ -261,6 +283,43 @@ export function IntakeModal({
                 }
                 className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50/50 dark:bg-stone-950 p-3 font-mono text-sm text-stone-800 dark:text-stone-100 [tab-size:4] placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:border-stone-400 dark:focus:border-stone-500 focus:bg-white dark:focus:bg-stone-950 focus:outline-none"
               />
+              {activeDemoWords.length > 0 && (
+                <div className="rounded-lg border border-sky-200/80 dark:border-sky-900/80 bg-sky-50/60 dark:bg-sky-950/35 px-3 py-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-sky-900 dark:text-sky-200">
+                    <span className="font-medium">
+                      已启用内置示例词典（{activeDemoWords.length} 词，点击追加）
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => appendDemoWords(activeDemoWords.slice(0, 3))}
+                        className="rounded border border-sky-300 dark:border-sky-700 bg-white/90 dark:bg-sky-900/50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900 cursor-pointer"
+                      >
+                        填入 3 词
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => appendDemoWords(activeDemoWords)}
+                        className="rounded border border-sky-300 dark:border-sky-700 bg-white/90 dark:bg-sky-900/50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900 cursor-pointer"
+                      >
+                        填入全部
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                    {activeDemoWords.map((word) => (
+                      <button
+                        key={word}
+                        type="button"
+                        onClick={() => appendDemoWords([word])}
+                        className="rounded-full border border-sky-200 dark:border-sky-800 bg-white/90 dark:bg-stone-900/80 px-2 py-0.5 font-mono text-[11px] text-sky-900 dark:text-sky-200 hover:border-sky-400 hover:bg-sky-100/70 dark:hover:bg-sky-900/60 transition cursor-pointer"
+                      >
+                        + {word}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"

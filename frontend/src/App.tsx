@@ -79,6 +79,27 @@ function resolveAnkiFieldForExtraKey(
   return null
 }
 
+const BUILTIN_DEMO_WORDS: Record<string, string[]> = {
+  demo_en: [
+    'ephemeral',
+    'serendipity',
+    'ubiquitous',
+    'resilient',
+    'pragmatic',
+    'meticulous',
+    'eloquent',
+    'nuance',
+    'candid',
+    'alleviate',
+    'ambiguous',
+    'catalyst',
+    'empirical',
+    'inevitable',
+    'versatile',
+  ],
+  demo_ja: ['刹那', '曖昧', '木漏れ日', '余韻', '繊細', '斬新', '本質', '調和'],
+}
+
 export default function App() {
   const viewportTier = useViewportTier()
   const { isDark, toggleTheme } = useTheme()
@@ -120,6 +141,7 @@ export default function App() {
   const [rawLoading, setRawLoading] = useState(false)
 
   // TTS, Anki mappings & runtime config synced on startup and config hot-reload
+  const [ttsEnabled, setTtsEnabled] = useState(true)
   const [ttsEngine, setTtsEngine] = useState('edge_tts')
   const [ttsVoices, setTtsVoices] = useState<Record<string, string>>({})
   const [runtimeDefaultLang, setRuntimeDefaultLang] = useState('en')
@@ -127,12 +149,14 @@ export default function App() {
     NonNullable<NonNullable<SanitizedAppConfig['anki']>['mappings']>
   >({})
   const [enabledDictCounts, setEnabledDictCounts] = useState<Record<string, number> | null>(null)
+  const [demoWordsByLang, setDemoWordsByLang] = useState<Record<string, string[]>>({})
 
   // Rollback snapshots for reversing selected_fields when user toggles off an on_demand module
   const onDemandRollbackRef = useRef<Record<string, Record<string, OnDemandRollbackSnapshot>>>({})
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [generatingExamples, setGeneratingExamples] = useState(false)
+  const [synthesizingWordTts, setSynthesizingWordTts] = useState(false)
   const [cloningProposal, setCloningProposal] = useState(false)
   const [enrichingDictId, setEnrichingDictId] = useState<string | null>(null)
   const [selectingExampleId, setSelectingExampleId] = useState<string | null>(null)
@@ -234,6 +258,7 @@ export default function App() {
   const refreshTtsConfig = useCallback(async () => {
     try {
       const cfg = await api.getConfig()
+      if (cfg.tts?.enabled !== undefined) setTtsEnabled(Boolean(cfg.tts.enabled))
       if (cfg.tts?.default_engine) setTtsEngine(cfg.tts.default_engine)
       if (cfg.tts?.voices) setTtsVoices(cfg.tts.voices)
       if (cfg.storage?.snapshot_export_dir) {
@@ -250,11 +275,21 @@ export default function App() {
       }
       setAnkiMappings(cfg.anki?.mappings ?? {})
       const counts: Record<string, number> = {}
+      const demoMap: Record<string, string[]> = {}
       for (const [langCode, group] of Object.entries(cfg.dictionaries ?? {})) {
+        const normLang = langCode.trim().toLowerCase()
         const sources = Array.isArray(group?.sources) ? group.sources : []
-        counts[langCode.trim().toLowerCase()] = sources.filter((s) => s.enabled !== false).length
+        const enabledSources = sources.filter((s) => s.enabled !== false)
+        counts[normLang] = enabledSources.length
+        for (const src of enabledSources) {
+          const demoList = BUILTIN_DEMO_WORDS[src.id]
+          if (demoList) {
+            demoMap[normLang] = demoList
+          }
+        }
       }
       setEnabledDictCounts(counts)
+      setDemoWordsByLang(demoMap)
     } catch {
       // Non-fatal fallback to defaults
     }
@@ -813,11 +848,48 @@ export default function App() {
     if (!currentProposal) return
     const uri = currentProposal.selected_fields.word_audio_uri
     if (!uri) {
-      showToast('当前词条暂无单词音频', 'warn')
+      showToast('当前词条暂无单词音频，可点击「合成单词 TTS」生成', 'warn')
       return
     }
     playAudioUri(uri, 'word', currentProposal.selected_fields.headword, currentProposal.lang)
   }, [currentProposal, playAudioUri, showToast])
+
+  const handleSynthesizeWordTts = useCallback(async () => {
+    if (!currentProposal || synthesizingWordTts) return
+    const word = currentProposal.selected_fields.headword.trim()
+    if (!word) return
+    setSynthesizingWordTts(true)
+    try {
+      const voice = ttsVoices[currentProposal.lang] || (currentProposal.lang === 'ja' ? 'ja-JP-NanamiNeural' : 'en-GB-SoniaNeural')
+      const res = await api.previewTts({
+        text: word,
+        lang: currentProposal.lang,
+        voice,
+      })
+      const updated = await patchCurrent({ word_audio_uri: res.audio_uri })
+      const finalUri = updated?.selected_fields.word_audio_uri || res.audio_uri
+      playAudioUri(finalUri, 'word', word, currentProposal.lang)
+      showToast('已合成并应用单词 TTS 读音')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '合成单词 TTS 失败', 'error')
+    } finally {
+      setSynthesizingWordTts(false)
+    }
+  }, [currentProposal, patchCurrent, playAudioUri, showToast, synthesizingWordTts, ttsVoices])
+
+  const handleClearWordTts = useCallback(async () => {
+    if (!currentProposal) return
+    try {
+      await patchCurrent({ word_audio_uri: '' })
+      showToast('已清除单词 TTS 读音')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清除单词 TTS 失败', 'error')
+    }
+  }, [currentProposal, patchCurrent, showToast])
+
+  const handleForceRefreshAnkiStatus = useCallback(async () => {
+    await refreshAnkiStatus(true)
+  }, [refreshAnkiStatus])
 
   const handleRestoreReloomPronunciation = useCallback(async () => {
     if (!currentProposal || currentProposal.mode !== 'reloom') return
@@ -1660,8 +1732,12 @@ export default function App() {
           selectingExampleId={selectingExampleId}
           siblingCardInfo={siblingCardInfo}
           rightPaneOpen={rightPaneOpen}
+          ttsEnabled={ttsEnabled}
           ttsEngine={ttsEngine}
           ttsDefaultVoice={currentLangVoice}
+          synthesizingWordTts={synthesizingWordTts}
+          onSynthesizeWordTts={handleSynthesizeWordTts}
+          onClearWordTts={handleClearWordTts}
           onIpaChange={setIpaDraft}
           onIpaBlur={handleIpaBlur}
           onSelectIpaOnly={handleSelectIpaOnly}
@@ -1757,9 +1833,8 @@ export default function App() {
         open={intakeOpen}
         defaultLang={currentProposal?.lang ?? runtimeDefaultLang}
         ankiOnline={delivery.channel === 'apkg' || delivery.ankiOnline}
-        onRefreshAnkiStatus={async () => {
-          await refreshAnkiStatus(true)
-        }}
+        demoWordsByLang={demoWordsByLang}
+        onRefreshAnkiStatus={handleForceRefreshAnkiStatus}
         onClose={() => setIntakeOpen(false)}
         onImported={handleImported}
       />
@@ -1769,7 +1844,7 @@ export default function App() {
         activeLangHint={currentProposal?.lang}
         ankiStatus={ankiStatus}
         deliveryChannel={delivery.channel}
-        onRefreshAnkiStatus={() => refreshAnkiStatus(true)}
+        onRefreshAnkiStatus={handleForceRefreshAnkiStatus}
         onClose={() => setSettingsDrawerOpen(false)}
         onConfigReloaded={handleConfigReloaded}
         onNotify={showToast}

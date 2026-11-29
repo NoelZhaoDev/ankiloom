@@ -3,6 +3,10 @@
 本指南带你从零完成环境安装、词典挂载（或无词典示例体验）、第一次制卡、AI 适配词典选择器以及接入自己的 Anki 模板。每一步都标明了**预期看到的结果**。
 
 > **终端参数提示**：凡文件路径、笔记类型名或词头包含**中文/日文、空格、括号**，务必用英文双引号 `"..."` 包裹。
+>
+> **使用 AI Coding Agent 一键代劳**：如果你本地使用 Claude Code / Cursor / Antigravity 等编程 Agent，可直接把 **[AI Agent 全自动配置手册](agent-setup-playbook.md)** 发给它，由 Agent 主动访谈你的需求、完成建库/适配/模板接入与全链路验收。
+>
+> **界面与语种支持说明**：当前工作台界面与文档以**简体中文**为主；架构上支持配置任意语种词典，但现阶段仅针对 **英语（`en`）** 与 **日语（`ja`）** 真实词典与制卡流程做过充分实测，其他语种在自动抽样、词性排版或默认音色上可能存在未覆盖的边界情况，欢迎反馈共建。
 
 ---
 
@@ -67,13 +71,20 @@ uv run ankiloom setup "./MyDicts"
 
 ### 方式 B：暂无本地词典，先用内置示例词典跑通体验
 
-如果你手头还没有 `.mdx` 或 `.jsonl` 词典，想先完整体验制卡、双解义项、例句联动与 TTS 发音闭环，运行一条命令即可安装内置无版权双语示例词典（含 `ephemeral`、`serendipity`、`ubiquitous`、`刹那`、`曖昧` 等 23 个精选示范词）：
+如果你手头还没有 `.mdx` 或 `.jsonl` 词典，想先完整体验制卡、双解义项、例句联动与 TTS 发音闭环，运行一条命令即可安装内置无版权双语示例词典：
 
 ```bash
 uv run ankiloom setup --demo
 ```
 
-**预期看到**：自动初始化 `config.local.yaml`，在 `./data/dicts/` 生成 `demo_en.sqlite` 与 `demo_ja.sqlite` 并以 `L1_JSON` + `always` 挂载完毕（无需写选择器）。日后有了自己的词典后，随时再运行 `uv run ankiloom setup "./MyDicts"` 并在网页右上角设置抽屉中关闭或移除示例词典即可。
+**预期看到**：自动初始化 `config.local.yaml`，在 `./data/dicts/` 生成 `demo_en.sqlite` 与 `demo_ja.sqlite` 并以 `L1_JSON` + `always` 挂载完毕（无需写选择器）。打开网页「+ 导入」弹窗时，系统也会自动展示以下内置示例词供一键填入：
+
+| 语种 | 内置词典 ID | 全部内置可查词头（共 23 词） |
+| :--- | :--- | :--- |
+| **英语 (`en`)** | `demo_en` | `ephemeral`、`serendipity`、`ubiquitous`、`resilient`、`pragmatic`、`meticulous`、`eloquent`、`nuance`、`candid`、`alleviate`、`ambiguous`、`catalyst`、`empirical`、`inevitable`、`versatile` |
+| **日语 (`ja`)** | `demo_ja` | `刹那`、`曖昧`、`木漏れ日`、`余韻`、`繊細`、`斬新`、`本質`、`調和` |
+
+> **发音提示**：内置示例词典不含版权录音，审卡时例句会自动通过 Edge-TTS 合成读音；如需为无原声音频的单词补配发音，可点击音标区右侧的 **`合成单词 TTS`** 按钮（按需自选，绝不覆盖真实词典原声）。日后有了自己的词典后，随时再运行 `uv run ankiloom setup "./MyDicts"` 并在网页右上角设置抽屉中关闭或移除示例词典即可。
 
 > **开源免费完整词典来源**：也可从 [Kaikki.org](https://kaikki.org/dictionary/) 下载免费的开源 Wiktionary JSONL 词典放入 `./MyDicts/en/` 或 `./MyDicts/ja/`，再跑 `uv run ankiloom setup "./MyDicts"`，开箱即用免写选择器。即使完全不挂载词典，工作台也支持手填释义 + 按 `G` 键 AI 造句（需配置 Ollama 或云端 LLM）+ Edge-TTS 语音制卡。
 

@@ -161,6 +161,8 @@ def test_setup_demo_builds_and_mounts_bilingual_dicts_idempotently(
     assert res1.exit_code == 0, res1.output
     assert "demo_en" in res1.output
     assert "demo_ja" in res1.output
+    assert "versatile" in res1.output
+    assert "調和" in res1.output
     assert "newly_mounted=2" in res1.output
 
     saved = cfg_path.read_text(encoding="utf-8")
@@ -272,3 +274,79 @@ anki:
     assert (schema_dir / "MyVocab.json").is_file()
     reloaded = load_config(cfg_path)
     assert reloaded.anki.mappings["en"].schema_file == (schema_dir / "MyVocab.json").as_posix()
+
+
+def test_reloom_filter_skips_blank_field_templates_and_doctor_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankiloom.anki.mapper import AnkiFieldMapper
+    from ankiloom.config import AnkiMappingConfig
+    from ankiloom.llm.client import LLMClient
+    from ankiloom.models import CardProposal, SelectedFields
+    import httpx
+
+    mapping = AnkiMappingConfig(
+        deck="MyDeck",
+        note_type="MyVocab",
+        fields={
+            "Word": "{{ selected_fields.headword }}",
+            "Meaning": "{{ selected_fields.definition }}",
+            "lev": "",
+            "PrivateBlank": "   ",
+        },
+        reloom_updatable_fields=["Meaning", "lev"],
+    )
+    proposal = CardProposal(
+        proposal_id="p_blank_guard",
+        lang="en",
+        selected_fields=SelectedFields(headword="ephemeral", definition="short-lived"),
+    )
+    mapper = AnkiFieldMapper()
+    rendered = mapper.render_fields(proposal, mapping)
+    filtered = mapper.filter_reloom_fields(rendered, mapping)
+    assert filtered == {"Meaning": "short-lived"}
+    assert "lev" not in filtered
+
+    cfg_path = tmp_path / "config.local.yaml"
+    cfg_path.write_text(
+        f"""version: "1.6"
+storage:
+  tts_cache_dir: "{(tmp_path / 'tts').as_posix()}"
+anki:
+  delivery_mode: "apkg"
+  mappings:
+    en:
+      deck: "MyDeck"
+      note_type: "MyVocab"
+      fields:
+        Word: "{{{{ selected_fields.headword }}}}"
+        Meaning: "{{{{ selected_fields.definition }}}}"
+        lev: ""
+        extra_blank: ""
+      reloom_updatable_fields:
+        - "Meaning"
+        - "extra_blank"
+""",
+        encoding="utf-8",
+    )
+
+    def _mock_llm(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "qwen2.5:7b"}]})
+
+    monkeypatch.setattr(
+        cli,
+        "_create_llm_client",
+        lambda llm_cfg: LLMClient(
+            llm_cfg,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)),
+        ),
+    )
+
+    res = runner.invoke(cli.app, ["doctor", "--config", str(cfg_path), "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["status"] == "warn"
+    warnings = data.get("mapping_warnings") or []
+    assert any("extra_blank" in w and "reloom_updatable_fields" in w for w in warnings)
+    assert any("lev" in w and "omitted" in w for w in warnings)
+

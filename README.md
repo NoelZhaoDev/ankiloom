@@ -30,7 +30,7 @@
 
 ## 3 步快速上手
 
-> 环境要求：**Python 3.13+ & [`uv`](https://docs.astral.sh/uv/getting-started/installation/)**、**Node.js 20+**（首次自动构建前端），桌面直推需 Anki 安装 **AnkiConnect** 插件（代码 `2055492159`）。完整手把手教程见 **[零基础上手指南](docs/getting-started.md)**。
+> 环境要求：**Python 3.13+ & [`uv`](https://docs.astral.sh/uv/getting-started/installation/)**、**Node.js 20+**（首次自动构建前端），桌面直推需 Anki 安装 **AnkiConnect** 插件（代码 `2055492159`）。完整手把手教程见 **[零基础上手指南](docs/getting-started.md)**；如果你使用本地 AI Coding Agent（Claude Code / Cursor / Antigravity），可直接把 **[AI Agent 全自动配置手册](docs/agent-setup-playbook.md)** 喂给 Agent，由它全程访谈需求、完成配置与验收。
 
 ```bash
 # 1. 安装依赖（自动创建隔离的 .venv）
@@ -96,17 +96,19 @@ uv run ankiloom start
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[零基础上手指南](docs/getting-started.md)** | 安装依赖、整理词典目录（或 `--demo` 体验）、`start` → 第一次制卡 → 粘贴 AI 选择器与 `check` 验收 → 接入自定义模板 |
+| **[零基础上手指南](docs/getting-started.md)** | 安装依赖、整理词典目录（或 `--demo` 体验与完整示例词表）、`start` → 第一次制卡 → 粘贴 AI 选择器与 `check` 验收 → 接入自定义模板 |
+| **[AI Agent 全自动配置手册](docs/agent-setup-playbook.md)** | 专为 Claude Code / Cursor / Antigravity 等 Agent 编写的 SOP：喂给 Agent 即可自动访谈需求、建库适配词典、接入自定义 Anki 模板并验收交付 |
 | **[CLI 完整命令参考](docs/cli.md)** | 6 个常用命令 + 8 个高级命令的参数表、适用边界与常见错误排查 |
 | **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `auth` / `llm` / `tts` / `dictionaries` / `anki` 全部配置项、模式优先级与热重载机制 |
-| **[词典适配与 AI 协作指南](docs/dictionary-adaptation.md)** | 格式/音频兼容性、`L2_CSS` 选择器与 `field_transforms` 契约、网页 AI 与 Coding Agent 自动闭环流程 |
-| **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)** | 局部接管已有复杂模板、防覆盖白名单、1-Shot AI 映射提示词与云端 `anki-schema` 固化 |
+| **[词典适配与 AI 协作指南](docs/dictionary-adaptation.md)** | 格式/音频兼容性、配置项对比表、`L2_CSS` 选择器与 `field_transforms` 契约、网页 AI 与 Coding Agent 自动闭环流程 |
+| **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)** | 四类字段边界矩阵、配置项精确对比、防覆盖白名单、1-Shot AI 映射提示词与云端 `anki-schema` 固化 |
 | **[Docker 容器与移动端随手制卡](docs/docker-and-mobile.md)** | 智能 `hybrid` / `apkg` 容器部署、安全门禁、PWA 主屏安装与 iOS 快捷指令接入 |
 | **[系统设计规范](doc/SPEC_v1.md)** · **[变更日志](CHANGELOG.md)** | V1.6 架构契约、状态机、异常矩阵与版本演进记录 |
 
 ---
 
-## 版权与开源协议
+## 语言支持说明与版权协议
 
-- 本仓库**不包含、也不分发任何第三方商业词典数据、音频资产或个人词表**；内置 `--demo` 示例词典、所有自动化测试与演示截图均由原创无版权代码生成。请合法使用个人拥有授权的词典资源。
-- 本项目基于 [MIT License](LICENSE) 开源。
+- **界面语言与语种实测边界**：当前工作台界面与文档以**简体中文**为主；架构上支持配置任意语种代码（`en`、`ja`、`de`、`fr` 等），但现阶段仅对 **英语（`en`）** 与 **日语（`ja`）** 真实词典与制卡流程做过充分实测，暂不保证对其他小语种的开箱完美适配，欢迎通过 Issue / PR 反馈与共建。
+- **版权声明**：本仓库**不包含、也不分发任何第三方商业词典数据、音频资产或个人词表**；内置 `--demo` 示例词典、所有自动化测试与演示截图均由原创无版权代码生成。请合法使用个人拥有授权的词典资源。
+- **开源协议**：本项目基于 [MIT License](LICENSE) 开源。

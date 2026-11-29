@@ -78,8 +78,10 @@ interface ReviewStageProps {
   selectingExampleId: string | null
   siblingCardInfo: { index: number; total: number }
   rightPaneOpen: boolean
+  ttsEnabled?: boolean
   ttsEngine: string
   ttsDefaultVoice: string
+  synthesizingWordTts?: boolean
   onIpaChange: (val: string) => void
   onIpaBlur: () => void
   onSelectIpaOnly: (ipa: string) => void
@@ -97,6 +99,8 @@ interface ReviewStageProps {
   onToggleOnlySenseMatchedExamples: () => void
   onSelectPronunciation: (p: PronunciationCandidate) => void
   onPlayWordAudio: () => void
+  onSynthesizeWordTts?: () => void
+  onClearWordTts?: () => void
   onRestoreReloomPronunciation: () => void
   onRestoreReloomExample: () => void
   onSelectExample: (ex: ExampleCandidate) => void
@@ -166,8 +170,10 @@ export function ReviewStage({
   selectingExampleId,
   siblingCardInfo,
   rightPaneOpen,
+  ttsEnabled = true,
   ttsEngine,
   ttsDefaultVoice,
+  synthesizingWordTts = false,
   onIpaChange,
   onIpaBlur,
   onSelectIpaOnly,
@@ -185,6 +191,8 @@ export function ReviewStage({
   onToggleOnlySenseMatchedExamples,
   onSelectPronunciation,
   onPlayWordAudio,
+  onSynthesizeWordTts,
+  onClearWordTts,
   onRestoreReloomPronunciation,
   onRestoreReloomExample,
   onSelectExample,
@@ -789,6 +797,53 @@ export function ReviewStage({
                   {ipaDraft || '暂无音标候选，可直接在上方输入框手填'}
                 </span>
               ) : null}
+
+              {/* Optional Word-Level TTS Fallback (explicit user choice when no native audio is selected) */}
+              {proposal.selected_fields.word_audio_uri?.startsWith('tts://') ? (
+                <div className="inline-flex items-center gap-1 rounded-full border border-sky-400 dark:border-sky-600 bg-sky-50 dark:bg-sky-950/60 pl-2.5 pr-1.5 py-0.5 text-xs text-sky-900 dark:text-sky-200 shadow-2xs">
+                  <button
+                    type="button"
+                    onClick={onPlayWordAudio}
+                    title="重播已合成的单词 TTS 读音 (W)"
+                    className="inline-flex items-center gap-1 font-medium cursor-pointer hover:opacity-80"
+                  >
+                    <Volume2
+                      className={`h-3 w-3 text-sky-600 dark:text-sky-400 ${playingTarget === 'word' ? 'animate-pulse' : ''}`}
+                    />
+                    <span>TTS 单词读音</span>
+                  </button>
+                  {onClearWordTts && (
+                    <button
+                      type="button"
+                      onClick={onClearWordTts}
+                      title="清除单词 TTS 读音（恢复无单词音频）"
+                      aria-label="清除单词 TTS 读音"
+                      className="rounded-full p-0.5 text-sky-600 dark:text-sky-400 hover:bg-sky-200/70 dark:hover:bg-sky-900/70 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                ttsEnabled &&
+                !proposal.selected_fields.word_audio_uri &&
+                onSynthesizeWordTts && (
+                  <button
+                    type="button"
+                    disabled={synthesizingWordTts}
+                    onClick={onSynthesizeWordTts}
+                    title="未检测到词典单词音频，可选按当前语种默认音色合成 TTS 单词读音"
+                    className="inline-flex items-center gap-1 rounded-full border border-dashed border-sky-300 dark:border-sky-700 bg-sky-50/50 dark:bg-sky-950/30 px-2.5 py-1 text-xs font-medium text-sky-700 dark:text-sky-300 hover:border-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/60 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {synthesizingWordTts ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
+                    <span>{synthesizingWordTts ? '合成中...' : '合成单词 TTS'}</span>
+                  </button>
+                )
+              )}
             </div>
           </div>
         </section>
@@ -1360,11 +1415,11 @@ export function ReviewStage({
                         : 'border-stone-200 dark:border-stone-800 bg-white/85 dark:bg-stone-900/80 hover:border-stone-300 dark:hover:border-stone-700 hover:bg-white dark:hover:bg-stone-900'
                     }`}
                   >
-                    <div className="p-3 sm:p-3.5 flex items-start gap-2.5 sm:gap-3">
+                    <div className="p-3 sm:p-3.5 flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-3">
                       <button
                         type="button"
                         onClick={() => onSelectExample(ex)}
-                        className="flex-1 min-w-0 text-left flex items-start gap-2.5 sm:gap-3 cursor-pointer"
+                        className="w-full sm:flex-1 min-w-0 text-left flex items-start gap-2.5 sm:gap-3 cursor-pointer"
                       >
                         <span
                           className={`example-num-cap mt-0.5 shrink-0 ${
@@ -1388,8 +1443,8 @@ export function ReviewStage({
                         </div>
                       </button>
 
-                      <div className="shrink-0 flex flex-col items-end gap-1.5">
-                        <div className="flex flex-wrap items-center justify-end gap-1">
+                      <div className="pl-8 sm:pl-0 shrink-0 flex flex-wrap items-center justify-between gap-1.5 sm:flex-col sm:items-end">
+                        <div className="flex flex-wrap items-center sm:justify-end gap-1">
                           {isSenseMatched && (
                             <span className="rounded border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
                               匹配所选义项

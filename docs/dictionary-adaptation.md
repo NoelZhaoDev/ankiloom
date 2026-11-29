@@ -38,6 +38,21 @@ uv run ankiloom setup "./MyDicts"
 - **`on_demand`**：专项补充词典（如发音、词源），审卡时按「音 / 释 / 例」独立点击补充，再次点击可持久化撤回。
 - **`off`**（仅 `module_modes`）：关闭该词典的某个模块。
 
+### 词典核心配置项与易混概念精确对比表
+
+| 配置项 | 所属层级 | 作用与易混项区分 |
+| :--- | :--- | :--- |
+| `id` | `sources[]` 单本词典 | 纯 ASCII 短标识（如 `"en_learner"`），用于 `field_priority` 引用与 CLI 命令定位，组内不可重复 |
+| `label` | `sources[]` 单本词典 | 网页端彩色来源徽标上展示的友好名称（支持中文/日文，不影响索引或缓存） |
+| `tier` | `sources[]` 单本词典 | 解析引擎层级：`L1_JSON`（JSONL 免写选择器）\| `L2_CSS`（MDX 确定性选择器）\| `L3_LLM`（杂乱旧 HTML 兜底） |
+| `trigger_mode` vs `module_modes` | `sources[]` 单本词典 | `trigger_mode` 是词典级默认开关（`always`/`fallback`/`on_demand`）；`module_modes` 可针对 `ipa`/`word_audio`/`definition`/`examples` 单独覆盖（支持额外值 `"off"`），例如只用某词典的音标和发音、关闭它的释义和例句 |
+| `fallback_when` | `sources[]` 单本词典 | 仅 `fallback` 模式生效，指定哪项候选为空时触发补漏（如 `["examples_empty", "definition_empty"]`） |
+| `selectors` | `sources[]` 单本词典 | `L2_CSS` 用来定位 DOM 元素的 CSS 选择器集合（仅允许下节列出的 11 个键） |
+| `field_transforms` | `sources[]` 单本词典 | **与 `field_priority` 的区别**：用于**清洗/拼接单本词典提取出的文本**（如补全伪元素斜杠 `/`、排除变形表噪音、多节点拼接），缩进在 `- id:` 内部 |
+| `field_priority` | **`dictionaries.<lang>` 语种级（与 `sources:` 同级）** | 控制**多本词典之间的排序与自动预填优先级**（按 `ipa`/`word_audio`/`definition`/`examples` 四栏独立排序），切勿缩进到 `- id:` 内部；也可直接在网页设置抽屉可视化拖拽调整 |
+| `assets_dir` | `sources[]` 单本词典 | 原词典配套 `.css`/`.js`/图片所在目录，配置后右栏「原词典排版」逃生舱自动在隔离沙箱中加载真实样式 |
+| `example_sort_mode` | `dictionaries.<lang>` 语种级 | 多词典例句展示顺序：`by_priority`（按优先级词典分块）\| `interleave`（多词典轮询混排） |
+
 ---
 
 ## 三、`L2_CSS` 选择器与 `field_transforms` 技术契约

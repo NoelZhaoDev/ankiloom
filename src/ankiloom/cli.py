@@ -2049,6 +2049,24 @@ def doctor_check(
         }
 
     probed = asyncio.run(_run_probes())
+    mapping_warnings: list[str] = []
+    for map_lang, mapping in cfg.anki.mappings.items():
+        reloom_set = set(mapping.reloom_updatable_fields)
+        empty_fields = [k for k, v in mapping.fields.items() if not str(v).strip()]
+        if empty_fields:
+            in_reloom = [k for k in empty_fields if k in reloom_set]
+            if in_reloom:
+                mapping_warnings.append(
+                    f"anki.mappings.{map_lang}: empty field template(s) {in_reloom} are also in "
+                    "reloom_updatable_fields (skipped safely during Re-loom, please remove them from both)"
+                )
+            non_reloom = [k for k in empty_fields if k not in reloom_set]
+            if non_reloom:
+                mapping_warnings.append(
+                    f"anki.mappings.{map_lang}: empty field template(s) {non_reloom} in `fields` — "
+                    "private/unmanaged Anki fields should simply be omitted from `fields`"
+                )
+
     all_statuses = [
         env_checks["uv"]["status"],
         probed["anki"]["status"],
@@ -2056,7 +2074,7 @@ def doctor_check(
         *(item["status"] for item in probed["dictionaries"]),
     ]
     if all(s == "ok" for s in all_statuses):
-        overall = "ok"
+        overall = "warn" if mapping_warnings else "ok"
     elif any(s == "error" for s in all_statuses):
         overall = "degraded"
     else:
@@ -2072,6 +2090,7 @@ def doctor_check(
             "delivery_mode": cfg.anki.delivery_mode,
             "delivery_mode_source": cfg.anki.delivery_mode_source,
         },
+        "mapping_warnings": mapping_warnings,
         **probed,
     }
 
@@ -2083,6 +2102,8 @@ def doctor_check(
     typer.echo(
         f"  Config : OK ({payload['config']['path']} | delivery_mode={cfg.anki.delivery_mode} [{cfg.anki.delivery_mode_source}])"
     )
+    for warn in mapping_warnings:
+        typer.secho(f"  [!] Mapping: {warn}", fg=typer.colors.YELLOW)
     for tool_name, info in env_checks.items():
         tag = info["status"].upper()
         typer.echo(f"  {tool_name:6s} : {tag} ({info['path'] or 'not found'})")
