@@ -12,12 +12,16 @@ from pydantic import ValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.error import MarkedYAMLError, YAMLError
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from ankiloom.config import (
     ENV_VAR_PATTERN,
     AppConfig,
+    DictionarySourceConfig,
     validate_config_mapping,
 )
+
+_DEFAULT_REGEX_PRESERVE_AUDIO = DictionarySourceConfig.model_fields["regex_preserve_audio"].default
 
 
 class ConfigValidationError(ValueError):
@@ -62,6 +66,31 @@ def _to_plain_data(value: Any) -> Any:
         return {str(k): _to_plain_data(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_to_plain_data(item) for item in value]
+    if isinstance(value, str):
+        return str(value)
+    return value
+
+
+def to_double_quoted_rt(value: Any) -> Any:
+    """Recursively wrap string values as DoubleQuotedScalarString for uniform YAML writes.
+
+    Prevents YAML 1.1/1.2 boolean/float coercion (e.g. 'off', 'yes', 'no', '1.6') and keeps
+    generated YAML visually consistent with config.template.yaml.
+    """
+    if isinstance(value, str):
+        if isinstance(value, DoubleQuotedScalarString):
+            return value
+        return DoubleQuotedScalarString(value)
+    if isinstance(value, Mapping):
+        out = CommentedMap()
+        for k, v in value.items():
+            out[str(k)] = to_double_quoted_rt(v)
+        return out
+    if isinstance(value, list):
+        seq = CommentedSeq()
+        for item in value:
+            seq.append(to_double_quoted_rt(item))
+        return seq
     return value
 
 
@@ -193,7 +222,7 @@ class ConfigManager:
             return src.read_text(encoding="utf-8")
         y = _make_yaml()
         buf = io.StringIO()
-        y.dump(fallback_config.model_dump(mode="json"), buf)
+        y.dump(to_double_quoted_rt(fallback_config.model_dump(mode="json")), buf)
         return buf.getvalue()
 
     def get_sanitized_config(self, current_config: AppConfig) -> dict[str, Any]:
@@ -303,12 +332,21 @@ class ConfigManager:
                     "css_files",
                     "js_files",
                 ):
-                    if field_key in src_in and (
-                        field_key not in ("assets_dir", "css_files", "js_files")
-                        or src_in[field_key]
-                        or field_key in node
-                    ):
-                        node[field_key] = src_in[field_key]
+                    if field_key not in src_in:
+                        continue
+                    val = src_in[field_key]
+                    if field_key in ("assets_dir", "css_files", "js_files", "fallback_when"):
+                        if not val and field_key not in node:
+                            continue
+                    if field_key == "regex_preserve_audio":
+                        is_l3 = str(src_in.get("tier") or "") == "L3_LLM"
+                        if (
+                            not is_l3
+                            and val == _DEFAULT_REGEX_PRESERVE_AUDIO
+                            and field_key not in node
+                        ):
+                            continue
+                    node[field_key] = to_double_quoted_rt(val)
                 if "selectors" in src_in and isinstance(src_in["selectors"], Mapping):
                     if not isinstance(node.get("selectors"), CommentedMap):
                         node["selectors"] = CommentedMap()
@@ -317,13 +355,13 @@ class ConfigManager:
                         if k not in src_in["selectors"]:
                             del sel_map[k]
                     for k, v in src_in["selectors"].items():
-                        sel_map[k] = v
+                        sel_map[k] = to_double_quoted_rt(v)
                 if "field_transforms" in src_in and isinstance(
                     src_in["field_transforms"], Mapping
                 ):
                     # Preserve existing YAML field_transforms unless explicitly non-empty or already present
                     if src_in["field_transforms"] or "field_transforms" in node:
-                        node["field_transforms"] = src_in["field_transforms"]
+                        node["field_transforms"] = to_double_quoted_rt(src_in["field_transforms"])
                 if "module_modes" in src_in and isinstance(src_in["module_modes"], Mapping):
                     if src_in["module_modes"]:
                         if not isinstance(node.get("module_modes"), CommentedMap):
@@ -333,7 +371,7 @@ class ConfigManager:
                             if k not in src_in["module_modes"]:
                                 del mm_map[k]
                         for k, v in src_in["module_modes"].items():
-                            mm_map[str(k)] = str(v)
+                            mm_map[str(k)] = to_double_quoted_rt(str(v))
                     elif "module_modes" in node:
                         del node["module_modes"]
 
@@ -341,7 +379,9 @@ class ConfigManager:
             existing_group["sources"] = new_sources_seq
 
             if "example_sort_mode" in group_in and group_in["example_sort_mode"]:
-                existing_group["example_sort_mode"] = group_in["example_sort_mode"]
+                existing_group["example_sort_mode"] = to_double_quoted_rt(
+                    group_in["example_sort_mode"]
+                )
 
             if "field_priority" in group_in and isinstance(group_in["field_priority"], Mapping):
                 fp_map = existing_group.get("field_priority")
@@ -350,7 +390,9 @@ class ConfigManager:
                     existing_group["field_priority"] = fp_map
                 for field_name in ("ipa", "word_audio", "definition", "examples"):
                     if field_name in group_in["field_priority"]:
-                        fp_map[field_name] = list(group_in["field_priority"][field_name])
+                        fp_map[field_name] = to_double_quoted_rt(
+                            list(group_in["field_priority"][field_name])
+                        )
 
     async def save_structured_update(
         self, update_payload: Mapping[str, Any], *, current_config: AppConfig
@@ -375,14 +417,16 @@ class ConfigManager:
                     llm_doc = CommentedMap()
                     doc["llm"] = llm_doc
                 if "default_provider" in llm_in and llm_in["default_provider"]:
-                    llm_doc["default_provider"] = str(llm_in["default_provider"])
+                    llm_doc["default_provider"] = to_double_quoted_rt(
+                        str(llm_in["default_provider"])
+                    )
                 if "task_routing" in llm_in and isinstance(llm_in["task_routing"], Mapping):
                     tr_doc = llm_doc.get("task_routing")
                     if not isinstance(tr_doc, CommentedMap):
                         tr_doc = CommentedMap()
                         llm_doc["task_routing"] = tr_doc
                     for task_k, prov_v in llm_in["task_routing"].items():
-                        tr_doc[str(task_k)] = str(prov_v)
+                        tr_doc[str(task_k)] = to_double_quoted_rt(str(prov_v))
 
             if "tts" in update_payload and isinstance(update_payload["tts"], Mapping):
                 tts_in = update_payload["tts"]
@@ -392,14 +436,16 @@ class ConfigManager:
                     doc["tts"] = tts_doc
                 for k in ("enabled", "default_engine", "auto_generate_on_select"):
                     if k in tts_in:
-                        tts_doc[k] = tts_in[k]
+                        tts_doc[k] = to_double_quoted_rt(tts_in[k])
                 if "voices" in tts_in and isinstance(tts_in["voices"], Mapping):
                     voices_doc = tts_doc.get("voices")
                     if not isinstance(voices_doc, CommentedMap):
                         voices_doc = CommentedMap()
                         tts_doc["voices"] = voices_doc
                     for lang_k, voice_v in tts_in["voices"].items():
-                        voices_doc[str(lang_k).strip().lower()] = str(voice_v).strip()
+                        voices_doc[str(lang_k).strip().lower()] = to_double_quoted_rt(
+                            str(voice_v).strip()
+                        )
 
             if "runtime" in update_payload and isinstance(update_payload["runtime"], Mapping):
                 rt_in = update_payload["runtime"]
@@ -409,7 +455,7 @@ class ConfigManager:
                     doc["runtime"] = rt_doc
                 for k in ("default_lang", "prefetch_window", "background_concurrency"):
                     if k in rt_in:
-                        rt_doc[k] = rt_in[k]
+                        rt_doc[k] = to_double_quoted_rt(rt_in[k])
 
             if "anki" in update_payload and isinstance(update_payload["anki"], Mapping):
                 anki_in = update_payload["anki"]
@@ -434,16 +480,18 @@ class ConfigManager:
                         if not isinstance(existing_map, CommentedMap):
                             base_mapping = current_config.anki.mapping_for_lang(lang_k)
                             existing_map = CommentedMap()
-                            existing_map["deck"] = base_mapping.deck
-                            existing_map["note_type"] = base_mapping.note_type
-                            existing_map["dedup_field"] = base_mapping.dedup_field
+                            existing_map["deck"] = to_double_quoted_rt(base_mapping.deck)
+                            existing_map["note_type"] = to_double_quoted_rt(base_mapping.note_type)
+                            existing_map["dedup_field"] = to_double_quoted_rt(
+                                base_mapping.dedup_field
+                            )
                             mappings_doc[lang_k] = existing_map
                         for field_k in ("dedup_mode", "allow_duplicate", "headword_field"):
                             if field_k in map_in:
                                 if map_in[field_k] is None:
                                     existing_map.pop(field_k, None)
                                 else:
-                                    existing_map[field_k] = map_in[field_k]
+                                    existing_map[field_k] = to_double_quoted_rt(map_in[field_k])
 
             validated = _validate_plain_or_raise(doc, config_file=self.write_path)
 

@@ -8,9 +8,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, Field, PrivateAttr, RootModel, model_validator
 from pydantic_core import PydanticUndefined
+from ruamel.yaml import YAML
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
@@ -716,7 +716,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         return validate_config_mapping({}, config_file=None)
 
     raw_text = resolved.read_text(encoding="utf-8")
-    parsed = yaml.safe_load(raw_text) or {}
+    parsed = YAML(typ="safe").load(raw_text) or {}
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid YAML root object in {resolved}")
 

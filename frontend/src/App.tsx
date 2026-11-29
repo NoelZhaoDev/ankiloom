@@ -126,6 +126,7 @@ export default function App() {
   const [ankiMappings, setAnkiMappings] = useState<
     NonNullable<NonNullable<SanitizedAppConfig['anki']>['mappings']>
   >({})
+  const [enabledDictCounts, setEnabledDictCounts] = useState<Record<string, number> | null>(null)
 
   // Rollback snapshots for reversing selected_fields when user toggles off an on_demand module
   const onDemandRollbackRef = useRef<Record<string, Record<string, OnDemandRollbackSnapshot>>>({})
@@ -248,6 +249,12 @@ export default function App() {
         setAuthRequired(Boolean(cfg.auth.enabled))
       }
       setAnkiMappings(cfg.anki?.mappings ?? {})
+      const counts: Record<string, number> = {}
+      for (const [langCode, group] of Object.entries(cfg.dictionaries ?? {})) {
+        const sources = Array.isArray(group?.sources) ? group.sources : []
+        counts[langCode.trim().toLowerCase()] = sources.filter((s) => s.enabled !== false).length
+      }
+      setEnabledDictCounts(counts)
     } catch {
       // Non-fatal fallback to defaults
     }
@@ -355,6 +362,12 @@ export default function App() {
     const langKey = (currentProposal?.lang || runtimeDefaultLang || 'en').trim().toLowerCase()
     return ankiMappings[langKey] ?? null
   }, [ankiMappings, currentProposal?.lang, runtimeDefaultLang])
+
+  const hasEnabledDictForLang = useMemo(() => {
+    if (enabledDictCounts === null) return true
+    const langKey = (currentProposal?.lang || runtimeDefaultLang || 'en').trim().toLowerCase()
+    return (enabledDictCounts[langKey] ?? 0) > 0
+  }, [enabledDictCounts, currentProposal?.lang, runtimeDefaultLang])
 
   const templateMapsPos = useMemo(() => {
     const fields = currentLangAnkiMapping?.fields
@@ -1638,6 +1651,7 @@ export default function App() {
           onlySenseMatchedExamples={onlySenseMatchedExamples}
           senseFilterFallbackToAll={linkedExamplesResult.fallbackToAll}
           orderedSourceIds={orderedSourceIds}
+          hasEnabledDictForLang={hasEnabledDictForLang}
           onDemandModuleState={currentOnDemandState}
           playingTarget={playingTarget}
           generatingExamples={generatingExamples}

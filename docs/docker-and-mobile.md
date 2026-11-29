@@ -32,15 +32,20 @@ docker compose up -d --build
 ## 二、云端 / NAS 容器部署（纯 `.apkg` 移动制卡）
 
 ### 1. 准备词典索引与自定义模板 Schema
-先在本地用 `uv run ankiloom setup "./MyDicts"` 将词典索引建至 `./data/dicts/`，并在 `config.local.yaml` 中使用相对路径（如 `./data/dicts/en_learner.sqlite`）。
+先在本地用 `uv run ankiloom setup "./MyDicts"`（或无本地词典时 `uv run ankiloom setup --demo`）将词典索引建至 `./data/dicts/`，并在 `config.local.yaml` 中使用相对路径（如 `./data/dicts/en_learner.sqlite`）。
 
-如果你使用自定义 Anki 模板（非 `AnkiLoom_Basic`），在桌面开着 Anki 执行一次：
+如果你使用自定义 Anki **笔记类型（Note Type）**（非内置 `AnkiLoom_Basic`），先在 `config.local.yaml` 中配置好 `anki.mappings.<lang>.note_type`，然后在桌面开着 Anki 执行一次：
 
 ```bash
-uv run ankiloom anki-schema --lang en
+# 默认读取 config.local.yaml 中 runtime.default_lang（通常为 en）对应的 note_type 并写回 schema_file
+uv run ankiloom anki-schema
+# 如还配置了日语等其他语种的自定义模板，按语种再执行一次：
+uv run ankiloom anki-schema --lang ja
+# 也可显式指定 Anki「工具 → 管理笔记模板」中的笔记类型名：
+uv run ankiloom anki-schema --lang en --model "MyVocabPro"
 ```
 
-该命令会把真实 `model_id`、完整有序字段、卡面模板与 CSS 固化到 `./data/anki_schema/<模板名>.json` 并自动写回 `schema_file`，确保云端导出的 `.apkg` 导入手机 Anki 零克隆，且网页右栏 100% 还原自定义卡面。
+该命令会把目标笔记类型的真实 `model_id`、完整有序字段、卡面模板与 CSS 固化到 `./data/anki_schema/<模板名>.json` 并自动写回 `anki.mappings.<lang>.schema_file`，确保云端导出的 `.apkg` 在目标牌组导入手机 Anki 时零克隆，且网页右栏 100% 还原自定义卡面。
 
 ### 2. 配置 `.env`（选择安全访问方式）
 

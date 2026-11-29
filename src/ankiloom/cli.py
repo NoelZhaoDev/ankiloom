@@ -129,11 +129,19 @@ def _detect_lan_ip() -> str | None:
 
 
 def _slugify_dict_id(primary: str, *, secondary: str = "", lang: str = "dict") -> str:
+    numeric_fallback: str | None = None
     for candidate in (primary, secondary):
         ascii_only = candidate.encode("ascii", "ignore").decode("ascii").lower()
         slug = _SLUG_NON_ALNUM_RE.sub("_", ascii_only).strip("_")
-        if slug:
-            return slug
+        if not slug:
+            continue
+        if slug.isdigit():
+            if numeric_fallback is None:
+                numeric_fallback = slug
+            continue
+        return slug
+    if numeric_fallback is not None:
+        return f"{lang}_{numeric_fallback}"
     digest = hashlib.sha1(f"{primary}:{secondary}".encode("utf-8")).hexdigest()[:6]
     return f"{lang}_{digest}"
 
@@ -1450,13 +1458,22 @@ def init_anki(
 @app.command("setup")
 def setup_workbench(
     dict_dir: Annotated[
-        Path,
-        typer.Argument(help="Directory containing .mdx/.mdd or .jsonl dictionaries (supports en/, ja/ subdirs)"),
-    ],
+        Path | None,
+        typer.Argument(
+            help="Directory containing .mdx/.mdd or .jsonl dictionaries (supports en/, ja/ subdirs); omit when using --demo"
+        ),
+    ] = None,
     lang: Annotated[
         str | None,
         typer.Option("--lang", "-l", help="Fallback language code when no language subdir is present"),
     ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option(
+            "--demo",
+            help="Install built-in copyright-free EN & JA demo dictionaries so you can try AnkiLoom without local MDX files",
+        ),
+    ] = False,
     reindex: Annotated[
         bool,
         typer.Option("--reindex", help="Force rebuilding Raw Layer SQLite indexes even if up to date"),
@@ -1466,28 +1483,113 @@ def setup_workbench(
         typer.Option("--config", "-c", help="Optional target config path (defaults to config.local.yaml)"),
     ] = None,
 ) -> None:
-    """One-command setup: initialize config, scan & index dictionaries, mount sources, and emit AI briefs."""
+    """One-command setup: initialize config, scan & index dictionaries (or --demo), mount sources, and emit AI briefs."""
     from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
     from ankiloom.config import load_config
-    from ankiloom.config_manager import ConfigManager
+    from ankiloom.config_manager import ConfigManager, to_double_quoted_rt
+    from ankiloom.dict_engine.demo_dict import build_demo_dictionaries
 
-    if not dict_dir.is_dir():
+    if not demo and dict_dir is None:
+        typer.secho(
+            'Missing dictionary directory. Pass a path (e.g. `uv run ankiloom setup "./MyDicts"`) '
+            "or run `uv run ankiloom setup --demo` to try built-in sample dictionaries.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if dict_dir is not None and not dict_dir.is_dir():
         typer.secho(f"Dictionary directory not found: {dict_dir}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
     read_path, write_path, created_cfg, created_env = _ensure_local_config_initialized(config)
     cfg = load_config(write_path)
+    data_root = Path("./data") if config is None else (write_path.parent / "data")
+    dicts_out_dir = data_root / "dicts"
+    dicts_out_dir.mkdir(parents=True, exist_ok=True)
+
+    if demo:
+        demo_specs = build_demo_dictionaries(dicts_out_dir)
+        newly_mounted_demo: list[str] = []
+        already_mounted_demo: list[str] = []
+
+        def _mutate_demo_doc(doc: CommentedMap) -> None:
+            dicts_node = doc.get("dictionaries")
+            if not isinstance(dicts_node, CommentedMap):
+                dicts_node = CommentedMap()
+                doc["dictionaries"] = dicts_node
+
+            for spec in demo_specs:
+                group_node = dicts_node.get(spec.lang)
+                if not isinstance(group_node, CommentedMap):
+                    group_node = CommentedMap()
+                    dicts_node[spec.lang] = group_node
+                sources_seq = group_node.get("sources")
+                if not isinstance(sources_seq, list):
+                    sources_seq = CommentedSeq()
+                    group_node["sources"] = sources_seq
+                existing_in_doc = {
+                    str(item.get("id"))
+                    for item in sources_seq
+                    if isinstance(item, dict) and item.get("id")
+                }
+                if spec.id in existing_in_doc:
+                    already_mounted_demo.append(spec.id)
+                else:
+                    node = CommentedMap()
+                    node["id"] = to_double_quoted_rt(spec.id)
+                    node["label"] = to_double_quoted_rt(spec.label)
+                    node["enabled"] = True
+                    node["tier"] = to_double_quoted_rt("L1_JSON")
+                    node["trigger_mode"] = to_double_quoted_rt("always")
+                    node["raw_sqlite_path"] = to_double_quoted_rt(spec.sqlite_path.as_posix())
+                    node["parser_version"] = to_double_quoted_rt("1.0.0")
+                    sources_seq.append(node)
+                    newly_mounted_demo.append(spec.id)
+
+                fp = group_node.get("field_priority")
+                if not isinstance(fp, CommentedMap):
+                    fp = CommentedMap()
+                    group_node["field_priority"] = fp
+                for fkey in ("ipa", "word_audio", "definition", "examples"):
+                    seq = fp.get(fkey)
+                    if not isinstance(seq, list):
+                        seq = CommentedSeq()
+                        fp[fkey] = seq
+                    if not seq:
+                        seq.append(to_double_quoted_rt(spec.id))
+
+        mgr = ConfigManager(write_path, read_path=read_path or write_path)
+        mgr.mutate_yaml_sync(_mutate_demo_doc, fallback_config=cfg)
+
+        typer.echo(f"\nDemo setup complete -> {write_path}")
+        if created_cfg:
+            typer.echo(f"  Created config: {write_path}")
+        if created_env:
+            typer.echo(f"  Created env template: {write_path.parent / '.env'}")
+        for spec in demo_specs:
+            typer.echo(
+                f"  [demo] {spec.id} ({spec.lang}) -> {spec.sqlite_path} "
+                f"({spec.entry_count} entries; sample words: {', '.join(spec.sample_words)})"
+            )
+        typer.echo(
+            f"  Mounted: newly_mounted={len(newly_mounted_demo)}, "
+            f"already_mounted={len(already_mounted_demo)}"
+        )
+        typer.echo("\nNext steps:")
+        typer.echo("  1. Start workbench: uv run ankiloom start")
+        typer.echo("  2. Open http://127.0.0.1:8766 and try importing: ephemeral, serendipity (or 刹那 for JA)")
+        typer.echo('  3. Later, add your own dictionaries via: uv run ankiloom setup "./MyDicts"')
+        return
+
+    assert dict_dir is not None
     fallback_lang = (lang or cfg.runtime.default_lang or "en").strip().lower() or "en"
     known_langs = (
         set(_KNOWN_LANG_CODES)
         | set(cfg.dictionaries.languages())
         | {k.strip().lower() for k in cfg.anki.mappings}
     )
-
-    data_root = Path("./data") if config is None else (write_path.parent / "data")
-    dicts_out_dir = data_root / "dicts"
-    dicts_out_dir.mkdir(parents=True, exist_ok=True)
 
     # Recursively discover .mdx / .jsonl / .ndjson files (skip hidden paths)
     discovered: list[Path] = []
@@ -1524,7 +1626,7 @@ def setup_workbench(
     skipped_index_count = 0
     mounted_count = 0
     already_mounted_count = 0
-    generated_briefs: list[Path] = []
+    generated_briefs: list[tuple[str, Path]] = []
 
     for src_file in discovered:
         detected_lang = _detect_lang_from_path(
@@ -1640,7 +1742,7 @@ def setup_workbench(
                     role="always",
                     default_out_dir=data_root,
                 )
-                generated_briefs.append(brief_path)
+                generated_briefs.append((dict_id, brief_path))
             except Exception as exc:
                 typer.secho(
                     f"  [warn] Could not generate AI brief for '{dict_id}': {exc}",
@@ -1652,7 +1754,7 @@ def setup_workbench(
         if not isinstance(storage_node, CommentedMap):
             storage_node = CommentedMap()
             doc["storage"] = storage_node
-        storage_node["dict_dir"] = dict_dir.as_posix()
+        storage_node["dict_dir"] = to_double_quoted_rt(dict_dir.as_posix())
 
         if not new_sources_by_lang:
             return
@@ -1680,7 +1782,11 @@ def setup_workbench(
                     continue
                 node = CommentedMap()
                 for k, v in spec.items():
-                    node[k] = CommentedMap() if (k == "selectors" and v == {}) else v
+                    node[k] = (
+                        CommentedMap()
+                        if (k == "selectors" and v == {})
+                        else to_double_quoted_rt(v)
+                    )
                 sources_seq.append(node)
 
             if not isinstance(group_node.get("field_priority"), CommentedMap):
@@ -1702,12 +1808,20 @@ def setup_workbench(
         f"newly_mounted={mounted_count}, already_mounted={already_mounted_count}"
     )
     if generated_briefs:
-        typer.echo("  AI adaptation briefs generated:")
-        for bp in generated_briefs:
+        typer.echo("  AI adaptation briefs auto-generated (no need to re-run `adapt`):")
+        for _did, bp in generated_briefs:
             typer.echo(f"    - {bp}")
     typer.echo("\nNext steps:")
     typer.echo("  1. Start workbench: uv run ankiloom start")
-    typer.echo("  2. Adapt selectors for any MDX dict: uv run ankiloom adapt <dict_id>")
+    if generated_briefs:
+        first_id = generated_briefs[0][0]
+        typer.echo(
+            "  2. Send the generated ./data/ai_brief_<id>.txt file(s) to any AI, paste `selectors`/`field_transforms` "
+            "under the matching source and `field_priority` under `dictionaries.<lang>` in config.local.yaml."
+        )
+        typer.echo(f'  3. Verify selectors: uv run ankiloom check "{first_id}" --json')
+    else:
+        typer.echo('  2. Re-generate an AI brief when needed: uv run ankiloom adapt "<dict_id>"')
 
 
 @app.command("start")
@@ -1979,7 +2093,10 @@ def doctor_check(
         for d in probed["dictionaries"]:
             typer.echo(f"    - [{d['status'].upper()}] {d['id']} ({d['lang']}/{d['tier']}): {d['detail']}")
     else:
-        typer.echo('  Dicts  : none configured (run `uv run ankiloom setup "<dict_dir>"`)')
+        typer.echo(
+            '  Dicts  : none configured (run `uv run ankiloom setup "<dict_dir>"` '
+            "or `uv run ankiloom setup --demo`)"
+        )
     if probed["llm_providers"]:
         typer.echo(f"  LLMs   ({len(probed['llm_providers'])}):")
         for p in probed["llm_providers"]:
@@ -2135,12 +2252,27 @@ def check_dict(
 def export_anki_schema_cmd(
     lang: Annotated[
         str | None,
-        typer.Option("--lang", "-l", help="Target language mapping to bind schema_file to"),
+        typer.Option(
+            "--lang",
+            "-l",
+            help="Target language mapping in config (reads anki.mappings.<lang>.note_type & writes back schema_file; defaults to runtime.default_lang)",
+        ),
     ] = None,
     model: Annotated[
         str | None,
-        typer.Option("--model", "-m", help="Optional explicit Anki Note Type name (defaults to mapping.note_type)"),
+        typer.Option(
+            "--model",
+            "-m",
+            help="Explicit Anki Note Type name (from Anki 'Manage Note Types') to export instead of mapping.note_type",
+        ),
     ] = None,
+    no_save: Annotated[
+        bool,
+        typer.Option(
+            "--no-save",
+            help="Export the schema JSON file only without updating schema_file in config.local.yaml",
+        ),
+    ] = False,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional path to config.local.yaml"),
@@ -2150,7 +2282,7 @@ def export_anki_schema_cmd(
         typer.Option("--out", "-o", help="Optional schema JSON output path (defaults to data/anki_schema/<slug>.json)"),
     ] = None,
 ) -> None:
-    """Export exact Anki Note Type schema to data/anki_schema/ and persist schema_file in config.local.yaml."""
+    """Export exact Anki Note Type schema (model_id, ordered fields, card templates & CSS) for cloud/offline APKG export."""
     from ruamel.yaml.comments import CommentedMap
 
     from ankiloom.anki.client import AnkiOfflineError, AnkiRpcError
@@ -2160,16 +2292,31 @@ def export_anki_schema_cmd(
         schema_slug,
     )
     from ankiloom.config import load_config
-    from ankiloom.config_manager import ConfigManager
+    from ankiloom.config_manager import ConfigManager, to_double_quoted_rt
 
     read_path, write_path, _created_cfg, _created_env = _ensure_local_config_initialized(config)
     cfg = load_config(write_path)
     target_lang = (lang or cfg.runtime.default_lang or "en").strip().lower() or "en"
     mapping = cfg.anki.mapping_for_lang(target_lang)
-    note_type = (model or mapping.note_type or "").strip()
+    explicit_model = (model or "").strip()
+    note_type = (explicit_model or mapping.note_type or "").strip()
     if not note_type:
         typer.secho(f"No note_type configured for lang '{target_lang}'", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+
+    source_note = (
+        f"--model override (anki.mappings.{target_lang}.note_type='{mapping.note_type}')"
+        if explicit_model
+        else f"anki.mappings.{target_lang}.note_type in {write_path}"
+    )
+    typer.echo(f"Resolved Note Type: '{note_type}' (lang='{target_lang}', source={source_note})")
+
+    if note_type == "AnkiLoom_Basic":
+        typer.secho(
+            "Note: Built-in 'AnkiLoom_Basic' already has a fixed built-in schema; "
+            "`anki-schema` is normally only needed for your own custom Anki Note Types.",
+            fg=typer.colors.YELLOW,
+        )
 
     client = _create_anki_client(cfg.anki)
 
@@ -2196,6 +2343,24 @@ def export_anki_schema_cmd(
 
     _atomic_write_json(schema_path, exported_schema)
 
+    typer.echo(
+        f"Exported Note Type schema '{note_type}' (model_id={exported_schema.get('model_id')}, "
+        f"fields={len(exported_schema.get('fields') or [])}, "
+        f"card_templates={len(exported_schema.get('templates') or [])}) -> {schema_path}"
+    )
+
+    if no_save:
+        typer.echo("Skipped updating config.local.yaml (--no-save).")
+        return
+
+    if explicit_model and mapping.note_type and explicit_model != mapping.note_type:
+        typer.secho(
+            f"Warning: --model '{explicit_model}' differs from configured "
+            f"anki.mappings.{target_lang}.note_type ('{mapping.note_type}'). "
+            f"Update `note_type: \"{explicit_model}\"` in {write_path} (or pass --no-save to export without writing config).",
+            fg=typer.colors.YELLOW,
+        )
+
     def _mutate_schema_file(doc: CommentedMap) -> None:
         anki_node = doc.get("anki")
         if not isinstance(anki_node, CommentedMap):
@@ -2208,19 +2373,15 @@ def export_anki_schema_cmd(
         lang_node = mappings_node.get(target_lang)
         if not isinstance(lang_node, CommentedMap):
             lang_node = CommentedMap()
-            lang_node["deck"] = mapping.deck
-            lang_node["note_type"] = note_type
-            lang_node["dedup_field"] = mapping.dedup_field
+            lang_node["deck"] = to_double_quoted_rt(mapping.deck)
+            lang_node["note_type"] = to_double_quoted_rt(note_type)
+            lang_node["dedup_field"] = to_double_quoted_rt(mapping.dedup_field)
             mappings_node[target_lang] = lang_node
-        lang_node["schema_file"] = schema_path.as_posix()
+        lang_node["schema_file"] = to_double_quoted_rt(schema_path.as_posix())
 
     mgr = ConfigManager(write_path, read_path=read_path or write_path)
     mgr.mutate_yaml_sync(_mutate_schema_file, fallback_config=cfg)
 
-    typer.echo(
-        f"Exported schema for '{note_type}' (model_id={exported_schema.get('model_id')}, "
-        f"fields={len(exported_schema.get('fields') or [])}) -> {schema_path}"
-    )
     typer.echo(f"Updated anki.mappings.{target_lang}.schema_file in {write_path}")
 
 

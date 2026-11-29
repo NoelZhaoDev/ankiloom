@@ -36,12 +36,17 @@
 # 1. 安装依赖（自动创建隔离的 .venv）
 uv sync
 
-# 2. 一键初始化配置、扫描并建词典索引（没有本地词典可跳过此步，开箱即可用）
+# 2. 初始化配置并挂载词典（二选一）：
+#    方式 A（推荐，已有本地词典）：按语种分目录放置 ./MyDicts/en/<词典文件夹>/...、./MyDicts/ja/... 后运行
 uv run ankiloom setup "./MyDicts"
+#    方式 B（暂无本地词典 / 想先体验）：一键加载内置无版权英/日示例词典（含 ephemeral / serendipity / 刹那 等）
+uv run ankiloom setup --demo
 
-# 3. 启动工作台（自动构建前端、Anki 在线时自动初始化默认牌组与模板）
+# 3. 启动工作台（自动构建前端，Anki 在线时自动初始化默认牌组与模板）
 uv run ankiloom start
 ```
+
+> **首次体验防打扰提示**：`uv run ankiloom start` 在桌面 Anki 在线且 `anki.auto_provision: true`（默认）时，会自动在当前 Anki 配置表中幂等创建 `AnkiLoom::EN` / `AnkiLoom::JA` 牌组与 `AnkiLoom_Basic` 笔记类型（不会修改你已有的牌组与模板）。如果你想保持主力 Anki 集合绝对干净，建议先在桌面 Anki 点击 **「文件 → 切换配置表（Switch Profile）」** 新建一个测试档案体验，或先关闭桌面 Anki 以 **`Hybrid · APKG`** 离线模式无侵入试用；对接自有模板见 **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)**。
 
 浏览器打开 **`http://127.0.0.1:8766`** 即可开始制卡。默认 `hybrid` 智能模式会每 30 秒及切回窗口时自动探测桌面 Anki：**Anki 开着自动直推，关掉自动切为导出 `.apkg`**，零手动切换。
 
@@ -49,26 +54,28 @@ uv run ankiloom start
 
 ## 三种使用场景
 
-| 场景 | 推荐配置 | 体验亮点 |
-| :--- | :--- | :--- |
-| **桌面主力（本机 Anki）** | 默认 `hybrid`（或 `ankiconnect`） | Anki 在线时实时 SSOT 去重、一键直推、橙旗（`flag:2`）旧卡返工（Re-loom，绝不覆盖手写笔记）、只读 `.xlsx` 快照备份 |
-| **云端 / 手机随手制卡** | `apkg`（Docker 部署） | 手机 PWA 单手审卡 + 底部拇指栏、iOS 快捷指令直连 `/api/intake/capture` 随手投递、打包标准 `.apkg`（含原声/TTS）导入 AnkiMobile / AnkiDroid |
-| **桌面 + 手机两者兼用（默认）** | **`hybrid`（智能自适应）** | 桌面开 Anki 自动显示 **「Hybrid · 直推」**，关掉 Anki 或云端离线自动切为 **「Hybrid · APKG」**，自定义模板自动缓存真实 `model_id` 杜绝导入克隆模板 |
+输出通道由 **`config.local.yaml` 中的 `anki.delivery_mode`** 或 **环境变量 / `.env` 中的 `ANKILOOM_DELIVERY_MODE`** 控制（优先级：`ANKILOOM_DELIVERY_MODE` > `config.local.yaml` > 默认 `"hybrid"`，详见 **[通道行为矩阵](docs/configuration.md#8-anki--智能输出通道与模板映射)**）。
+
+| 场景 | 推荐配置方式 | 体验亮点 | 详细教程 |
+| :--- | :--- | :--- | :--- |
+| **桌面 + 手机两者兼用（默认）** | `config.local.yaml` 保持 `anki.delivery_mode: "hybrid"`（`.env` 中 `ANKILOOM_DELIVERY_MODE` 留空） | 桌面开 Anki 自动显示 **「Hybrid · 直推」**，关掉 Anki 自动切为 **「Hybrid · APKG」**，自定义模板自动缓存真实 `model_id` 杜绝导入克隆 | [零基础上手指南](docs/getting-started.md) |
+| **桌面主力（严格直推本机 Anki）** | `config.local.yaml` 设 `anki.delivery_mode: "ankiconnect"`（或 `.env` 设 `ANKILOOM_DELIVERY_MODE=ankiconnect`） | 强制实时 SSOT 去重（Anki 离线时拦停提醒开启）、一键直推、橙旗（`flag:2`）旧卡返工（Re-loom，绝不覆盖手写笔记）、只读 `.xlsx` 快照备份 | [配置参数手册](docs/configuration.md#8-anki--智能输出通道与模板映射) |
+| **云端 / NAS / 手机随手制卡** | Docker `.env` 设 `ANKILOOM_DELIVERY_MODE=apkg`（公网部署配合 `ANKILOOM_API_TOKEN`） | 零 AnkiConnect 探测、手机 PWA 单手审卡 + 底部拇指栏、iOS 快捷指令直连 `/api/intake/capture` 随手投递、打包标准 `.apkg`（含原声/TTS）导入手机 Anki | [Docker 与移动端指南](docs/docker-and-mobile.md) |
 
 ---
 
 ## 常用 CLI 命令（6 个记住就够用）
 
-所有命令均通过 `uv run ankiloom <command>` 执行；高级底层命令与参数详情见 **[CLI 完整命令参考](docs/cli.md)**。
+所有命令均通过 `uv run ankiloom <command>` 执行；完整参数表与 8 个高级底层命令见 **[CLI 完整命令参考](docs/cli.md)**。
 
-| 命令 | 一句话用途 |
-| :--- | :--- |
-| `uv run ankiloom setup "<词典目录>" [--lang en]` | 一条命令初始化 `config.local.yaml`、扫描建索引、挂载词典并生成 AI 适配提示词包（重复运行幂等秒跳） |
-| `uv run ankiloom start [--host 0.0.0.0] [--port 8766]` | 自动构建前端、初始化 Anki 并启动工作台，同时打印本机与局域网手机访问地址 |
-| `uv run ankiloom doctor [--json]` | 一键体检 `uv` / `node` / `ffmpeg` / 配置校验 / 词典索引 / AnkiConnect / LLM / TTS |
-| `uv run ankiloom adapt "<dict_id>"` | 按词典 ID 生成精简 AI 适配提示词包（交给任意网页 AI 即可写出 CSS 选择器） |
-| `uv run ankiloom check "<dict_id>" [词...]` | 确定性验收选择器与 MDD 音频命中（不传词时自动跨步抽取代表词） |
-| `uv run ankiloom anki-schema [--lang en]` | 固化本机真实 Anki 模板 Schema 至 `./data/anki_schema/` 并写回配置，供云端 `.apkg` 零克隆导入 |
+| 常用命令（直接可复制） | 一句话用途 | 适用场景与常用可选参数 |
+| :--- | :--- | :--- |
+| `uv run ankiloom setup "<词典目录>"` | 初始化 `config.local.yaml`、建词典索引、挂载并自动生成 AI 适配提示词包 | 首次配置或新增本地词典时运行（重复运行幂等秒跳）。目录已按 `en/`、`ja/` 分级时**无需参数**；未分语种子目录时加 `--lang en` 指定兜底语种；无本地词典体验直接用 `uv run ankiloom setup --demo` |
+| `uv run ankiloom start` | 自动构建前端、初始化 Anki 并启动工作台 | 日常本机启动（默认仅监听 `127.0.0.1:8766`）。**仅当需要同局域网手机访问时**加 `--host 0.0.0.0`；端口冲突时加 `--port 8767` |
+| `uv run ankiloom doctor` | 一键体检 `uv` / `node` / `ffmpeg` / 配置 / 词典 / Anki / LLM / TTS | 首次启动前检查或遇到报错排障时运行；加 `--json` 输出结构化诊断结果发给 AI 排错 |
+| `uv run ankiloom adapt "<dict_id>"` | 按词典 ID 重新生成精简 AI 适配提示词包 | **`setup` 新挂载的 `.mdx` 已自动生成，无需重复运行**；仅当你想指定特定样本词（`--word "record"`）或为已有旧词典重生成时使用 |
+| `uv run ankiloom check "<dict_id>"` | 确定性验收 `selectors` / `field_transforms` 与 MDD 音频命中 | 粘贴完 AI 生成的选择器后验收（不传词自动跨步抽 3 词；也可后跟具体词头，加 `--json` 供 AI 迭代修正） |
+| `uv run ankiloom anki-schema` | 固化本机真实 Anki 笔记类型 Schema 至 `./data/anki_schema/` 并写回配置 | **仅在使用自定义 Anki 模板且需云端/离线导出 `.apkg` 时运行**。默认按 `runtime.default_lang` 读取 `config.local.yaml` 中对应 `note_type`；其他语种传 `--lang ja`，临时指定笔记类型传 `--model "<笔记类型名>"` |
 
 ---
 
@@ -89,11 +96,11 @@ uv run ankiloom start
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[零基础上手指南](docs/getting-started.md)** | 安装依赖、整理词典目录、`setup` → `start` → 第一次制卡 → `adapt`/`check` 适配词典 → `anki-schema` 接入自定义模板 |
-| **[CLI 完整命令参考](docs/cli.md)** | 6 个常用命令 + 8 个高级命令的参数表、用法示例与常见错误排查 |
-| **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `auth` / `llm` / `tts` / `dictionaries` / `anki` 全部配置项、模式来源优先级与热重载机制 |
+| **[零基础上手指南](docs/getting-started.md)** | 安装依赖、整理词典目录（或 `--demo` 体验）、`start` → 第一次制卡 → 粘贴 AI 选择器与 `check` 验收 → 接入自定义模板 |
+| **[CLI 完整命令参考](docs/cli.md)** | 6 个常用命令 + 8 个高级命令的参数表、适用边界与常见错误排查 |
+| **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `auth` / `llm` / `tts` / `dictionaries` / `anki` 全部配置项、模式优先级与热重载机制 |
 | **[词典适配与 AI 协作指南](docs/dictionary-adaptation.md)** | 格式/音频兼容性、`L2_CSS` 选择器与 `field_transforms` 契约、网页 AI 与 Coding Agent 自动闭环流程 |
-| **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)** | 局部接管已有复杂模板、防覆盖白名单、自动模板对齐与云端 `anki-schema` 固化 |
+| **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)** | 局部接管已有复杂模板、防覆盖白名单、1-Shot AI 映射提示词与云端 `anki-schema` 固化 |
 | **[Docker 容器与移动端随手制卡](docs/docker-and-mobile.md)** | 智能 `hybrid` / `apkg` 容器部署、安全门禁、PWA 主屏安装与 iOS 快捷指令接入 |
 | **[系统设计规范](doc/SPEC_v1.md)** · **[变更日志](CHANGELOG.md)** | V1.6 架构契约、状态机、异常矩阵与版本演进记录 |
 
@@ -101,5 +108,5 @@ uv run ankiloom start
 
 ## 版权与开源协议
 
-- 本仓库**不包含、也不分发任何第三方商业词典数据、音频资产或个人词表**；所有测试与演示截图均由代码合成夹具生成。请合法使用个人拥有授权的词典资源。
+- 本仓库**不包含、也不分发任何第三方商业词典数据、音频资产或个人词表**；内置 `--demo` 示例词典、所有自动化测试与演示截图均由原创无版权代码生成。请合法使用个人拥有授权的词典资源。
 - 本项目基于 [MIT License](LICENSE) 开源。

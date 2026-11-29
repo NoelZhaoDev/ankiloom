@@ -24,7 +24,8 @@ AnkiLoom 的全部能力（存储路径、输出通道、安全门禁、多语�
   - `ANKILOOM_ANKI_CONNECT_URL` → `anki.connect_url`
   - `ANKILOOM_API_TOKEN` → `auth.api_token`
 
-### 网页抽屉与热重载机制
+### 网页抽屉、YAML 规范与热重载机制
+- **YAML 1.2 同源读写与统一双引号**：后端读取与写入均使用 `ruamel.yaml`（YAML 1.2），CLI 与网页抽屉自动写入的字符串值统一使用英文双引号 `"..."`（与 `config.template.yaml` 一致），彻底避免 `"off"` / `"yes"` / `"no"` 或版本号被误解析为布尔值/浮点数而与 Schema 校验冲突。手写配置时也建议所有字符串值统一加双引号。
 - **Tab 1（快捷配置与自检）**：经 `ruamel.yaml` round-trip 保注释原地合并，支持一键连通性自检、按模块独立拖拽优先级与切换调度模式、切换 LLM/TTS 与去重策略。`anki.delivery_mode` 在抽屉中为**只读状态卡**（避免与环境变量冲突），`llm.providers.*.api_key` 与 `auth.api_token` 绝不回写或泄露明文。
 - **Tab 2（高级 YAML）**：编辑原始 YAML，保存前执行语法（`E-CFG-YAML`）与 Pydantic Schema 强校验（`E-CFG-SCHEMA`，含正则预编译），原子落盘并立即热重载。
 - **精准缓存失效**：单本词典的缓存键包含 `parser_version` 与解析配置指纹哈希，修改单本词典配置时仅失效该词典缓存，绝不清空 `dict_cache.db` 或磁盘 `anki_schema` 缓存；前端自动触发 `?reaggregate=true` 刷新候选池并保护已手改的选区。

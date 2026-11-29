@@ -88,12 +88,14 @@ uv run ankiloom setup "./MyDicts"
 
 ### 路线 A：普通网页对话框用户（ChatGPT / DeepSeek / Claude / Kimi）
 
-1. **生成精简提示词包（~10KB）**：
-   ```bash
-   uv run ankiloom adapt "en_learner"
-   ```
-   命令自动按 `id` 反查索引、全库跨步抽取 2 个代表词、折叠重复兄弟节点瘦身 HTML（100% 保留类名与 `sound://`），生成 `./data/ai_brief_en_learner.txt`。
-2. **发给 AI 并粘贴配置**：把文件内容整段发给 AI，将返回的 `selectors` / `field_transforms` 贴入 `config.local.yaml`（或网页右上角 **设置抽屉 → 高级 YAML** 保存热重载），按需把 `trigger_mode` 改为 `"always"`。
+1. **打开精简提示词包（~10KB）**：
+   - 若刚运行过 `uv run ankiloom setup "./MyDicts"`，系统**已自动生成** `./data/ai_brief_<dict_id>.txt`，直接打开即可，**无需重复运行 `adapt`**。
+   - 仅当你想指定特定样本词（`--word "record"`）或为已有旧词典重新生成时，运行：
+     ```bash
+     uv run ankiloom adapt "en_learner"
+     ```
+     命令自动按 `id` 反查索引、全库跨步抽取 2 个代表词、折叠重复兄弟节点瘦身 HTML（100% 保留类名与 `sound://`），输出 `./data/ai_brief_en_learner.txt`。
+2. **发给 AI 并按位置粘贴配置**：把文件内容整段发给 AI，将返回的 `selectors` / `field_transforms` 贴入对应 `- id: "en_learner"` 条目下，将 `field_priority` 放在与 `sources:` 同级的 `dictionaries.<lang>.field_priority` 下（或在网页右上角 **设置抽屉 → 高级 YAML** 保存热重载，多词典排序也可在 **快捷配置** 直接拖拽保存），按需把 `trigger_mode` 改为 `"always"`。
 3. **确定性验收**：
    ```bash
    uv run ankiloom check "en_learner" --json

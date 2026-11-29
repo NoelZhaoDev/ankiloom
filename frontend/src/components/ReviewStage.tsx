@@ -69,6 +69,7 @@ interface ReviewStageProps {
   onlySenseMatchedExamples: boolean
   senseFilterFallbackToAll: boolean
   orderedSourceIds: string[]
+  hasEnabledDictForLang?: boolean
   onDemandModuleState: Record<string, OnDemandDictModuleState>
   playingTarget: string | null
   generatingExamples: boolean
@@ -156,6 +157,7 @@ export function ReviewStage({
   onlySenseMatchedExamples,
   senseFilterFallbackToAll,
   orderedSourceIds,
+  hasEnabledDictForLang = true,
   onDemandModuleState,
   playingTarget,
   generatingExamples,
@@ -450,6 +452,26 @@ export function ReviewStage({
             <span className="truncate">{proposal.parser_trace.warnings[0]}</span>
           </div>
         )}
+
+        {/* Zero-Dictionary Onboarding Hint */}
+        {!hasEnabledDictForLang &&
+          (proposal.parser_trace.sources_used?.length ?? 0) === 0 &&
+          displayedPronunciations.length === 0 &&
+          proposal.candidates.definitions.length === 0 &&
+          displayedExamples.length === 0 && (
+            <div className="rounded-lg border border-sky-200/80 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/40 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200 flex items-start gap-2 leading-relaxed">
+              <BookOpen className="h-3.5 w-3.5 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+              <span>
+                当前语种（<code className="font-mono font-semibold">{proposal.lang}</code>）尚未挂载本地词典：
+                可直接手填释义、按 <kbd className="rounded border border-sky-300 dark:border-sky-700 bg-white/80 dark:bg-sky-900/60 px-1 font-mono text-[11px]">G</kbd> 让 AI 造句并配合 TTS 制卡；
+                若想先体验完整词典聚合流程，请在终端运行{' '}
+                <code className="rounded bg-white/80 dark:bg-sky-900/70 px-1.5 py-0.5 font-mono text-[11px]">
+                  uv run ankiloom setup --demo
+                </code>{' '}
+                加载内置无版权示例词典。
+              </span>
+            </div>
+          )}
 
         {/* Headword + Pronunciation + Word Audio */}
         <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 sm:p-5 shadow-2xs space-y-3.5">
