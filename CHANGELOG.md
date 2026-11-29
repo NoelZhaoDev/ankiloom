@@ -13,9 +13,14 @@
   - 统一预览（`/api/anki/preview-template`）、导出（`ApkgExporter`）与 CLI（`inspect-anki --export-schema` / `anki-schema`）三端模板解析，实时拉取自动原子缓存至 `./data/anki_schema/<slug>.json`。
   - 区分 `preview` 与 `export` 两套优先级：只要拿到真实 `model_id`，导出绝不混用简化 `preview` 卡面，彻底消除桌面/离线导出 `.apkg` 导入 Anki 后产生克隆笔记类型的问题。
 - **傻瓜化 CLI 快捷命令（保留全部旧命令）**：
-  - 新增 `setup`、`start`、`doctor`、`adapt`、`check`、`anki-schema` 六个日常快捷命令，支持语种子目录识别、幂等增量建库、保注释原子写盘与一键固化自定义模板 Schema。
+  - 新增 `setup`（含 `--demo` 一键安装内置无版权示例库）、`start`、`doctor`、`adapt`、`check`、`anki-schema` 六个日常快捷命令，支持语种子目录识别、幂等增量建库、保注释原子写盘与一键固化自定义模板 Schema。
+- **L1_JSON 标准契约收口、逃生舱语义化排版与示例词库迁移**：
+  - 确立严格 Pydantic 契约 `StandardJsonlEntry`（`ankiloom_jsonl_v1`，`extra="forbid"`），彻底移除 `tier_l1.py` 中脆弱的第三方 JSON 方言运行时猜测逻辑。
+  - 新增 `ankiloom dict import-jsonl <path> --dict-id <id> [--mount]` 标准入库命令，并统一收口 `index` / `inspect-dict` / `setup`：逐行强校验（错行记录行号与原因跳过，0 有效行绝不覆写已有健康索引），同步建立 `headword` 与 `aliases`（假名/变体）索引，本地相对 `audio_path` 归一为 `local://`。
+  - 后端为 `L1_JSON` 词条在右栏「原词典排版（逃生舱）」即时渲染适配深/浅色主题的语义化纯 HTML（词头、语种与 `tags` 徽标、检索别名、发音与试听链接、按词性分组的释义与例句、`notes` 补充及底部默认折叠的原始 JSON 查看块），全量转义防 XSS。
+  - 将内置无版权双语示例词典迁移至仓库 `assets/demo/demo_en.jsonl`（10 词）与 `demo_ja.jsonl`（9 词，含假名别名索引），同步 `Dockerfile` 与前端示例词一键填入及按需合成单词 TTS。
 - **文档体系重构**：
-  - 重写 `README.md`，新增 `docs/getting-started.md` 与 `docs/cli.md`，全面刷新各专题指南、配置模板与系统设计规范。
+  - 重写 `README.md`，新增 `docs/getting-started.md`、`docs/cli.md`、`docs/agent-setup-playbook.md` 与 `docs/JSONL_SCHEMA.md`（含 LLM 第三方词典转换脚本 Prompt 模板及释义级标签设计边界说明），全面刷新各专题指南、配置模板与系统设计规范。
 
 ## V1.5 — 双输出模式、纯标准库 `.apkg`、随手投递 API、可选安全门禁与移动端 PWA
 
