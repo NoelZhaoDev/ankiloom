@@ -66,7 +66,7 @@ uv run ankiloom start
 
 ## 常用 CLI 命令（6 个记住就够用）
 
-所有命令均通过 `uv run ankiloom <command>` 执行；完整参数表与 8 个高级底层命令见 **[CLI 完整命令参考](docs/cli.md)**。
+所有命令均通过 `uv run ankiloom <command>` 执行；完整参数表与 9 个高级底层命令见 **[CLI 完整命令参考](docs/cli.md)**。
 
 | 常用命令（直接可复制） | 一句话用途 | 适用场景与常用可选参数 |
 | :--- | :--- | :--- |
@@ -98,9 +98,10 @@ uv run ankiloom start
 | :--- | :--- |
 | **[零基础上手指南](docs/getting-started.md)** | 安装依赖、整理词典目录（或 `--demo` 体验与完整示例词表）、`start` → 第一次制卡 → 粘贴 AI 选择器与 `check` 验收 → 接入自定义模板 |
 | **[AI Agent 全自动配置手册](docs/agent-setup-playbook.md)** | 专为 Claude Code / Cursor / Antigravity 等 Agent 编写的 SOP：喂给 Agent 即可自动访谈需求、建库适配词典、接入自定义 Anki 模板并验收交付 |
-| **[CLI 完整命令参考](docs/cli.md)** | 6 个常用命令 + 8 个高级命令的参数表、适用边界与常见错误排查 |
+| **[CLI 完整命令参考](docs/cli.md)** | 6 个常用命令 + 9 个高级命令的参数表、适用边界与常见错误排查 |
 | **[完整配置参数手册](docs/configuration.md)** | `storage` / `runtime` / `auth` / `llm` / `tts` / `dictionaries` / `anki` 全部配置项、模式优先级与热重载机制 |
 | **[词典适配与 AI 协作指南](docs/dictionary-adaptation.md)** | 格式/音频兼容性、配置项对比表、`L2_CSS` 选择器与 `field_transforms` 契约、网页 AI 与 Coding Agent 自动闭环流程 |
+| **[标准 JSONL 词典导入契约](docs/JSONL_SCHEMA.md)** | `L1_JSON` 标准 `.jsonl` 字段规范（含 `aliases` 别名索引与右栏语义化预览）、`dict import-jsonl` 命令及 LLM 转换提示词模板 |
 | **[自定义 Anki 模板接入指南](docs/anki-template-guide.md)** | 四类字段边界矩阵、配置项精确对比、防覆盖白名单、1-Shot AI 映射提示词与云端 `anki-schema` 固化 |
 | **[Docker 容器与移动端随手制卡](docs/docker-and-mobile.md)** | 智能 `hybrid` / `apkg` 容器部署、安全门禁、PWA 主屏安装与 iOS 快捷指令接入 |
 | **[系统设计规范](doc/SPEC_v1.md)** · **[变更日志](CHANGELOG.md)** | V1.6 架构契约、状态机、异常矩阵与版本演进记录 |

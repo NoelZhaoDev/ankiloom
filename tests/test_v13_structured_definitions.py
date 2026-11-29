@@ -93,29 +93,34 @@ def test_l2_extracts_pos_both_scoped_and_shared_ancestor_with_bilingual_split() 
 
 
 def test_l1_json_extracts_structured_pos_and_translation(tmp_path: Path) -> None:
-    jsonl_path = tmp_path / "kaikki.jsonl"
+    jsonl_path = tmp_path / "std_dict.jsonl"
     jsonl_path.write_text(
         json.dumps(
             {
-                "word": "record",
-                "pos": "noun",
+                "headword": "record",
+                "lang": "en",
                 "senses": [
                     {
-                        "glosses": ["an account kept in permanent form"],
+                        "pos": "noun",
+                        "definition": "an account kept in permanent form",
                         "translation": "记录，记载",
                     },
-                    {"glosses": ["a phonograph disc"]},
+                    {
+                        "pos": "noun",
+                        "definition": "a phonograph disc",
+                    },
                 ],
-            }
+            },
+            ensure_ascii=False,
         )
         + "\n",
         encoding="utf-8",
     )
-    sqlite_path = tmp_path / "kaikki.sqlite"
+    sqlite_path = tmp_path / "std_dict.sqlite"
     assert build_l1_json_sqlite(jsonl_path, sqlite_path) == 1
 
     raw_payload = jsonl_path.read_text(encoding="utf-8").strip()
-    parsed = L1JsonParser().parse("kaikki", "record", raw_payload)
+    parsed = L1JsonParser().parse("std_dict", "record", raw_payload)
     assert len(parsed.definition_items) == 2
     assert parsed.definition_items[0].pos == "noun"
     assert parsed.definition_items[0].original_text == "an account kept in permanent form"

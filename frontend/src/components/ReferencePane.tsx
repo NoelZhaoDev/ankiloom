@@ -87,6 +87,14 @@ function wrapRawHtml(entry: RawHtmlEntry, isDark: boolean): string {
 <meta charset="utf-8" />
 ${baseTag}
 <style>
+  :root {
+    --al-bg: ${palette.bg};
+    --al-text: ${palette.text};
+    --al-muted: ${palette.muted};
+    --al-border: ${palette.border};
+    --al-link: ${palette.link};
+    --al-subtle-bg: ${palette.subtleBg};
+  }
   * { box-sizing: border-box; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans", sans-serif;
@@ -125,7 +133,14 @@ ${jsTags}
     var link = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
     if (!link) return;
     var href = link.getAttribute('href') || '';
-    if (href.toLowerCase().indexOf('sound://') === 0) {
+    var low = href.toLowerCase();
+    if (
+      low.indexOf('sound://') === 0 ||
+      low.indexOf('local://') === 0 ||
+      low.indexOf('mdd://') === 0 ||
+      low.indexOf('tts://') === 0 ||
+      low.indexOf('anki://') === 0
+    ) {
       ev.preventDefault();
       window.parent.postMessage({ type: 'ankiloom:play-raw-sound', dictId: ${dictIdJson}, href: href }, '*');
     }
@@ -191,9 +206,14 @@ export function ReferencePane({
         | null
       if (!data || typeof data !== 'object') return
       if (data.type === 'ankiloom:play-raw-sound' && data.dictId && data.href) {
-        const rel = data.href.replace(/^sound:\/\//i, '').replace(/^\/+/, '').replaceAll('\\', '/')
-        if (rel) {
-          onPlayVirtualUri(`mdd://${data.dictId}/${rel}`, `raw-${data.dictId}`)
+        const href = data.href.trim()
+        if (/^(local|mdd|tts|anki):\/\//i.test(href)) {
+          onPlayVirtualUri(href, `raw-${data.dictId}`)
+        } else {
+          const rel = href.replace(/^sound:\/\//i, '').replace(/^\/+/, '').replaceAll('\\', '/')
+          if (rel) {
+            onPlayVirtualUri(`mdd://${data.dictId}/${rel}`, `raw-${data.dictId}`)
+          }
         }
       } else if (data.type === 'ankiloom:play-preview-sound' && data.uri) {
         const isWordAudio =

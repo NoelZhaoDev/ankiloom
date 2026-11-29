@@ -27,15 +27,16 @@ async def test_l1_l2_waterfall_priority_and_cache_versioning(
     l2_sqlite = tmp_path / "mini_l2.sqlite"
     build_raw_sqlite(mdx_path, l2_sqlite)
 
-    # Build L1 Kaikki JSONL SQLite
-    kaikki_jsonl = tmp_path / "kaikki.jsonl"
-    kaikki_doc = {
-        "word": "record",
-        "pos": "noun",
-        "sounds": [{"ipa": "/ˈɹɛk.ɚd/", "tags": ["US"]}],
+    # Build Standard L1 JSONL SQLite
+    l1_jsonl = tmp_path / "std_en.jsonl"
+    l1_doc = {
+        "headword": "record",
+        "lang": "en",
+        "pronunciations": [{"text": "/ˈɹɛk.ɚd/", "region": "US"}],
         "senses": [
             {
-                "glosses": ["An item of information put into a temporary or permanent physical medium."],
+                "pos": "n.",
+                "definition": "An item of information put into a temporary or permanent physical medium.",
                 "examples": [
                     {
                         "text": "The doctor checked my medical record.",
@@ -45,9 +46,9 @@ async def test_l1_l2_waterfall_priority_and_cache_versioning(
             }
         ],
     }
-    kaikki_jsonl.write_text(json.dumps(kaikki_doc, ensure_ascii=False) + "\n", encoding="utf-8")
-    l1_sqlite = tmp_path / "kaikki_en.sqlite"
-    assert build_l1_json_sqlite(kaikki_jsonl, l1_sqlite) == 1
+    l1_jsonl.write_text(json.dumps(l1_doc, ensure_ascii=False) + "\n", encoding="utf-8")
+    l1_sqlite = tmp_path / "std_en.sqlite"
+    assert build_l1_json_sqlite(l1_jsonl, l1_sqlite) == 1
 
     cfg = AppConfig(
         dictionaries=DictionariesConfig(

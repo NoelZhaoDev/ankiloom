@@ -161,7 +161,7 @@ def test_setup_demo_builds_and_mounts_bilingual_dicts_idempotently(
     assert res1.exit_code == 0, res1.output
     assert "demo_en" in res1.output
     assert "demo_ja" in res1.output
-    assert "versatile" in res1.output
+    assert "catalyst" in res1.output
     assert "調和" in res1.output
     assert "newly_mounted=2" in res1.output
 
@@ -191,12 +191,15 @@ def test_setup_demo_builds_and_mounts_bilingual_dicts_idempotently(
 
     res_ja = runner.invoke(
         cli.app,
-        ["check", "demo_ja", "刹那", "--config", str(cfg_path), "--json"],
+        ["check", "demo_ja", "刹那", "あいまい", "--config", str(cfg_path), "--json"],
     )
     assert res_ja.exit_code == 0, res_ja.output
     payload_ja = json.loads(res_ja.output)
     assert payload_ja["results"][0]["found"] is True
     assert payload_ja["results"][0]["pronunciations"]
+    # Alias lookup ('あいまい' -> '曖昧') hits cleanly
+    assert payload_ja["results"][1]["found"] is True
+    assert payload_ja["results"][1]["resolved_key"] == "曖昧"
 
     # Second run is strictly idempotent
     res2 = runner.invoke(cli.app, ["setup", "--demo", "--config", str(cfg_path)])

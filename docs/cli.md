@@ -142,8 +142,9 @@ uv run ankiloom anki-schema --lang en --model "MyVocabPro" [--no-save]
 
 | 命令 | 参数与用途 | 示例 |
 | :--- | :--- | :--- |
-| **`inspect-dict`** | `<path> [--json]`<br>低内存毫秒级预检 `.mdx`/`.mdd`/`.jsonl`/`.sqlite` 的压缩、加密、分卷扩展名与 `ffmpeg` 需求 | `uv run ankiloom inspect-dict "./MyDicts/en/dict.mdx" --json` |
-| **`index`** | `<source> --out <sqlite> [--mdd <file> ...] [--no-mdd]`<br>手动构建 Raw Layer SQLite 索引（精确指定要挂载的音频 `.mdd` 分卷或跳过媒体） | `uv run ankiloom index "./dict.mdx" --out "./data/dicts/en_main.sqlite" --mdd "./dict.1.mdd"` |
+| **`dict import-jsonl`** | `<path> --dict-id <id> [--lang] [--label] [--out] [--mount] [-c cfg] [--json]`<br>按 [标准 JSONL 契约](JSONL_SCHEMA.md) 逐行强校验入库（错行记录行号跳过），同步建立 `headword` 与 `aliases` 索引，可选 `--mount` 保注释挂载至 `config.local.yaml` | `uv run ankiloom dict import-jsonl "./en_core.jsonl" --dict-id "en_core" --mount` |
+| **`inspect-dict`** | `<path> [--json]`<br>低内存毫秒级预检 `.mdx`/`.mdd`/`.sqlite` 的压缩、加密、分卷扩展名与 `ffmpeg` 需求；对 `.jsonl` 执行标准契约全量逐行校验 | `uv run ankiloom inspect-dict "./MyDicts/en/dict.mdx" --json` |
+| **`index`** | `<source> --out <sqlite> [--mdd <file> ...] [--no-mdd]`<br>手动构建 Raw Layer SQLite 索引（`.mdx` 可精确指定 `.mdd` 分卷；`.jsonl` 按标准契约逐行校验并建 `aliases` 索引） | `uv run ankiloom index "./dict.mdx" --out "./data/dicts/en_main.sqlite" --mdd "./dict.1.mdd"` |
 | **`dump-raw`** | `<sqlite> <headword> [--compact] [--max-chars 4500] [-o <file>]`<br>从 Raw SQLite 导出未受第三方 GUI 污染的原始 HTML | `uv run ankiloom dump-raw "./data/dicts/en_main.sqlite" "record" --compact` |
 | **`ai-brief`** | `<sqlite> [--id] [--label] [--lang] [--role] [--word ...] [-o <file>]`<br>不依赖配置文件，直接对任意 SQLite 索引生成 AI 适配提示词包 | `uv run ankiloom ai-brief "./data/dicts/en_main.sqlite" --id en_main --lang en` |
 | **`test-parse`** | `<dict_id> <word1> [word2 ...] [-c cfg] [--lang] [--json]`<br>显式指定词头运行解析与 MDD 校验 | `uv run ankiloom test-parse "en_main" "apple" "record" --json` |

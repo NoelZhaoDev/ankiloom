@@ -33,7 +33,7 @@ uv sync
 
 ## 第 2 步：准备词典并运行 `setup`（二选一）
 
-AnkiLoom 不附带版权商业词典，原生支持你自有的 MDict（`.mdx`/`.mdd`）和开源结构化 JSONL（如 [Kaikki Wiktionary](https://kaikki.org/dictionary/) / Yomitan）词典。
+AnkiLoom 不附带版权商业词典，原生支持你自有的 MDict（`.mdx`/`.mdd`）和符合 [AnkiLoom 标准 JSONL 契约](JSONL_SCHEMA.md) 的结构化 `.jsonl` 词典。
 
 ### 方式 A：挂载你自己的本地词典（推荐）
 
@@ -79,14 +79,14 @@ uv run ankiloom setup --demo
 
 **预期看到**：自动初始化 `config.local.yaml`，在 `./data/dicts/` 生成 `demo_en.sqlite` 与 `demo_ja.sqlite` 并以 `L1_JSON` + `always` 挂载完毕（无需写选择器）。打开网页「+ 导入」弹窗时，系统也会自动展示以下内置示例词供一键填入：
 
-| 语种 | 内置词典 ID | 全部内置可查词头（共 23 词） |
+| 语种 | 内置词典 ID | 全部内置可查词头（共 19 词，同时支持变体/假名别名检索如 `あいまい` → `曖昧`） |
 | :--- | :--- | :--- |
-| **英语 (`en`)** | `demo_en` | `ephemeral`、`serendipity`、`ubiquitous`、`resilient`、`pragmatic`、`meticulous`、`eloquent`、`nuance`、`candid`、`alleviate`、`ambiguous`、`catalyst`、`empirical`、`inevitable`、`versatile` |
-| **日语 (`ja`)** | `demo_ja` | `刹那`、`曖昧`、`木漏れ日`、`余韻`、`繊細`、`斬新`、`本質`、`調和` |
+| **英语 (`en`)** | `demo_en` | `ephemeral`、`serendipity`、`ubiquitous`、`resilient`、`pragmatic`、`meticulous`、`eloquent`、`nuance`、`alleviate`、`catalyst` |
+| **日语 (`ja`)** | `demo_ja` | `刹那`、`曖昧`、`木漏れ日`、`余韻`、`繊細`、`斬新`、`本質`、`調和`、`俯瞰` |
 
-> **发音提示**：内置示例词典不含版权录音，审卡时例句会自动通过 Edge-TTS 合成读音；如需为无原声音频的单词补配发音，可点击音标区右侧的 **`合成单词 TTS`** 按钮（按需自选，绝不覆盖真实词典原声）。日后有了自己的词典后，随时再运行 `uv run ankiloom setup "./MyDicts"` 并在网页右上角设置抽屉中关闭或移除示例词典即可。
+> **发音提示**：内置示例词典（源文件位于 `assets/demo/`）不含版权录音，审卡时例句会自动通过 Edge-TTS 合成读音；如需为无原声音频的单词补配发音，可点击音标区右侧的 **`合成单词 TTS`** 按钮（按需自选，绝不覆盖真实词典原声）。日后有了自己的词典后，随时再运行 `uv run ankiloom setup "./MyDicts"` 并在网页右上角设置抽屉中关闭或移除示例词典即可。
 
-> **开源免费完整词典来源**：也可从 [Kaikki.org](https://kaikki.org/dictionary/) 下载免费的开源 Wiktionary JSONL 词典放入 `./MyDicts/en/` 或 `./MyDicts/ja/`，再跑 `uv run ankiloom setup "./MyDicts"`，开箱即用免写选择器。即使完全不挂载词典，工作台也支持手填释义 + 按 `G` 键 AI 造句（需配置 Ollama 或云端 LLM）+ Edge-TTS 语音制卡。
+> **自制或转换第三方 JSON 词典**：如果你有 Kaikki / Yomitan / CSV 等自定义词典源，可参考 [标准 JSONL 契约](JSONL_SCHEMA.md)（内附一键 LLM 转换脚本提示词）转为标准 `.jsonl` 后，运行 `uv run ankiloom dict import-jsonl "./my_dict.jsonl" --dict-id "my_dict" --mount` 校验入库。即使完全不挂载词典，工作台也支持手填释义 + 按 `G` 键 AI 造句（需配置 Ollama 或云端 LLM）+ Edge-TTS 语音制卡。
 
 ---
 

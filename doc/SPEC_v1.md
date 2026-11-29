@@ -175,9 +175,9 @@ parser_trace:
 
 ### 5.1 词典架构：无损原始索引 + 声明式配置封板 + 配置指纹缓存
 
-1. **Raw Layer（只读索引层）**：通过 CLI 预处理命令 `ankiloom index` 将 `.mdx`/`.mdd`（流式低内存，支持多卷 `.mdd` 选择性挂载）或 L1 `.jsonl`/`.ndjson` 转为本地只读 SQLite KV 库（保留原始 HTML、记录 `@@@LINK=` 跳转、索引音频 BLOB），**不做全量 HTML 清洗**。
+1. **Raw Layer（只读索引层）**：通过 CLI 命令 `ankiloom dict import-jsonl` / `ankiloom index` 将 `.mdx`/`.mdd`（流式低内存，支持多卷 `.mdd` 选择性挂载）或符合 `docs/JSONL_SCHEMA.md` 的标准 L1 `.jsonl`/`.ndjson`（逐行 Pydantic 强校验、`headword` + `aliases` 双索引落库）转为本地只读 SQLite KV 库（保留原始数据、记录跳转/别名映射、索引音频 BLOB），**不做全量 HTML 清洗**。
 2. **Canonical Layer（三层降本提取 + 声明式 YAML 通用原语）**：
-   * **L1（标准 JSON）**：直读 Kaikki（Wiktionary JSONL）、Yomitan 词典包等原生结构化词源。
+   * **L1（标准 JSONL 契约）**：直读符合 `AnkiLoom Standard JSONL v1`（`docs/JSONL_SCHEMA.md`）的规范词条（不再在运行时猜测第三方非标准方言），在逃生舱返回时由后端即时渲染为语义化纯 HTML（含词头、标签、音标、按词性分组释义与例句、`notes` 及默认折叠的原始 JSON）。
    * **L2（配置驱动 CSS + `field_transforms` 封板）**：主力版权 MDX 通过 YAML CSS 选择器提取音标、释义、例句及绑定音频；**严禁在解析器代码中为特定词典编写特判补丁**，所有词典 DOM 怪癖（如日语多选择器合并、伪元素 `/` 符号补全、多词性子块音标继承）均由用户通过 `field_transforms` 通用原语在 `config.local.yaml` 中自助声明：
      * `multi_match: "split" | "join"` + `join_with`：控制同一 scope 内多节点命中是拆分为多条候选还是合并为一个值；
      * `inherit_previous: true | false`：同词条后续 `entry_head` 子块仅有音频而无独立音标时，自动继承最近有效音标，避免退化为空值；
@@ -379,8 +379,9 @@ anki:
 
 | CLI 子命令 | 用途 | 核心契约与边界 |
 | :--- | :--- | :--- |
-| `inspect-dict <path> [--json]` | 建库前词典兼容性预检 | 仅读头信息、键索引与首个记录块压缩标志（绝不全量解压记录块），输出 MDict 版本/编码/加密/压缩（拦截 LZO/DRM）、多卷 `.mdd` 扩展名分布（识别纯图大卷并建议 `--mdd`）及 `ffmpeg` 需求；亦支持 `.jsonl` 与已建 `.sqlite` |
-| `index <mdx\|jsonl> --out <sqlite> [--mdd ... \| --no-mdd]` | 构建只读 Raw Layer 索引 | 自动识别 `.jsonl`/`.ndjson` 走 `build_l1_json_sqlite`，`.mdx`/`.mdd` 走流式 `build_raw_sqlite` |
+| `dict import-jsonl <path> --dict-id <id> [--mount]` | 标准 JSONL 校验入库与挂载 | 逐行 Pydantic 校验 `StandardJsonlEntry`，错行记行号跳过不中断整批，原子写盘 `entries` + `links`（`aliases` 索引），可选 `--mount` 保注释写入 `config.local.yaml` |
+| `inspect-dict <path> [--json]` | 建库前词典兼容性预检 | 仅读头信息、键索引与首个记录块压缩标志（绝不全量解压记录块），输出 MDict 版本/编码/加密/压缩（拦截 LZO/DRM）、多卷 `.mdd` 扩展名分布（识别纯图大卷并建议 `--mdd`）及 `ffmpeg` 需求；对 `.jsonl` 执行标准 JSONL 契约逐行校验 |
+| `index <mdx\|jsonl> --out <sqlite> [--mdd ... \| --no-mdd]` | 构建只读 Raw Layer 索引 | 自动识别 `.jsonl`/`.ndjson` 走标准 `import_jsonl_to_sqlite`，`.mdx`/`.mdd` 走流式 `build_raw_sqlite` |
 | `dump-raw <sqlite> <headword> [--compact] [--max-chars 4500] [-o <path>]` | 导出纯净原始 HTML | 唯一可信的选择器编写输入源；`--compact` 剥离 `<script>`/`<style>`/base64 并折叠同签名重复兄弟节点（保留首个含 `sound://` 节点），100% 保留标签/类名/`sound://` 结构 |
 | `ai-brief <sqlite> --id <id> --lang <lang> [--label ...] [--role ...] [--word ...] [-o ./data/ai_brief_<id>.txt]` | 一键生成网页 AI 提示词包 | 全库跨步抽样（过滤缩写，`ja`/`zh`/`ko` 优先 CJK/假名，偏好含 `sound://` 的 1.5–14 KB 词条）+ DOM 瘦身 + 内置 1-Shot 范例与严格 YAML 输出模板，输出 ~10–12 KB 文件至 `.gitignore` 保护的 `./data/` |
 | `test-parse <dict_id> <words...> [-c cfg] [--lang] [--json]` | 确定性解析与音频验收 | 运行真实 `RawDictStore` + `L1`/`L2` 解析器，按 `entry_head`/`sense_block`/`example_block` 层次作用域统计 `selector_hits`（准确兼容 `:scope >`），并逐条校验 `mdd://` 音频在 SQLite `media` 表中的真实存在性（`mdd_exists`） |

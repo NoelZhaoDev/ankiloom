@@ -74,14 +74,21 @@ def test_inspect_dict_mdx_and_sqlite_json(tmp_path: Path) -> None:
 
 
 def test_index_and_inspect_l1_jsonl(tmp_path: Path) -> None:
-    jsonl_path = tmp_path / "kaikki_mini.jsonl"
+    jsonl_path = tmp_path / "standard_mini.jsonl"
     jsonl_path.write_text(
         json.dumps(
             {
-                "word": "eloquent",
-                "pos": "adj",
-                "sounds": [{"ipa": "/ˈel.ə.kwənt/"}],
-                "senses": [{"glosses": ["fluent or persuasive in speaking or writing"]}],
+                "headword": "eloquent",
+                "lang": "en",
+                "aliases": ["eloquently"],
+                "pronunciations": [{"text": "/ˈel.ə.kwənt/", "region": "UK"}],
+                "senses": [
+                    {
+                        "pos": "adj.",
+                        "definition": "fluent or persuasive in speaking or writing",
+                    }
+                ],
+                "tags": ["C1"],
             }
         )
         + "\n",
@@ -94,8 +101,10 @@ def test_index_and_inspect_l1_jsonl(tmp_path: Path) -> None:
     assert inspect_data["kind"] == "l1_jsonl"
     assert inspect_data["supported"] is True
     assert inspect_data["recommended_tier"] == "L1_JSON"
+    assert inspect_data["valid_count"] == 1
+    assert inspect_data["alias_count"] == 1
 
-    out_sqlite = tmp_path / "kaikki_mini.sqlite"
+    out_sqlite = tmp_path / "standard_mini.sqlite"
     res_idx = runner.invoke(cli.app, ["index", str(jsonl_path), "--out", str(out_sqlite)])
     assert res_idx.exit_code == 0, res_idx.output
     assert out_sqlite.is_file()

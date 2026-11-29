@@ -296,7 +296,7 @@ class DictionarySourceConfig(BaseModel):
         """
         fingerprint_payload = {
             "tier": self.tier,
-            "parser_epoch": 2 if self.tier == "L2_CSS" else 1,
+            "parser_epoch": 2 if self.tier in ("L1_JSON", "L2_CSS") else 1,
             "selectors": self.selectors,
             "field_transforms": {
                 k: v.model_dump(mode="json")

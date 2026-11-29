@@ -9,7 +9,11 @@ from pathlib import Path
 from ankiloom.config import AppConfig, DictionarySourceConfig
 from ankiloom.db.cache_repo import DictCacheRepo
 from ankiloom.dict_engine.raw_index import RawDictStore
-from ankiloom.dict_engine.tier_l1 import L1JsonParser, ParsedDictEntry
+from ankiloom.dict_engine.tier_l1 import (
+    L1JsonParser,
+    ParsedDictEntry,
+    render_l1_json_to_html,
+)
 from ankiloom.dict_engine.tier_l2 import L2CssParser
 from ankiloom.dict_engine.tier_l3 import L3LlmParser
 from ankiloom.llm.client import LLMClient
@@ -1018,11 +1022,16 @@ class DictionaryAggregator:
                 res = await store.lookup(proposal.selected_fields.headword)
                 if res.html and res.resolved_key:
                     base_url, css_urls, js_urls = self._resolve_companion_assets(src)
+                    rendered_html = (
+                        render_l1_json_to_html(res.html, dict_id=src.id)
+                        if src.tier == "L1_JSON"
+                        else res.html
+                    )
                     results.append(
                         {
                             "dict_id": src.id,
                             "entry_key": res.resolved_key,
-                            "html": res.html,
+                            "html": rendered_html,
                             "asset_base_url": base_url,
                             "css_urls": css_urls,
                             "js_urls": js_urls,
@@ -1040,11 +1049,16 @@ class DictionaryAggregator:
             res = await store.lookup(ref.entry_key)
             if res.html:
                 base_url, css_urls, js_urls = self._resolve_companion_assets(src)
+                rendered_html = (
+                    render_l1_json_to_html(res.html, dict_id=src.id)
+                    if src.tier == "L1_JSON"
+                    else res.html
+                )
                 results.append(
                     {
                         "dict_id": src.id,
                         "entry_key": res.resolved_key or ref.entry_key,
-                        "html": res.html,
+                        "html": rendered_html,
                         "asset_base_url": base_url,
                         "css_urls": css_urls,
                         "js_urls": js_urls,

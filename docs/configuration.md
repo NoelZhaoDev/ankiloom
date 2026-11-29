@@ -120,7 +120,7 @@ AnkiLoom 的全部能力（存储路径、输出通道、安全门禁、多语�
 | `id` | `string` | **必填** | 词典短 ID（建议纯小写 ASCII/数字/下划线） |
 | `label` | `string` | 同 `id` | 网页端来源徽标显示名 |
 | `enabled` | `bool` | `true` | 全局开关 |
-| `tier` | `"L1_JSON" \| "L2_CSS" \| "L3_LLM"` | **必填** | 解析层级 |
+| `tier` | `"L1_JSON" \| "L2_CSS" \| "L3_LLM"` | **必填** | 解析层级（`L1_JSON` 需符合 [标准 JSONL 契约](JSONL_SCHEMA.md)） |
 | `trigger_mode` | `"always" \| "fallback" \| "on_demand"` | `"always"` | 默认调度模式（各模块未单独配置时继承此值） |
 | `module_modes` | `dict[ipa\|word_audio\|definition\|examples, always\|fallback\|on_demand\|off]` | `{}` | 按模块独立覆盖调度模式（如某词典只开 `ipa`/`word_audio` 为 `always`，关闭 `definition`/`examples`） |
 | `fallback_when` | `list[string]` | `[]` | 仅 `fallback` 生效：`ipa_empty`、`word_audio_empty`、`definition_empty`、`examples_empty` |

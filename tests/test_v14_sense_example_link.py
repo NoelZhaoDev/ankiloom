@@ -124,49 +124,48 @@ def test_l2_parser_without_sense_block_leaves_sense_key_none() -> None:
     assert all(e.sense_key is None for e in entry.examples)
 
 
-def test_l1_json_parser_assigns_sense_key_for_senses_and_leaves_top_level_none() -> None:
+def test_l1_json_parser_assigns_sense_key_across_multi_chunk_entries() -> None:
     doc1 = {
-        "word": "run",
-        "pos": "verb",
+        "headword": "run",
+        "lang": "en",
         "senses": [
             {
-                "glosses": ["to move swiftly on foot"],
+                "pos": "v.",
+                "definition": "to move swiftly on foot",
                 "translation": "跑",
                 "examples": [{"text": "He runs every morning.", "translation": "他每天早上跑步。"}],
             },
             {
-                "glosses": ["to manage or operate"],
+                "pos": "v.",
+                "definition": "to manage or operate",
                 "translation": "经营",
                 "examples": [{"text": "She runs a small bakery."}],
             },
         ],
-        "glossary": ["top-level fallback meaning"],
-        "examples": [{"text": "Top-level unbound example."}],
     }
     doc2 = {
-        "word": "run",
-        "pos": "noun",
+        "headword": "run",
+        "lang": "en",
         "senses": [
             {
-                "glosses": ["an act of running"],
+                "pos": "n.",
+                "definition": "an act of running",
                 "examples": [{"text": "Let's go for a run."}],
             }
         ],
     }
     payload = f"{json.dumps(doc1)}{_ENTRY_SEP}{json.dumps(doc2)}"
-    entry = L1JsonParser().parse("kaikki", "run", payload)
+    entry = L1JsonParser().parse("std_en", "run", payload)
 
     by_def = {d.original_text: d.sense_key for d in entry.definition_items}
-    assert by_def["to move swiftly on foot"] == "kaikki:c1:s1"
-    assert by_def["to manage or operate"] == "kaikki:c1:s2"
-    assert by_def["top-level fallback meaning"] is None
-    assert by_def["an act of running"] == "kaikki:c2:s1"
+    assert by_def["to move swiftly on foot"] == "std_en:c1:s1"
+    assert by_def["to manage or operate"] == "std_en:c1:s2"
+    assert by_def["an act of running"] == "std_en:c2:s1"
 
     by_ex = {e.text: e.sense_key for e in entry.examples}
-    assert by_ex["He runs every morning."] == "kaikki:c1:s1"
-    assert by_ex["She runs a small bakery."] == "kaikki:c1:s2"
-    assert by_ex["Top-level unbound example."] is None
-    assert by_ex["Let's go for a run."] == "kaikki:c2:s1"
+    assert by_ex["He runs every morning."] == "std_en:c1:s1"
+    assert by_ex["She runs a small bakery."] == "std_en:c1:s2"
+    assert by_ex["Let's go for a run."] == "std_en:c2:s1"
 
 
 @pytest.mark.asyncio
@@ -194,11 +193,12 @@ async def test_aggregator_preserves_and_backfills_sense_key_and_supports_legacy_
     jsonl2.write_text(
         json.dumps(
             {
-                "word": "record",
-                "pos": "n.",
+                "headword": "record",
+                "lang": "en",
                 "senses": [
                     {
-                        "glosses": ["best achievement"],
+                        "pos": "n.",
+                        "definition": "best achievement",
                         "translation": "纪录",
                         "examples": [
                             {
@@ -208,12 +208,14 @@ async def test_aggregator_preserves_and_backfills_sense_key_and_supports_legacy_
                         ],
                     },
                     {
-                        "glosses": ["written account"],
+                        "pos": "n.",
+                        "definition": "written account",
                         "translation": "档案",
                         "examples": [{"text": "Keep a written record."}],
                     },
                 ],
-            }
+            },
+            ensure_ascii=False,
         )
         + "\n",
         encoding="utf-8",

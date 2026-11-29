@@ -23,8 +23,9 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
-# Copy pre-built static frontend & config template
+# Copy pre-built static frontend, built-in demo dictionaries & config template
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
+COPY assets ./assets
 COPY config.template.yaml ./config.template.yaml
 
 RUN mkdir -p /app/data/dicts /app/data/exports /app/data/snapshots /app/data/tts_cache /app/data/media

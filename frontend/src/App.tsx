@@ -89,15 +89,10 @@ const BUILTIN_DEMO_WORDS: Record<string, string[]> = {
     'meticulous',
     'eloquent',
     'nuance',
-    'candid',
     'alleviate',
-    'ambiguous',
     'catalyst',
-    'empirical',
-    'inevitable',
-    'versatile',
   ],
-  demo_ja: ['刹那', '曖昧', '木漏れ日', '余韻', '繊細', '斬新', '本質', '調和'],
+  demo_ja: ['刹那', '曖昧', '木漏れ日', '余韻', '繊細', '斬新', '本質', '調和', '俯瞰'],
 }
 
 export default function App() {

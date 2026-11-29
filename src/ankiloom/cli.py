@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 import typer
 from bs4 import BeautifulSoup
+from pydantic import ValidationError
 
 from ankiloom.db.connection import open_sqlite_sync
 from ankiloom.dict_engine.html_compact import (
@@ -28,7 +29,13 @@ from ankiloom.dict_engine.raw_index import (
     build_raw_sqlite,
     discover_sibling_mdds,
 )
-from ankiloom.dict_engine.tier_l1 import L1JsonParser, build_l1_json_sqlite
+from ankiloom.dict_engine.tier_l1 import (
+    STANDARD_JSONL_SCHEMA_VERSION,
+    JsonlImportReport,
+    L1JsonParser,
+    StandardJsonlEntry,
+    import_jsonl_to_sqlite,
+)
 from ankiloom.dict_engine.tier_l2 import L2CssParser
 from ankiloom.dict_engine.tier_l3 import extract_audio_whitelist, strip_html_to_clean_text
 from ankiloom.media.resolver import detect_ffmpeg
@@ -38,6 +45,12 @@ app = typer.Typer(
     help="AnkiLoom local card-making workbench CLI",
     no_args_is_help=True,
 )
+dict_app = typer.Typer(
+    name="dict",
+    help="Standard JSONL dictionary import and management",
+    no_args_is_help=True,
+)
+app.add_typer(dict_app, name="dict")
 
 _AUDIO_EXTS = frozenset({".mp3", ".spx", ".aac", ".ogg", ".wav", ".m4a", ".flac"})
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp"})
@@ -399,11 +412,223 @@ def _check_mdd_exists(store: RawDictStore, dict_id: str, uri: str | None) -> boo
     return store.get_media_sync(rel_path) is not None
 
 
+def _echo_jsonl_import_errors(report: JsonlImportReport, *, max_show: int = 20) -> None:
+    if not report.errors:
+        return
+    typer.secho(
+        f"  Skipped {report.skipped_count} invalid line(s) during Standard JSONL validation:",
+        fg=typer.colors.YELLOW,
+    )
+    for err in report.errors[:max_show]:
+        typer.secho(f"    Line {err.line_no}: {err.reason}", fg=typer.colors.YELLOW)
+    remaining = len(report.errors) - max_show
+    if remaining > 0:
+        typer.secho(f"    ... and {remaining} more invalid line(s)", fg=typer.colors.YELLOW)
+
+
+@dict_app.command("import-jsonl")
+def dict_import_jsonl(
+    source_path: Annotated[
+        Path,
+        typer.Argument(help="Path to an AnkiLoom Standard JSONL v1 (.jsonl/.ndjson) dictionary file"),
+    ],
+    dict_id: Annotated[
+        str,
+        typer.Option("--dict-id", "-i", help="Unique ASCII dictionary ID (e.g. 'en_core', 'ja_basic')"),
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            "-o",
+            help="Optional output SQLite path (defaults to ./data/dicts/<dict_id>.sqlite)",
+        ),
+    ] = None,
+    label: Annotated[
+        str | None,
+        typer.Option("--label", help="Friendly display label stored in SQLite/config"),
+    ] = None,
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", "-l", help="Target language group when using --mount (defaults to JSONL lang)"),
+    ] = None,
+    mount: Annotated[
+        bool,
+        typer.Option(
+            "--mount/--no-mount",
+            help="Also mount this dictionary into config.local.yaml (preserves comments; never modifies template)",
+        ),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional target config path when using --mount"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON import report"),
+    ] = False,
+) -> None:
+    """Validate and import an AnkiLoom Standard JSONL v1 dictionary into SQLite (headword + aliases)."""
+    cleaned_id = dict_id.strip()
+    if not cleaned_id or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]*$", cleaned_id):
+        typer.secho(
+            "Invalid --dict-id: must be a non-empty ASCII identifier (letters, digits, '_' or '-').",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if not source_path.is_file():
+        typer.secho(f"JSONL file not found: {source_path}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    data_root = Path("./data") if config is None else (config.expanduser().resolve().parent / "data")
+    target_sqlite = out if out is not None else (data_root / "dicts" / f"{cleaned_id}.sqlite")
+    dict_title = (label or source_path.stem or cleaned_id).strip() or cleaned_id
+
+    report = import_jsonl_to_sqlite(source_path, target_sqlite, dict_title=dict_title, overwrite=True)
+    mounted_lang: str | None = None
+    mounted_status = "not_requested"
+
+    if report.entry_count == 0:
+        if json_output:
+            typer.echo(
+                json.dumps(
+                    {
+                        "dict_id": cleaned_id,
+                        "sqlite_path": str(report.sqlite_path),
+                        "entry_count": 0,
+                        "alias_count": 0,
+                        "skipped_count": report.skipped_count,
+                        "errors": [e.model_dump() for e in report.errors],
+                        "mounted": False,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            typer.secho(
+                f"Import failed: 0 valid Standard JSONL entries in '{source_path}'. "
+                "See docs/JSONL_SCHEMA.md for the required schema.",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            _echo_jsonl_import_errors(report)
+        raise typer.Exit(code=1)
+
+    if mount:
+        from ruamel.yaml.comments import CommentedMap, CommentedSeq
+
+        from ankiloom.config import load_config
+        from ankiloom.config_manager import ConfigManager, to_double_quoted_rt
+
+        read_path, write_path, _created_cfg, _created_env = _ensure_local_config_initialized(config)
+        cfg = load_config(write_path)
+        mounted_lang = (
+            (lang or "").strip().lower()
+            or (report.detected_langs[0] if report.detected_langs else "")
+            or (cfg.runtime.default_lang or "en").strip().lower()
+            or "en"
+        )
+
+        def _mutate_mount(doc: CommentedMap) -> None:
+            nonlocal mounted_status
+            dicts_node = doc.get("dictionaries")
+            if not isinstance(dicts_node, CommentedMap):
+                dicts_node = CommentedMap()
+                doc["dictionaries"] = dicts_node
+            group_node = dicts_node.get(mounted_lang)
+            if not isinstance(group_node, CommentedMap):
+                group_node = CommentedMap()
+                dicts_node[mounted_lang] = group_node
+            sources_seq = group_node.get("sources")
+            if not isinstance(sources_seq, list):
+                sources_seq = CommentedSeq()
+                group_node["sources"] = sources_seq
+
+            existing_node: CommentedMap | None = None
+            for item in sources_seq:
+                if isinstance(item, CommentedMap) and str(item.get("id") or "") == cleaned_id:
+                    existing_node = item
+                    break
+
+            if existing_node is not None:
+                existing_node["label"] = to_double_quoted_rt(dict_title)
+                existing_node["tier"] = to_double_quoted_rt("L1_JSON")
+                existing_node["raw_sqlite_path"] = to_double_quoted_rt(target_sqlite.as_posix())
+                mounted_status = "updated"
+            else:
+                node = CommentedMap()
+                node["id"] = to_double_quoted_rt(cleaned_id)
+                node["label"] = to_double_quoted_rt(dict_title)
+                node["enabled"] = True
+                node["tier"] = to_double_quoted_rt("L1_JSON")
+                node["trigger_mode"] = to_double_quoted_rt("always")
+                node["raw_sqlite_path"] = to_double_quoted_rt(target_sqlite.as_posix())
+                node["parser_version"] = to_double_quoted_rt("1.0.0")
+                sources_seq.append(node)
+                mounted_status = "mounted"
+
+            fp = group_node.get("field_priority")
+            if not isinstance(fp, CommentedMap):
+                fp = CommentedMap()
+                group_node["field_priority"] = fp
+            for fkey in ("ipa", "word_audio", "definition", "examples"):
+                seq = fp.get(fkey)
+                if not isinstance(seq, list):
+                    seq = CommentedSeq()
+                    fp[fkey] = seq
+                if not seq:
+                    seq.append(to_double_quoted_rt(cleaned_id))
+
+        mgr = ConfigManager(write_path, read_path=read_path or write_path)
+        mgr.mutate_yaml_sync(_mutate_mount, fallback_config=cfg)
+
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "dict_id": cleaned_id,
+                    "label": dict_title,
+                    "sqlite_path": str(report.sqlite_path),
+                    "schema_version": STANDARD_JSONL_SCHEMA_VERSION,
+                    "entry_count": report.entry_count,
+                    "alias_count": report.alias_count,
+                    "skipped_count": report.skipped_count,
+                    "detected_langs": report.detected_langs,
+                    "elapsed_sec": round(report.elapsed_sec, 4),
+                    "errors": [e.model_dump() for e in report.errors],
+                    "mounted": mount,
+                    "mounted_lang": mounted_lang,
+                    "mounted_status": mounted_status,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    typer.echo(
+        f"Imported Standard JSONL '{source_path.name}' -> {report.sqlite_path} "
+        f"(dict_id={cleaned_id}, entries={report.entry_count}, aliases={report.alias_count}, "
+        f"skipped={report.skipped_count}, langs={','.join(report.detected_langs) or '-'}, "
+        f"elapsed={report.elapsed_sec:.2f}s)"
+    )
+    _echo_jsonl_import_errors(report)
+    if mount:
+        typer.echo(f"  Config mount ({mounted_status}): dictionaries.{mounted_lang}.sources -> {cleaned_id}")
+    else:
+        typer.echo(
+            f"  Tip: add `--mount` to register '{cleaned_id}' into config.local.yaml automatically."
+        )
+
+
 @app.command("index")
 def index_dict(
     source_path: Annotated[
         Path,
-        typer.Argument(help="Path to source .mdx dictionary or L1 .jsonl/.ndjson file"),
+        typer.Argument(help="Path to source .mdx dictionary or Standard L1 .jsonl/.ndjson file"),
     ],
     out: Annotated[Path, typer.Option("--out", "-o", help="Output SQLite Raw index path")],
     mdd: Annotated[
@@ -415,10 +640,23 @@ def index_dict(
         typer.Option("--no-mdd", help="Skip indexing sibling .mdd media files (fast text-only index)"),
     ] = False,
 ) -> None:
-    """Build a lossless Raw Layer SQLite index from .mdx/.mdd or L1 .jsonl files."""
+    """Build a lossless Raw Layer SQLite index from .mdx/.mdd or Standard L1 .jsonl files."""
     if source_path.suffix.lower() in {".jsonl", ".ndjson"}:
-        count = build_l1_json_sqlite(source_path, out, dict_title=source_path.stem)
-        typer.echo(f"Indexed L1 JSONL '{source_path.name}' -> {out} (entries={count})")
+        report = import_jsonl_to_sqlite(source_path, out, dict_title=source_path.stem)
+        if report.entry_count == 0:
+            typer.secho(
+                f"Failed to index L1 JSONL '{source_path.name}': 0 valid entries "
+                "(expected AnkiLoom Standard JSONL v1; see docs/JSONL_SCHEMA.md).",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            _echo_jsonl_import_errors(report)
+            raise typer.Exit(code=1)
+        typer.echo(
+            f"Indexed L1 JSONL '{source_path.name}' -> {out} "
+            f"(entries={report.entry_count}, aliases={report.alias_count}, skipped={report.skipped_count})"
+        )
+        _echo_jsonl_import_errors(report)
         return
 
     stats = build_raw_sqlite(
@@ -511,46 +749,83 @@ def inspect_dict(
 
     if suffix in {".jsonl", ".ndjson"}:
         total_lines = 0
-        valid_samples = 0
+        valid_count = 0
+        alias_count = 0
         sample_keys_json: list[str] = []
-        detected_keys: set[str] = set()
-        error_note = ""
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
+        detected_langs: list[str] = []
+        seen_langs: set[str] = set()
+        sample_errors: list[dict[str, Any]] = []
+        invalid_count = 0
+        with path.open("r", encoding="utf-8-sig") as fh:
+            for line_no, line in enumerate(fh, start=1):
                 stripped = line.strip()
                 if not stripped:
                     continue
                 total_lines += 1
-                if valid_samples < 20:
-                    try:
-                        obj = json.loads(stripped)
-                    except json.JSONDecodeError as exc:
-                        error_note = f"Line {total_lines} invalid JSON: {exc}"
-                        break
-                    if isinstance(obj, dict):
-                        valid_samples += 1
-                        detected_keys.update(obj.keys())
-                        hw = str(
-                            obj.get("word") or obj.get("headword") or obj.get("term") or ""
-                        ).strip()
-                        if hw and len(sample_keys_json) < 8:
-                            sample_keys_json.append(hw)
-        has_headword = bool({"word", "headword", "term"} & detected_keys)
-        supported = (not error_note) and valid_samples > 0 and has_headword
-        note = error_note or (
-            "Compatible with L1_JSON"
-            if supported
-            else "Missing recognized headword key (word/headword/term)"
-        )
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    invalid_count += 1
+                    if len(sample_errors) < 10:
+                        sample_errors.append(
+                            {"line_no": line_no, "reason": f"Invalid JSON: {exc.msg}"}
+                        )
+                    continue
+                if not isinstance(obj, dict):
+                    invalid_count += 1
+                    if len(sample_errors) < 10:
+                        sample_errors.append(
+                            {"line_no": line_no, "reason": "Expected a JSON object on each line"}
+                        )
+                    continue
+                try:
+                    entry = StandardJsonlEntry.model_validate(obj)
+                except ValidationError as exc:
+                    invalid_count += 1
+                    if len(sample_errors) < 10:
+                        first_err = exc.errors()[0]
+                        loc = ".".join(str(x) for x in first_err.get("loc", ()))
+                        msg = str(first_err.get("msg") or "invalid value")
+                        sample_errors.append(
+                            {"line_no": line_no, "reason": f"{loc}: {msg}" if loc else msg}
+                        )
+                    continue
+                valid_count += 1
+                alias_count += sum(
+                    1 for a in entry.aliases if a.lower() != entry.headword.lower()
+                )
+                if entry.lang not in seen_langs:
+                    seen_langs.add(entry.lang)
+                    detected_langs.append(entry.lang)
+                if len(sample_keys_json) < 8:
+                    sample_keys_json.append(entry.headword)
+
+        supported = valid_count > 0
+        if valid_count > 0 and invalid_count == 0:
+            note = f"Valid AnkiLoom Standard JSONL ({STANDARD_JSONL_SCHEMA_VERSION})"
+        elif valid_count > 0:
+            note = (
+                f"Partially valid ({valid_count} valid, {invalid_count} invalid lines will be skipped on import)"
+            )
+        else:
+            note = (
+                f"Not compliant with AnkiLoom Standard JSONL ({STANDARD_JSONL_SCHEMA_VERSION}); "
+                "see docs/JSONL_SCHEMA.md"
+            )
         payload = {
             "kind": "l1_jsonl",
+            "schema_version": STANDARD_JSONL_SCHEMA_VERSION,
             "path": str(path),
             "size_bytes": path.stat().st_size,
             "supported": supported,
             "recommended_tier": "L1_JSON" if supported else None,
             "line_count": total_lines,
-            "detected_keys": sorted(detected_keys),
+            "valid_count": valid_count,
+            "invalid_count": invalid_count,
+            "alias_count": alias_count,
+            "detected_langs": detected_langs,
             "sample_headwords": sample_keys_json,
+            "sample_errors": sample_errors,
             "note": note,
         }
         if json_output:
@@ -558,9 +833,14 @@ def inspect_dict(
             return
         typer.echo(f"L1 JSONL: {path} ({_format_size_mb(payload['size_bytes'])})")
         typer.echo(f"  Supported: {'YES' if supported else 'NO'} ({note})")
-        typer.echo(f"  Records: {total_lines} | Keys: {', '.join(sorted(detected_keys)[:12])}")
+        typer.echo(
+            f"  Records: {total_lines} | Valid: {valid_count} | Invalid: {invalid_count} | "
+            f"Aliases: {alias_count} | Langs: {', '.join(detected_langs) or '-'}"
+        )
         if sample_keys_json:
             typer.echo(f"  Sample headwords: {', '.join(sample_keys_json)}")
+        for err in sample_errors[:5]:
+            typer.secho(f"  Line {err['line_no']}: {err['reason']}", fg=typer.colors.YELLOW)
         return
 
     if suffix == ".mdd":
@@ -1571,7 +1851,8 @@ def setup_workbench(
         for spec in demo_specs:
             typer.echo(
                 f"  [demo] {spec.id} ({spec.lang}) -> {spec.sqlite_path} "
-                f"({spec.entry_count} entries; sample words: {', '.join(spec.sample_words)})"
+                f"({spec.entry_count} entries, {spec.alias_count} aliases; "
+                f"sample words: {', '.join(spec.sample_words)})"
             )
         typer.echo(
             f"  Mounted: newly_mounted={len(newly_mounted_demo)}, "
@@ -1664,9 +1945,23 @@ def setup_workbench(
                 skipped_index_count += 1
                 typer.echo(f"  [skip] {dict_id} ({detected_lang}) SQLite index is up to date")
             else:
-                count = build_l1_json_sqlite(src_file, sqlite_path, dict_title=dict_title)
+                report = import_jsonl_to_sqlite(src_file, sqlite_path, dict_title=dict_title)
+                if report.entry_count == 0:
+                    typer.secho(
+                        f"  [warn] Skipping invalid JSONL '{src_file.name}': "
+                        "0 valid Standard JSONL entries (see docs/JSONL_SCHEMA.md)",
+                        fg=typer.colors.YELLOW,
+                    )
+                    _echo_jsonl_import_errors(report, max_show=5)
+                    continue
+                if lang is None and src_file.parent == dict_dir and report.detected_langs:
+                    detected_lang = report.detected_langs[0]
                 indexed_count += 1
-                typer.echo(f"  [index] {dict_id} ({detected_lang}) L1 JSONL -> {sqlite_path} ({count} entries)")
+                typer.echo(
+                    f"  [index] {dict_id} ({detected_lang}) L1 JSONL -> {sqlite_path} "
+                    f"(entries={report.entry_count}, aliases={report.alias_count}, skipped={report.skipped_count})"
+                )
+                _echo_jsonl_import_errors(report, max_show=5)
         else:
             mdx_probe = MDXReader(src_file).probe()
             if not mdx_probe.supported:

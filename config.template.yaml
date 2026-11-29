@@ -80,7 +80,14 @@ dictionaries:
   en:
     example_sort_mode: "by_priority"            # [可选] by_priority（按词典优先级）| interleave（多词典混排）
     sources: []
-    # 匿名化示例（取消注释并按需修改，或使用 `ankiloom adapt <id>` 让 AI 生成）：
+    # 匿名化示例（取消注释并按需修改，或使用 `ankiloom setup` / `ankiloom dict import-jsonl` 自动挂载）：
+    #  - id: "en_standard_jsonl"                # [可选·L1 标准 JSONL] 契约详见 docs/JSONL_SCHEMA.md
+    #    label: "标准 JSONL 词典"
+    #    enabled: true
+    #    tier: "L1_JSON"
+    #    trigger_mode: "always"
+    #    raw_sqlite_path: "./data/dicts/en_standard_jsonl.sqlite"
+    #    parser_version: "1.0.0"
     #  - id: "en_learner"                       # [必改] 纯 ASCII 短 ID
     #    label: "英汉学习词典"                   # [可选] 网页端友好显示名
     #    enabled: true

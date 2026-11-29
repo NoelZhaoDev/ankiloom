@@ -76,32 +76,33 @@ async def test_multi_source_parallel_dedup_audio_preference_and_field_priority(
         dict_a_db,
         [
             {
-                "word": "record",
-                "sounds": [
+                "headword": "record",
+                "lang": "en",
+                "pronunciations": [
                     {
-                        "ipa": "/ˈrek.ɔːd/",
-                        "tags": ["uk"],
-                        "audio_uri": "mdd://oald9/record_uk.mp3",
+                        "text": "/ˈrek.ɔːd/",
+                        "region": "UK",
+                        "audio_path": "mdd://oald9/record_uk.mp3",
                     }
                 ],
                 "senses": [
                     {
-                        "glosses": ["OALD definition of record"],
+                        "definition": "OALD definition of record",
                         "examples": [
                             {
                                 "text": "She broke the world record!",
                                 "translation": "她打破了世界纪录。",
-                                "audio_uri": None,  # duplicate WITHOUT audio
+                                "audio_path": None,  # duplicate WITHOUT audio
                             },
                             {
                                 "text": "OALD unique sentence without audio.",
                                 "translation": "牛津独有例句（无音）。",
-                                "audio_uri": None,
+                                "audio_path": None,
                             },
                             {
                                 "text": "OALD unique sentence with audio.",
                                 "translation": "牛津独有例句（有音）。",
-                                "audio_uri": "mdd://oald9/oald_ex.mp3",
+                                "audio_path": "mdd://oald9/oald_ex.mp3",
                             },
                         ],
                     }
@@ -114,27 +115,28 @@ async def test_multi_source_parallel_dedup_audio_preference_and_field_priority(
         dict_b_db,
         [
             {
-                "word": "record",
-                "sounds": [
+                "headword": "record",
+                "lang": "en",
+                "pronunciations": [
                     {
-                        "ipa": "/ˈrɛk.ɚd/",
-                        "tags": ["us"],
-                        "audio_uri": "mdd://ldoce6/record_us.mp3",
+                        "text": "/ˈrɛk.ɚd/",
+                        "region": "US",
+                        "audio_path": "mdd://ldoce6/record_us.mp3",
                     }
                 ],
                 "senses": [
                     {
-                        "glosses": ["LDOCE definition of record"],
+                        "definition": "LDOCE definition of record",
                         "examples": [
                             {
                                 "text": "LDOCE silent sentence first.",
                                 "translation": "朗文无音频句。",
-                                "audio_uri": None,
+                                "audio_path": None,
                             },
                             {
                                 "text": "  she broke the world record. ",
                                 "translation": "她破了世界纪录。",
-                                "audio_uri": "mdd://ldoce6/ex_world_record.mp3",  # duplicate WITH audio!
+                                "audio_path": "mdd://ldoce6/ex_world_record.mp3",  # duplicate WITH audio!
                             },
                         ],
                     }
@@ -147,9 +149,10 @@ async def test_multi_source_parallel_dedup_audio_preference_and_field_priority(
         dict_ja_db,
         [
             {
-                "word": "record",
-                "sounds": [{"ipa": "レコード"}],
-                "senses": [{"glosses": ["Japanese leak must NEVER appear in en"]}],
+                "headword": "record",
+                "lang": "ja",
+                "pronunciations": [{"text": "レコード", "region": "kana"}],
+                "senses": [{"definition": "Japanese leak must NEVER appear in en"}],
             }
         ],
     )
@@ -269,19 +272,21 @@ async def test_fallback_l3_triggered_only_when_condition_matches(tmp_path: Path)
         always_db,
         [
             {
-                "word": "has_example",
-                "sounds": [{"ipa": "/hæz/"}],
+                "headword": "has_example",
+                "lang": "en",
+                "pronunciations": [{"text": "/hæz/"}],
                 "senses": [
                     {
-                        "glosses": ["with example"],
+                        "definition": "with example",
                         "examples": [{"text": "Always dict already has an example."}],
                     }
                 ],
             },
             {
-                "word": "no_example",
-                "sounds": [{"ipa": "/noʊ/"}],
-                "senses": [{"glosses": ["definition only, no examples"], "examples": []}],
+                "headword": "no_example",
+                "lang": "en",
+                "pronunciations": [{"text": "/noʊ/"}],
+                "senses": [{"definition": "definition only, no examples", "examples": []}],
             },
         ],
     )
@@ -401,11 +406,12 @@ async def test_on_demand_enrich_merges_candidates_without_overwriting_user_edits
         main_db,
         [
             {
-                "word": "salary",
-                "sounds": [{"ipa": "/ˈsæl.ər.i/"}],
+                "headword": "salary",
+                "lang": "en",
+                "pronunciations": [{"text": "/ˈsæl.ər.i/"}],
                 "senses": [
                     {
-                        "glosses": ["n. 薪水"],
+                        "definition": "n. 薪水",
                         "examples": [{"text": "She earns a high salary."}],
                     }
                 ],
@@ -416,11 +422,12 @@ async def test_on_demand_enrich_merges_candidates_without_overwriting_user_edits
         etym_db,
         [
             {
-                "word": "salary",
-                "sounds": [{"ipa": "/ˈsæləri/ (etym)"}],
+                "headword": "salary",
+                "lang": "en",
+                "pronunciations": [{"text": "/ˈsæləri/ (etym)"}],
                 "senses": [
                     {
-                        "glosses": ["From Latin salarium (salt money)."],
+                        "definition": "From Latin salarium (salt money).",
                         "examples": [
                             {
                                 "text": "Roman soldiers received a salt salary.",

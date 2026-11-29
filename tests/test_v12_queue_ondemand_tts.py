@@ -91,11 +91,12 @@ async def test_granular_on_demand_enrich_and_persistent_delete_rollback(tmp_path
         main_db,
         [
             {
-                "word": "bright",
-                "sounds": [{"ipa": "/braɪt/"}],
+                "headword": "bright",
+                "lang": "en",
+                "pronunciations": [{"text": "/braɪt/"}],
                 "senses": [
                     {
-                        "glosses": ["adj. 明亮的"],
+                        "definition": "adj. 明亮的",
                         "examples": [{"text": "The sun is bright."}],
                     }
                 ],
@@ -106,11 +107,12 @@ async def test_granular_on_demand_enrich_and_persistent_delete_rollback(tmp_path
         extra_db,
         [
             {
-                "word": "bright",
-                "sounds": [{"ipa": "/braɪt/ (extra)"}],
+                "headword": "bright",
+                "lang": "en",
+                "pronunciations": [{"text": "/braɪt/ (extra)"}],
                 "senses": [
                     {
-                        "glosses": ["adj. 聪明的（补充释义）"],
+                        "definition": "adj. 聪明的（补充释义）",
                         "examples": [{"text": "She has a bright future."}],
                     }
                 ],

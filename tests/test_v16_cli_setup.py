@@ -48,10 +48,11 @@ def _create_mock_dict_tree(dict_root: Path) -> None:
     (ja_dir / "ja_core.jsonl").write_text(
         json.dumps(
             {
-                "word": "刹那",
-                "pos": "noun",
-                "sounds": [{"ipa": "せつな"}],
-                "senses": [{"glosses": ["a split second; an instant"]}],
+                "headword": "刹那",
+                "lang": "ja",
+                "aliases": ["せつな"],
+                "pronunciations": [{"text": "せつな [1]", "region": "pitch"}],
+                "senses": [{"pos": "名", "definition": "a split second; an instant"}],
             },
             ensure_ascii=False,
         )

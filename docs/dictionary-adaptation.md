@@ -12,7 +12,7 @@ AnkiLoom 采用「完全配置驱动、零词典硬编码」架构，可挂载�
 | 类别 | 支持情况 | 说明 |
 | :--- | :--- | :--- |
 | **MDict `.mdx` / `.mdd`（v1.2 / v2.0）** | ✅ 原生支持 | 内置纯 Python 流式解析器，支持无压缩/`zlib` 压缩、v2.0 索引头加密（`Encrypted=2`）、多跳与一对多 `@@@LINK=`、GB 级多卷 `.mdd` 低内存建库 |
-| **结构化 JSONL（Kaikki / Yomitan）** | ✅ 原生支持 | `setup` 或 `index` 自动识别为 `tier: "L1_JSON"`，免写 CSS 选择器 |
+| **标准 JSONL（`ankiloom_jsonl_v1`）** | ✅ 原生支持 | 遵循 [JSONL_SCHEMA.md](JSONL_SCHEMA.md) 严格契约，支持 `aliases` 别名索引与内置逃生舱排版，`dict import-jsonl` / `setup` 自动挂载为 `tier: "L1_JSON"` |
 | **LZO 压缩 / DRM 强加密 / MDict v3.0** | ❌ 不支持 | `setup` / `inspect-dict` 会自动提示跳过；LZO 词典需先用第三方 MDict 工具转为 `zlib` 压缩 |
 | **`.mp3` / `.ogg` / `.wav` / `.m4a` / `.flac`** | ✅ 原生直出 | 流式读取 MDD BLOB，无需解包 `.mdd` |
 | **原始 ADTS `.aac`** | ✅ 自动适配 | 有 `ffmpeg` 自动转码缓存 MP3；无 `ffmpeg` 按原生 `audio/aac` 安全透传 |
@@ -28,7 +28,7 @@ uv run ankiloom setup "./MyDicts"
 
 ## 二、解析层级（`tier`）与调度模式
 
-- **`L1_JSON`**：JSONL 结构化词典，零配置直出。
+- **`L1_JSON`**：符合 [标准 JSONL 契约](JSONL_SCHEMA.md) 的结构化词典，入库强校验、免写选择器，右栏逃生舱自动渲染语义化 HTML 排版。
 - **`L2_CSS`（主力推荐）**：毫秒级、零 Token、100% 确定性 CSS 选择器解析。
 - **`L3_LLM`（杂乱旧排版兜底）**：正则预抽取 `sound://` 音频白名单防幻觉 + LLM 抽取并永久缓存。
 
